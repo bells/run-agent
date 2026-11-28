@@ -12,8 +12,10 @@ import java.util.concurrent.TimeoutException;
 import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.conversation.ChatHistory;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
+import cn.watsonzhu.runagent.evidence.BookCitationRenderer;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Bundle;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Citation;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Evidence;
 import cn.watsonzhu.runagent.exception.AiRequestException;
 import cn.watsonzhu.runagent.marathon.MarathonChat;
@@ -40,6 +42,8 @@ import static cn.watsonzhu.runagent.controller.PrivateApiAccess.error;
 public class PrivateChatController {
     private static final Duration TIMEOUT = Duration.ofSeconds(30);
     private static final long INTERVAL_NANOS = Duration.ofSeconds(4).toNanos();
+    private static final String BOOK_EXCERPT_REJECTED = "这次回答包含过长的原文。可以换个问法，我可以概括相关训练原则。";
+    private static final String RACE_ADVICE_UNAVAILABLE = "训练建议暂不可用。";
     private final RunAgentService agent;
     private final PrivateApiAccess access;
     private final RunningEvidenceService evidence;
@@ -103,12 +107,17 @@ public class PrivateChatController {
                 var race = marathons.query(request.message(), request.context(), ownerAuthorized);
                 if (race.isPresent()) return answerMarathon(requestId, request, race.orElseThrow());
             }
-            var bundle = evidence != null && (publicEnabled || !request.context().equals(AdviceContext.NONE))
-                    ? evidence.collect(request.message(), request.context().withChatHints(request.message()))
+            var bundle = evidence != null && (publicEnabled || evidence.citationsEnabled() || !request.context().equals(AdviceContext.NONE))
+                    ? collectEvidence(request.message(), request.context().withChatHints(request.message()))
                     : null;
+            if (bundle != null && evidence.citationsEnabled()) {
+                var answer = citedAnswer(request, bundle.promptContext(), bundle);
+                if (!bundle.allowsAnswer(answer.plainText())) return success(requestId, BOOK_EXCERPT_REJECTED, bundle);
+                return success(requestId, answer.content(), bundle, answer.citations());
+            }
             String content = modelAnswer(request, bundle == null ? "" : bundle.promptContext(), bundle != null);
             if (bundle != null && content != null && !bundle.allowsAnswer(content)) {
-                content = "这次回答包含过长的原文。可以换个问法，我可以概括相关训练原则。";
+                content = BOOK_EXCERPT_REJECTED;
             }
             return content == null || content.isBlank()
                     ? error(502, requestId, "AI_SERVICE_ERROR", "The AI service returned no answer.")
@@ -116,6 +125,15 @@ public class PrivateChatController {
         } finally {
             admission.finish();
         }
+    }
+
+    private Bundle collectEvidence(String topic, AdviceContext context) {
+        return evidence.citationsEnabled() ? evidence.collectForChat(topic, context) : evidence.collect(topic, context);
+    }
+
+    private BookCitationRenderer.Answer citedAnswer(PrivateChatRequest request, String modelEvidence, Bundle bundle) {
+        var draft = agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history());
+        return BookCitationRenderer.render(draft, bundle.citationCandidates());
     }
 
     private String modelAnswer(PrivateChatRequest request, String evidence, boolean hasEvidence) {
@@ -136,14 +154,20 @@ public class PrivateChatController {
     private ResponseEntity<?> answerMarathon(String requestId, PrivateChatRequest request, MarathonChat.Reply race) {
         if (race.narrativeRequested()) return answerMarathonNarrative(requestId, request, race);
         Bundle bundle = evidence != null && (race.adviceRequested() || race.weatherContext().city() != null)
-                ? evidence.collect(race.adviceRequested() ? request.message() : null, race.weatherContext())
+                ? collectEvidence(race.adviceRequested() ? request.message() : null, race.weatherContext())
                 : null;
         String content = race.content();
         String weather = race.weatherSummary(bundle == null ? null : bundle.evidence().weather());
         if (!weather.isBlank()) content += "\n\n" + weather;
         if (race.adviceRequested()) {
-            String modelEvidence = (bundle == null ? "" : bundle.promptContext()) + "\n" + race.modelContext();
-            content += "\n\n" + marathonAdvice(request, modelEvidence, bundle, race);
+            String modelEvidence = (bundle == null ? "" : bundle.promptContext()) + "\n" + race.modelContext() + """
+
+                    Answer only the training or preparation question. The server appends verified race facts and weather.
+                    Use the supplied race context to tailor the advice and do not restate the dates, rankings, forecast
+                    measurements, or source claims. If relevant evidence is unavailable, retain that uncertainty.
+                    """;
+            var advice = marathonAdvice(request, modelEvidence, bundle, race);
+            return success(requestId, content + "\n\n" + advice.content(), bundle, advice.citations());
         }
         return success(requestId, content, bundle);
     }
@@ -170,25 +194,31 @@ public class PrivateChatController {
         return success(requestId, content, null);
     }
 
-    private String marathonAdvice(PrivateChatRequest request, String modelEvidence, Bundle bundle, MarathonChat.Reply race) {
+    private BookCitationRenderer.Answer marathonAdvice(PrivateChatRequest request, String modelEvidence, Bundle bundle,
+            MarathonChat.Reply race) {
         try {
-            String advice = modelAnswer(request, modelEvidence + """
-
-                    Answer only the training or preparation question. The server appends verified race facts and weather.
-                    Use the supplied race context to tailor the advice and do not restate the dates, rankings, forecast
-                    measurements, or source claims. If relevant evidence is unavailable, retain that uncertainty.
-                    """, true);
-            if (advice != null && !advice.isBlank() && race.allowsAdvice(advice)
-                    && (bundle == null || bundle.allowsAnswer(advice))) return advice;
+            boolean cited = bundle != null && evidence.citationsEnabled();
+            var answer = cited ? citedAnswer(request, modelEvidence, bundle) : uncited(modelAnswer(request, modelEvidence, true));
+            String text = answer.plainText();
+            if (text != null && !text.isBlank() && race.allowsAdvice(text)
+                    && (bundle == null || bundle.allowsAnswer(text))) return answer;
         } catch (AiRequestException exception) {
             // The model outcome does not affect independent race and forecast evidence already collected.
         }
-        return "训练建议暂不可用。";
+        return uncited(RACE_ADVICE_UNAVAILABLE);
+    }
+
+    private static BookCitationRenderer.Answer uncited(String text) {
+        return new BookCitationRenderer.Answer(text, text, List.of());
     }
 
     private static ResponseEntity<?> success(String requestId, String content, Bundle bundle) {
+        return success(requestId, content, bundle, List.of());
+    }
+
+    private static ResponseEntity<?> success(String requestId, String content, Bundle bundle, List<Citation> citations) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
-                .body(new PrivateChatResponse(requestId, content, bundle == null ? null : bundle.evidence()));
+                .body(new PrivateChatResponse(requestId, content, bundle == null ? null : bundle.evidence().withCitations(citations)));
     }
 
     private static final class Admission {

@@ -27,7 +27,7 @@ services:
       RUN_AGENT_LEGACY_API_ENABLED: "false"
       RUN_AGENT_RUN_REVIEW_DIR: /var/lib/run-agent/reviews
       RUNNING_MCP_URL: http://127.0.0.1:8090
-      RAG_VECTOR_STORE_PATH: /knowledge/vector-store.json
+      RAG_VECTOR_STORE_PATH: ${RUN_AGENT_RAG_VECTOR_STORE_PATH:-/knowledge/vector-store.json}
       RAG_REINDEX: "false"
     depends_on:
       running-mcp:

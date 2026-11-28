@@ -6,6 +6,8 @@ import java.util.List;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
+import cn.watsonzhu.runagent.config.RagProperties;
+
 import com.fasterxml.jackson.annotation.JsonInclude;
 import cn.watsonzhu.runagent.rag.KnowledgeSearchService;
 import jakarta.annotation.PreDestroy;
@@ -17,18 +19,31 @@ import reactor.core.scheduler.Schedulers;
 @Service
 public class RunningEvidenceService {
     private static final int MAX_EXCERPTS = 3;
-    private static final int MAX_EXCERPT_CHARS = 650;
     private final KnowledgeSearchService knowledge;
     private final WeatherEvidenceService forecasts;
+    private final RagProperties properties;
     private final Scheduler io = Schedulers.newBoundedElastic(4, 8, "running-evidence");
 
-    public RunningEvidenceService(KnowledgeSearchService knowledge, WeatherEvidenceService forecasts) {
+    public RunningEvidenceService(KnowledgeSearchService knowledge, WeatherEvidenceService forecasts, RagProperties properties) {
         this.knowledge = knowledge;
         this.forecasts = forecasts;
+        this.properties = properties;
     }
 
     public Bundle collect(String topic, AdviceContext context) {
-        var bookEvidence = Mono.fromCallable(() -> retrieve(topic))
+        return collect(topic, context, false);
+    }
+
+    public boolean citationsEnabled() {
+        return properties.citationsEnabled();
+    }
+
+    public Bundle collectForChat(String topic, AdviceContext context) {
+        return collect(topic, context, citationsEnabled());
+    }
+
+    private Bundle collect(String topic, AdviceContext context, boolean cite) {
+        var bookEvidence = Mono.fromCallable(() -> retrieve(topic, cite))
                 .subscribeOn(io).timeout(Duration.ofSeconds(3))
                 .onErrorReturn(Books.withStatus(EvidenceStatus.UNAVAILABLE));
         return Mono.zip(bookEvidence, forecast(context), (books, weather) -> {
@@ -36,7 +51,7 @@ public class RunningEvidenceService {
                     + "\n" + books.promptContext()
                     + "\nWeather status: " + weather.status()
                     + (weather.status() == EvidenceStatus.READY ? "\n" + weather : "");
-            return new Bundle(new Evidence(books.evidence(), weather), contextText, books.excerpts());
+            return new Bundle(new Evidence(books.evidence(), weather), contextText, books.excerpts(), books.citationCandidates());
         }).block();
     }
 
@@ -53,15 +68,16 @@ public class RunningEvidenceService {
                 .onErrorReturn(Weather.status(EvidenceStatus.UNAVAILABLE));
     }
 
-    private Books retrieve(String topic) {
+    private Books retrieve(String topic, boolean cite) {
         if (topic == null || topic.isBlank()) {
             return Books.withStatus(EvidenceStatus.NOT_REQUESTED);
         }
         if (!knowledge.isAvailable()) {
             return Books.withStatus(EvidenceStatus.UNAVAILABLE);
         }
-        var matches = knowledge.retrieveDocuments(UUID.randomUUID().toString(), truncate(topic, 600));
+        var matches = knowledge.retrieveBookEvidence(UUID.randomUUID().toString(), topic).selected();
         List<Source> sources = new ArrayList<>();
+        List<CitationCandidate> citationCandidates = new ArrayList<>();
         StringBuilder promptContext = new StringBuilder();
         List<String> excerpts = new ArrayList<>();
         for (var match : matches) {
@@ -73,13 +89,19 @@ public class RunningEvidenceService {
             var source = new Source(truncate(title, 160),
                     rawChapter instanceof String chapter ? truncate(chapter, 160) : null);
             if (!sources.contains(source)) sources.add(source);
-            String excerpt = truncate(text, MAX_EXCERPT_CHARS);
+            String excerpt = KnowledgeSearchService.bookExcerpt(text);
             excerpts.add(excerpt);
-            promptContext.append("Retrieved from ").append(source.title()).append(":\n")
-                    .append(excerpt).append("\n\n");
+            if (cite) {
+                citationCandidates.add(new CitationCandidate(match.getId(), source));
+                promptContext.append("[E").append(citationCandidates.size()).append("] ");
+            }
+            promptContext.append("Retrieved from ").append(source.title());
+            if (source.chapter() != null) promptContext.append(" / ").append(source.chapter());
+            promptContext.append(":\n").append(excerpt).append("\n\n");
         }
         EvidenceStatus status = sources.isEmpty() ? EvidenceStatus.NO_MATCH : EvidenceStatus.READY;
-        return new Books(new Knowledge(status, List.copyOf(sources)), promptContext.toString(), List.copyOf(excerpts));
+        return new Books(new Knowledge(status, List.copyOf(sources)), promptContext.toString(), List.copyOf(excerpts),
+                List.copyOf(citationCandidates));
     }
 
     private static String truncate(String text, int maxCodePoints) {
@@ -96,7 +118,17 @@ public class RunningEvidenceService {
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Source(String title, String chapter) { }
-    public record Knowledge(EvidenceStatus status, List<Source> sources) { }
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record Citation(int number, String chunkId, String title, String chapter) { }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record Knowledge(EvidenceStatus status, List<Source> sources, List<Citation> citations) {
+        public Knowledge(EvidenceStatus status, List<Source> sources) {
+            this(status, sources, null);
+        }
+    }
+
+    public record CitationCandidate(String chunkId, Source source) { }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Weather(EvidenceStatus status, String city, String timezone, String validAt,
@@ -107,18 +139,30 @@ public class RunningEvidenceService {
         }
     }
 
-    public record Evidence(Knowledge knowledge, Weather weather) { }
-    private record Books(Knowledge evidence, String promptContext, List<String> excerpts) {
-        static Books withStatus(EvidenceStatus status) {
-            return new Books(new Knowledge(status, List.of()), "", List.of());
+    public record Evidence(Knowledge knowledge, Weather weather) {
+        public Evidence withCitations(List<Citation> citations) {
+            if (citations.isEmpty()) return this;
+            return new Evidence(new Knowledge(knowledge.status(), knowledge.sources(), List.copyOf(citations)), weather);
         }
     }
-    public record Bundle(Evidence evidence, String promptContext, List<String> excerpts) {
+
+    private record Books(Knowledge evidence, String promptContext, List<String> excerpts,
+                         List<CitationCandidate> citationCandidates) {
+        static Books withStatus(EvidenceStatus status) {
+            return new Books(new Knowledge(status, List.of()), "", List.of(), List.of());
+        }
+    }
+    public record Bundle(Evidence evidence, String promptContext, List<String> excerpts,
+                         List<CitationCandidate> citationCandidates) {
         private static final int VERBATIM_LIMIT = 96;
         private static final Pattern FORMATTING = Pattern.compile("[\\p{Z}\\p{P}\\p{S}\\s]+");
 
         public Bundle(Evidence evidence, String promptContext) {
             this(evidence, promptContext, List.of());
+        }
+
+        public Bundle(Evidence evidence, String promptContext, List<String> excerpts) {
+            this(evidence, promptContext, excerpts, List.of());
         }
 
         public boolean allowsAnswer(String answer) {

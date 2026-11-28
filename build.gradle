@@ -84,6 +84,17 @@ tasks.register('liveEvaluation', JavaExec) {
     args layout.buildDirectory.dir('reports/run-agent-evaluation/live').get().asFile.absolutePath, project.version.toString()
 }
 
+tasks.register('localBookEvidenceEvaluation', JavaExec) {
+    group = 'verification'
+    description = 'Evaluate book evidence with a local index, local embedding, and human labels.'
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty 'logback.configurationFile', file('src/test/resources/logback-evaluation.xml').absolutePath
+    mainClass = 'cn.watsonzhu.runagent.evaluation.LocalRagEvaluation'
+    args layout.buildDirectory.dir('reports/run-agent-evaluation/local-book-evidence').get().asFile.absolutePath,
+        project.version.toString()
+}
+
 // Independent test-source runners. Neither task is a dependency of test/check/build.
 ['performanceBenchmark': false, 'livePerformanceBenchmark': true].each { taskName, live ->
     tasks.register(taskName, JavaExec) {

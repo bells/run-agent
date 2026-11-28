@@ -89,6 +89,8 @@ ssh -N -L 127.0.0.1:18081:127.0.0.1:18080 run-agent-hk
 
 预先用与服务器相同的 Embedding 模型、端点身份和分块配置构建索引。启动前确认 Embedding 服务已加载模型，核查主机内存。应用启动后确认 RAG 输出 `LOADED`，MCP 发现日志包含 `running` 与 `weather`，再配合同源前端检查公开入口。用一条包含城市与时段的问答确认预报时段和书籍来源，随后核对公开统计和指定活动的生成及回看。个人令牌继续访问原数据范围。模型额度与报告存储按访问权限独立处理。
 
+部署章节索引时，将新索引和 manifest 放入 `knowledge/` 的独立文件名，例如 `vector-store-section-v3.json`。保留原 `vector-store.json` 供旧发布读取。在 `runtime.env` 设置 `RUN_AGENT_RAG_VECTOR_STORE_PATH=/knowledge/vector-store-section-v3.json`，并在 `provider.env` 配对设置 `RAG_CHUNK_MODE=SECTION`。启用 v1 引用时设置 `RAG_CITATIONS_ENABLED=true`。重排按本机评估结果独立启用。若回退到同样支持路径配置的发布，按需恢复匹配的索引路径和切分模式。
+
 在 GitHub 仓库将 `RUN_AGENT_PUBLIC_API_ENABLED` Actions 变量设为 `true` 后，定时 smoke 检查匿名统计和匿名聊天参数校验。探针发送无效的聊天请求来验证路由，避免触发模型调用。
 
 ### 历史对话

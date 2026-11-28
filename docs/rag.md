@@ -122,6 +122,27 @@ WebFlux 的 Embedding 和同步 Chat 都在 boundedElastic 上执行，Knowledge
 
 ## 本地实验步骤
 
+### 章节索引与 v1 引用
+
+`RAG_CHUNK_MODE=SECTION` 从 EPUB 目录和阅读顺序提取章节，保留章节续页的来源。Markdown 按标题切分，TXT 按正文切分。章内继续使用 `TokenTextSplitter`。同一源文件及切分配置重建时，片段 ID 保持一致。
+
+首次在独立路径构建章节索引。下面的环境变量可与本节原有 Embedding 和本地模型配置一起使用。
+
+```bash
+export RAG_ENABLED=true
+export RAG_SOURCE_PATH=/absolute/path/to/run-book
+export RAG_CHUNK_MODE=SECTION
+export RAG_VECTOR_STORE_PATH=.run-agent/rag/vector-store-section-v3.json
+export RAG_REINDEX=true
+./gradlew bootRun --args='--server.address=127.0.0.1'
+```
+
+看到 `phase=INDEXED` 后，以 `RAG_REINDEX=false` 重启并确认 `phase=LOADED`。回滚索引时配对使用 `RAG_CHUNK_MODE=FLAT` 和原路径。每次添加或修改书籍后显式重建。
+
+`RAG_RERANK_ENABLED=true` 对书籍证据的向量候选做进程内重排。初始候选深度为 12，最多取 3 个片段供站点建议使用。`RAG_CITATIONS_ENABLED=true` 在 v1 聊天和站主续聊返回正文编号与 `evidence.knowledge.citations`。旧客户端可直接读正文末尾的参考章节。两个开关默认关闭，可独立验证。书籍正文留在请求内，引用只记录定位信息。 [本机检索评估](evaluation.md#本机书籍人工-golden)
+
+### 传统索引与旧版问答
+
 ```bash
 ollama list
 ollama pull bge-m3

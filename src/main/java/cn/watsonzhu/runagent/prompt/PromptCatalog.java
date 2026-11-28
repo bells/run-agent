@@ -29,6 +29,7 @@ public class PromptCatalog {
     private final String compactFinalOutput;
     private final String boundedRunningToolPlan;
     private final String singleRunReviewSystemPrompt;
+    private final String runningBookCitationsPrompt;
     private final Clock clock;
 
     @Autowired
@@ -61,6 +62,7 @@ public class PromptCatalog {
         this.compactFinalOutput = read(new ClassPathResource("prompts/multi-agent-synthesis-optimized-output.txt"));
         this.boundedRunningToolPlan = read(new ClassPathResource("prompts/running-analyst-optimized-tool-plan.txt"));
         this.singleRunReviewSystemPrompt = read(new ClassPathResource("prompts/single-run-review-system.txt"));
+        this.runningBookCitationsPrompt = read(new ClassPathResource("prompts/running-book-citations.txt"));
         this.clock = clock;
     }
 
@@ -68,6 +70,8 @@ public class PromptCatalog {
         // 每次请求再填入今天的日期，使模型能把“今年”“最近 30 天”转换成具体的 Tool 参数。
         return chatSystemPrompt.replace(CURRENT_DATE_TOKEN, LocalDate.now(clock).toString());
     }
+
+    public String runningBookCitationsPrompt() { return runningBookCitationsPrompt; }
 
     public String runningIntentSystemPrompt() {
         return intentSystemPrompt.replace(CURRENT_DATE_TOKEN, LocalDate.now(clock).toString());

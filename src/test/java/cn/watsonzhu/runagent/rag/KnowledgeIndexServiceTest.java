@@ -57,6 +57,31 @@ class KnowledgeIndexServiceTest {
         assertThatThrownBy(incompatible::store).isInstanceOf(KnowledgeBaseUnavailableException.class);
     }
 
+    @Test void sectionChunksHaveStableIdsAndNeverMixMarkdownChapters() throws Exception {
+        Path source = directory.resolve("chapters.md");
+        Files.writeString(source, """
+                # 训练甲
+                你可以逐步完成这段自创训练，训练内容甲。
+                ```text
+                # 围栏里的内容
+                ```
+                # 训练乙
+                这是另外一段仅用于验证的训练内容乙。
+                """);
+        var loader = new KnowledgeDocumentLoader();
+        var mode = RagProperties.ChunkMode.SECTION;
+        var properties = new RagProperties(true, source.toString(), directory.resolve("section.json").toString(), true,
+                800, 20, 1, 100, 5, 0.5, Duration.ofSeconds(5), mode, false, false);
+        var index = new KnowledgeIndexService(properties, new RagTestSupport.FakeEmbedding(), loader, "fake", "local",
+                io.micrometer.observation.ObservationRegistry.NOOP);
+        var first = index.chunk(loader.load(source, mode));
+        var second = index.chunk(loader.load(source, mode));
+        assertThat(first).extracting(Document::getId).containsExactlyElementsOf(second.stream().map(Document::getId).toList())
+                .doesNotHaveDuplicates();
+        assertThat(first).extracting(doc -> doc.getMetadata().get("chapter")).containsExactly("训练甲", "训练乙");
+        assertThat(first.getFirst().getText()).contains("围栏里的内容", "训练内容甲").doesNotContain("训练内容乙");
+    }
+
     @Test void failedEmbeddingDoesNotPublishPartialIndexOrReplaceSavedIndex() throws Exception {
         Path source = directory.resolve("synthetic.txt"), path = directory.resolve("store.json");
         Files.writeString(source, "自创知识：轻松训练用于稳定积累运动时长，训练之间要安排恢复。");

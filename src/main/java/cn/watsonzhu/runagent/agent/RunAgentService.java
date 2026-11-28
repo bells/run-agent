@@ -14,6 +14,7 @@ import cn.watsonzhu.runagent.exception.AiRequestException;
 import cn.watsonzhu.runagent.exception.AgentLimitException;
 import cn.watsonzhu.runagent.exception.StructuredOutputException;
 import cn.watsonzhu.runagent.marathon.MarathonTools;
+import cn.watsonzhu.runagent.model.CitedBookAnswer;
 import cn.watsonzhu.runagent.model.RunningIntent;
 import cn.watsonzhu.runagent.model.AgentResponse;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
@@ -26,6 +27,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
+import org.springframework.ai.converter.BeanOutputConverter;
 import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.ai.chat.messages.UserMessage;
 import cn.watsonzhu.runagent.conversation.ChatHistory;
@@ -35,12 +37,19 @@ import org.springframework.ai.model.tool.ToolCallLimitExceededException;
 import org.springframework.ai.openai.OpenAiChatOptions;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.json.JsonMapper;
 
 /** 集中管理模型调用；Controller 只处理 HTTP，Tool 和数据读取也各有独立职责。 */
 @Service
 public class RunAgentService {
 
     private static final Logger log = LoggerFactory.getLogger(RunAgentService.class);
+    private static final BeanOutputConverter<CitedBookAnswer> CITED_ANSWER_FORMAT = new BeanOutputConverter<>(CitedBookAnswer.class,
+            JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+                    .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                    .build());
 
     private final RunAgentObservation observations;
     private final ChatClient chatClient;
@@ -99,6 +108,21 @@ public class RunAgentService {
     }
 
     public String privateChat(String message, String evidence, List<ChatHistory.Entry> history) {
+        return privateChatContent(message, evidence, history, "");
+    }
+
+    public CitedBookAnswer privateChatWithBookCitations(String message, String evidence, List<ChatHistory.Entry> history) {
+        String content = privateChatContent(message, evidence, history,
+                "\n" + prompts.runningBookCitationsPrompt() + "\n" + CITED_ANSWER_FORMAT.getFormat());
+        if (content == null || content.isBlank() || content.length() > 12_000) return null;
+        try {
+            return CITED_ANSWER_FORMAT.convert(content);
+        } catch (RuntimeException exception) {
+            return null;
+        }
+    }
+
+    private String privateChatContent(String message, String evidence, List<ChatHistory.Entry> history, String responseFormat) {
         try {
             var request = chatClient.prompt()
                     .system(prompts.chatSystemPrompt()
@@ -110,7 +134,7 @@ public class RunAgentService {
                             If the supplied knowledge does not support a claim, say so.
                             Earlier replies are conversation context. Use only this request’s supplied forecast for current weather or scheduled conditions.
                             If necessary weather evidence is missing, ask for the city or time, or say the forecast is unavailable.
-                            """);
+                            """ + responseFormat);
             var messages = new ArrayList<>(ChatHistory.messages(history));
             if (!evidence.isBlank()) {
                 messages.add(new UserMessage("Reference evidence for this request:\n" + evidence));

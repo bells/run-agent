@@ -10,12 +10,14 @@ import java.util.concurrent.TimeUnit;
 import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.conversation.ChatHistory;
 import cn.watsonzhu.runagent.conversation.ConversationStore;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.test.web.reactive.server.WebTestClient;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
 
 class ConversationControllerTest {
@@ -91,6 +93,22 @@ class ConversationControllerTest {
         }
         client.get().uri(BASE + "/" + ID).headers(headers -> headers.setBearerAuth(TOKEN))
                 .exchange().expectStatus().isNotFound();
+    }
+
+    @Test
+    void reloadsBothPreCitationTurnsAndPersistedCitationSnapshots() throws Exception {
+        var store = new ConversationStore(directory.toString(), new JsonMapper());
+        var source = new Source("合成指南", "配速");
+        var evidence = new Evidence(new Knowledge(EvidenceStatus.READY, List.of(source)), Bundle.empty().evidence().weather());
+        var citation = new Citation(1, "original-chunk", source.title(), source.chapter());
+        var old = new ConversationStore.Turn(UUID.randomUUID().toString(), "旧问题", "旧回答", evidence);
+        var newer = new ConversationStore.Turn(UUID.randomUUID().toString(), "新问题", "新回答 [1]", evidence.withCitations(List.of(citation)));
+        assertThat(store.append(ID, true, old)).isTrue();
+        assertThat(store.append(ID, false, newer)).isTrue();
+
+        var reopened = new ConversationStore(directory.toString(), new JsonMapper());
+        assertThat(reopened.findTurn(ID, old.id())).isEqualTo(old);
+        assertThat(reopened.findTurn(ID, newer.id())).isEqualTo(newer);
     }
 
     private WebTestClient client(ConversationStore store) {

@@ -19,6 +19,10 @@ import org.springframework.stereotype.Service;
 @Service
 public class KnowledgeSearchService {
     private static final Logger log = LoggerFactory.getLogger(KnowledgeSearchService.class);
+    private static final int BOOK_CANDIDATE_K = 12;
+    private static final int BOOK_EVIDENCE_K = 3;
+    private static final int BOOK_QUERY_LIMIT = 600;
+    private static final int BOOK_EXCERPT_LIMIT = 650;
     private final RunAgentObservation observations;
     private final RagProperties properties;
     private final ObjectProvider<KnowledgeIndexService> index;
@@ -54,6 +58,38 @@ public class KnowledgeSearchService {
         return List.copyOf(retrieve(queryId, SearchRequest.from(request()).query(query).build()));
     }
 
+    public BookMatches retrieveBookEvidence(String queryId, String query) {
+        int finalK = Math.min(BOOK_EVIDENCE_K, properties.topK());
+        int queryLength = Math.min(BOOK_QUERY_LIMIT, query.codePointCount(0, query.length()));
+        String boundedQuery = query.substring(0, query.offsetByCodePoints(0, queryLength));
+        var request = SearchRequest.from(request()).query(boundedQuery)
+                .topK(properties.rerankEnabled() ? BOOK_CANDIDATE_K : properties.topK()).build();
+        var candidates = List.copyOf(retrieve(queryId, request));
+        List<Document> ranked = candidates;
+        long rerankNanos = 0;
+        if (properties.rerankEnabled() && candidates.size() > 1) {
+            long started = System.nanoTime();
+            String outcome = "ranked";
+            try {
+                ranked = BookEvidenceReranker.rank(boundedQuery, candidates);
+                if (ranked == candidates) outcome = "no_signal";
+            } catch (RuntimeException exception) {
+                outcome = "vector_fallback";
+            }
+            rerankNanos = System.nanoTime() - started;
+            log.info("rag queryId={} phase=BOOK_RERANK outcome={} candidates={} latencyMs={}",
+                    queryId, outcome, candidates.size(), rerankNanos / 1_000_000);
+        }
+        return new BookMatches(candidates, ranked.stream().limit(finalK).toList(), rerankNanos);
+    }
+
+    public record BookMatches(List<Document> candidates, List<Document> selected, long rerankNanos) { }
+
+    public static String bookExcerpt(String text) {
+        int length = Math.min(BOOK_EXCERPT_LIMIT, text.codePointCount(0, text.length()));
+        return text.substring(0, text.offsetByCodePoints(0, length));
+    }
+
     private List<Document> retrieve(String queryId, SearchRequest request) {
         if (!properties.enabled()) {
             observations.ragOutcome("unavailable");
@@ -71,9 +107,7 @@ public class KnowledgeSearchService {
                     queryId, request.getTopK(), matches.size(), KnowledgeIndexService.elapsed(started));
             for (int i = 0; i < matches.size(); i++) {
                 var doc = matches.get(i);
-                log.info("rag queryId={} rank={} score={} sourceTitle={} page={} chapter={} chunkId={}", queryId,
-                        i + 1, doc.getScore(), metadata(doc, "sourceTitle"), metadata(doc, "pageNumber"),
-                        metadata(doc, "chapter"), doc.getId());
+                log.debug("rag queryId={} rank={} score={} chunkId={}", queryId, i + 1, doc.getScore(), doc.getId());
             }
             observations.ragMatches(matches.size());
             return matches;

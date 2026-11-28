@@ -90,7 +90,7 @@ export EVAL_JUDGE_ENABLED=true
 
 **LLM Judge ≠ Ground Truth**。它受 Bias、模型错误、Prompt 敏感性、自我偏好、成本、延迟和非确定性影响。FactChecking 仅判断给定 context 是否支持 answer，不能证明训练科学、安全、医学正确或世界知识完全正确。可确定的日期/参数用 Java 判断。Judge 不进入 `/api/agent`、Workflow 或线上请求。
 
-## 本机四书人工 Golden
+## 本机书籍人工 Golden
 
 `.run-agent/` 已 Git ignored。用户可以人工维护 `.run-agent/evaluation/rag-golden.json`，不提交问题、正文或索引。以下是格式示例，文本和标签都是占位说明，不是真实 golden：
 
@@ -112,6 +112,17 @@ export EVAL_JUDGE_ENABLED=true
 可以用稳定的 `relevantDocumentIds` 替代来源标签；没有文档 ID 时只报告 localSourceHit，不能叫 document Recall。自动生成的标签只能叫 candidate labels。每个 case 必须有人类标签；无标签、重复 ID 或格式错误报告 INVALID_LABELS。
 
 显式 live 开启后，文件存在则额外运行 **LOCAL_PRIVATE_DATASET** 检索。使用 RAG_* 环境变量加载现有索引，`reindex=false`，不下载模型、不读取书籍重建；Embedding endpoint 只允许本机回环。加载配置须与原 fingerprint 相同；不匹配只报告 unavailable，不改索引。私有 question/context 从不进入 Target/Judge。报告只保留安全 ID、数量、分数和 reasonCode，不保留来源标题、页码、问题或正文。
+
+通过 `localBookEvidenceEvaluation` 可以直接评估 v1 使用的书籍证据检索。它只查询现有索引和回环 Embedding，无需配置聊天模型。将 golden 的 `k` 设为 `min(3, RAG_TOP_K)`。无答案样例可设置 `expectedNoContext: true` 并省略来源标签。
+
+```bash
+RAG_CHUNK_MODE=SECTION \
+RAG_VECTOR_STORE_PATH=.run-agent/rag/vector-store-section-v3.json \
+RAG_RERANK_ENABLED=true \
+./gradlew localBookEvidenceEvaluation
+```
+
+可用 `RAG_BOOK_GOLDEN_PATH` 指定另一个本地标签文件。报告按索引模式和排序方式写入 `build/reports/run-agent-evaluation/local-book-evidence/`。重排报告包含同批候选的纯向量结果、逐题重排耗时和有片段 ID 标签时的候选 Recall@12。切分策略改变时，先把标注的原书段落分别映射到两个索引。对照相同问题、书籍和相似度阈值时，书名命中只能用于冒烟检查，片段级指标才用于决定是否启用重排。
 
 ## 报告、比较与局限
 

@@ -30,4 +30,11 @@ class LocalRagEvaluationTest {
         assertThat(results.getFirst().reasonCode()).isEqualTo(EvaluationModels.Reason.INVALID_LABELS);
         assertThat(results.getFirst().metrics()).isEmpty();
     }
+
+    @Test void sourceLabelsFromBeforeTheNoContextFieldStillLoad() {
+        var label = EvaluationFixtures.JSON.readValue("""
+                {"id":"synthetic","question":"训练问题","expectedSourceTitle":"合成指南","k":3}
+                """, LocalRagEvaluation.GoldenCase.class);
+        assertThat(label.expectedNoContext()).isFalse();
+    }
 }

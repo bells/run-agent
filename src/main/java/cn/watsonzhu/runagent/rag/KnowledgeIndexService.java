@@ -8,6 +8,7 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Properties;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
@@ -15,11 +16,13 @@ import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.ai.vectorstore.SimpleVectorStore;
 import org.springframework.ai.vectorstore.VectorStore;
 import cn.watsonzhu.runagent.config.RagProperties;
+import cn.watsonzhu.runagent.config.RagProperties.ChunkMode;
 import cn.watsonzhu.runagent.exception.KnowledgeBaseUnavailableException;
 
 public class KnowledgeIndexService {
     private final io.micrometer.observation.ObservationRegistry observations;
     private static final Logger log = LoggerFactory.getLogger(KnowledgeIndexService.class);
+    private static final String SECTION_VERSION = "section-v3";
     private final RagProperties properties;
     private final EmbeddingModel embeddingModel;
     private final KnowledgeDocumentLoader loader;
@@ -62,11 +65,7 @@ public class KnowledgeIndexService {
                 if (properties.sourcePath() == null || properties.sourcePath().isBlank()) {
                     throw new IllegalStateException("Source is required");
                 }
-                var documents = loader.load(Path.of(properties.sourcePath()));
-                for (var document : documents) {
-                    log.info("rag phase=EXTRACTED sourceTitle={} documents=1 characters={}",
-                            document.getMetadata().get("sourceTitle"), document.getText().length());
-                }
+                var documents = loader.load(Path.of(properties.sourcePath()), properties.chunkMode());
                 var chunks = chunk(documents);
                 log.info("rag phase=CHUNKED documents={} chunks={}", documents.size(), chunks.size());
                 candidate.add(chunks);
@@ -84,12 +83,35 @@ public class KnowledgeIndexService {
     }
 
     public List<Document> chunk(List<Document> documents) {
-        var chunks = properties.splitter().apply(documents);
+        var splitter = properties.splitter();
+        if (properties.chunkMode() == ChunkMode.SECTION) {
+            var chunks = new java.util.ArrayList<Document>();
+            for (var section : documents) {
+                var split = splitter.apply(List.of(section));
+                verifyChunkCount(chunks.size() + split.size(), false);
+                var metadata = section.getMetadata();
+                String prefix = metadata.get("sourceId") + "|" + metadata.get("sourceRevision") + "|"
+                        + metadata.get("sectionId") + "|" + chunkIdentity();
+                for (int i = 0; i < split.size(); i++) {
+                    String id = UUID.nameUUIDFromBytes((prefix + "|" + i).getBytes(StandardCharsets.UTF_8)).toString();
+                    var chunkMetadata = new java.util.HashMap<>(metadata);
+                    chunkMetadata.put("chunkIndex", i);
+                    chunks.add(new Document(id, split.get(i).getText(), chunkMetadata));
+                }
+            }
+            verifyChunkCount(chunks.size(), true);
+            return List.copyOf(chunks);
+        }
+        var chunks = splitter.apply(documents);
+        verifyChunkCount(chunks.size(), true);
+        return chunks;
+    }
+
+    private void verifyChunkCount(int count, boolean complete) {
         // TokenTextSplitter appends remaining tokens when its loop limit is reached; reject that oversized tail.
-        if (chunks.isEmpty() || chunks.size() > properties.maxNumChunks()) {
+        if ((complete && count == 0) || count > properties.maxNumChunks()) {
             throw new KnowledgeBaseUnavailableException("Knowledge chunk limit exceeded or no usable chunks.");
         }
-        return chunks;
     }
 
     public boolean isAvailable() { return readyStore != null; }
@@ -142,12 +164,16 @@ public class KnowledgeIndexService {
     }
 
     private String fingerprint() throws Exception {
-        String identity = modelName + "|" + endpoint + "|" + properties.chunkSize() + "|"
-                + properties.minChunkSizeChars() + "|" + properties.minChunkLengthToEmbed() + "|v05";
+        String identity = modelName + "|" + endpoint + "|" + chunkIdentity();
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(identity.getBytes(StandardCharsets.UTF_8)));
     }
 
-    private String checksum(Path path) throws Exception {
+    private String chunkIdentity() {
+        return properties.chunkSize() + "|" + properties.minChunkSizeChars() + "|" + properties.minChunkLengthToEmbed()
+                + (properties.chunkMode() == ChunkMode.FLAT ? "|v05" : "|" + SECTION_VERSION);
+    }
+
+    static String checksum(Path path) throws java.security.NoSuchAlgorithmException, java.io.IOException {
         var digest = MessageDigest.getInstance("SHA-256");
         try (var input = Files.newInputStream(path)) {
             byte[] buffer = new byte[8192];

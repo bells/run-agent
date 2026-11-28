@@ -6,48 +6,108 @@ import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.reader.TextReader;
 import org.springframework.ai.reader.tika.TikaDocumentReader;
 import org.springframework.core.io.FileSystemResource;
 import cn.watsonzhu.runagent.exception.KnowledgeBaseUnavailableException;
+import cn.watsonzhu.runagent.config.RagProperties.ChunkMode;
 
 public class KnowledgeDocumentLoader {
     private static final List<String> FORMATS = List.of("epub", "txt", "md");
+    private static final Pattern MARKDOWN_HEADING = Pattern.compile("^ {0,3}#{1,6}[ \\t]+(.+?)\\s*#*\\s*$");
+    private static final Pattern MARKDOWN_FENCE = Pattern.compile("^ {0,3}(`{3,}|~{3,})(.*)$");
 
     public List<Document> load(Path source) {
+        return load(source, ChunkMode.FLAT);
+    }
+
+    public List<Document> load(Path source, ChunkMode mode) {
         try {
             List<Path> selected = selectSources(source);
             List<Document> documents = new ArrayList<>();
             for (Path file : selected) {
-                var resource = new FileSystemResource(file);
-                List<Document> extracted = extension(file).equals("epub")
-                        ? new TikaDocumentReader(resource).get() : new TextReader(resource).get();
                 String title = Files.isDirectory(source) ? file.getParent().getFileName().toString()
                         : stem(file);
                 // Reader metadata is untrusted; a fresh allowlist prevents local paths entering embeddings or prompts.
                 String sourceId = UUID.nameUUIDFromBytes(title.getBytes(StandardCharsets.UTF_8)).toString();
-                for (Document document : extracted) {
-                    String text = document.getText();
+                var extracted = extract(file, mode);
+                var metadata = Map.<String, Object>of("sourceId", sourceId, "sourceTitle", title,
+                        "sourceType", "book", "filename", file.getFileName().toString());
+                String revision = mode == ChunkMode.SECTION ? KnowledgeIndexService.checksum(file) : null;
+                for (var section : extracted) {
+                    String text = section.text();
                     if (text == null || text.isBlank()
                             || text.chars().filter(c -> c == '\uFFFD').count() > text.length() / 100) {
                         throw unavailable();
                     }
-                    documents.add(new Document(text, Map.of("sourceId", sourceId, "sourceTitle", title,
-                            "sourceType", "book", "filename", file.getFileName().toString())));
+                    var sectionMetadata = new HashMap<>(metadata);
+                    if (revision != null) {
+                        sectionMetadata.remove("filename");
+                        sectionMetadata.put("sourceRevision", revision);
+                        sectionMetadata.put("sectionId", UUID.nameUUIDFromBytes(
+                                section.locator().getBytes(StandardCharsets.UTF_8)).toString());
+                        if (section.chapter() != null) sectionMetadata.put("chapter", section.chapter());
+                    }
+                    documents.add(new Document(text, sectionMetadata));
                 }
                 if (extracted.isEmpty()) throw unavailable();
             }
             if (documents.isEmpty()) throw unavailable();
             return List.copyOf(documents);
-        } catch (IOException | RuntimeException exception) {
+        } catch (IOException | java.security.NoSuchAlgorithmException | RuntimeException exception) {
             throw unavailable();
         }
     }
+
+    private static List<Section> extract(Path file, ChunkMode mode) throws IOException {
+        String extension = extension(file);
+        if (mode == ChunkMode.SECTION && extension.equals("epub")) return EpubSections.read(file);
+        var resource = new FileSystemResource(file);
+        var documents = extension.equals("epub") ? new TikaDocumentReader(resource).get() : new TextReader(resource).get();
+        if (mode == ChunkMode.SECTION && extension.equals("md")) {
+            return documents.stream().flatMap(doc -> markdown(doc.getText()).stream()).toList();
+        }
+        return documents.stream().map(doc -> new Section("body", null, doc.getText())).toList();
+    }
+
+    private static List<Section> markdown(String text) {
+        var sections = new ArrayList<Section>();
+        var content = new StringBuilder();
+        String chapter = null;
+        String fence = "";
+        for (String line : text.split("\\R", -1)) {
+            var delimiter = MARKDOWN_FENCE.matcher(line);
+            boolean fenceLine = delimiter.matches();
+            if (fenceLine) {
+                String marker = delimiter.group(1);
+                if (fence.isEmpty()) fence = marker;
+                else if (marker.startsWith(fence) && delimiter.group(2).isBlank()) fence = "";
+            }
+            var heading = MARKDOWN_HEADING.matcher(line);
+            if (!fenceLine && fence.isEmpty() && heading.matches()) {
+                addSection(sections, "markdown-" + sections.size(), chapter, content);
+                chapter = heading.group(1).strip();
+            } else {
+                content.append(line).append('\n');
+            }
+        }
+        addSection(sections, "markdown-" + sections.size(), chapter, content);
+        return sections;
+    }
+
+    static void addSection(List<Section> sections, String locator, String chapter, StringBuilder content) {
+        if (!content.toString().isBlank()) sections.add(new Section(locator, chapter, content.toString().strip()));
+        content.setLength(0);
+    }
+
+    record Section(String locator, String chapter, String text) { }
 
     public List<Path> selectSources(Path source) throws IOException {
         if (Files.isRegularFile(source)) {

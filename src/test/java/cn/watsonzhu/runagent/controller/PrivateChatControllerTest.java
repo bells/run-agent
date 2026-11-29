@@ -1,15 +1,22 @@
 package cn.watsonzhu.runagent.controller;
 
+import java.time.LocalDate;
 import java.util.List;
+import java.util.Optional;
 import java.util.Map;
 import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.*;
 import cn.watsonzhu.runagent.model.CitedBookAnswer;
+import cn.watsonzhu.runagent.mcp.McpRunningStatistics;
+import cn.watsonzhu.runagent.model.running.DistanceType;
+import cn.watsonzhu.runagent.model.running.PersonalBest;
+import cn.watsonzhu.runagent.service.SiteTrainingChat;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.web.reactive.server.WebTestClient;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
 
 class PrivateChatControllerTest {
@@ -180,6 +187,78 @@ class PrivateChatControllerTest {
                 .bodyValue("{\"message\":\"书里怎么说？\"}").exchange().expectStatus().isOk().expectBody()
                 .jsonPath("$.content").isEqualTo("这次没有足够的书籍依据来支持回答。")
                 .jsonPath("$.evidence.knowledge.citations").doesNotExist();
+    }
+
+    @Test
+    void visitorOwnerBestUsesOnlyThePublishedSnapshotAndLabelsApproximation() {
+        var statistics = mock(McpRunningStatistics.class);
+        LocalDate day = LocalDate.parse("2026-11-20");
+        var best = new PersonalBest(DistanceType.MARATHON, day, 42.3, 12_600, 298, true, "WHOLE_ACTIVITY");
+        when(statistics.publicPersonalBest(DistanceType.MARATHON))
+                .thenReturn(new McpRunningStatistics.Snapshot<>(best, day));
+        var controller = new PrivateChatController(agent, TOKEN, null, true, 10, Optional.empty(),
+                new SiteTrainingChat(statistics, true));
+        WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
+                .bodyValue(Map.of("message", "站主全马 PB 是多少？"))
+                .exchange().expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value((String reply) -> assertThat(reply)
+                        .contains("站主", "公开快照", "近似个人最佳", "3:30:00", "整次活动"));
+        verify(statistics).publicPersonalBest(DistanceType.MARATHON);
+        verifyNoMoreInteractions(statistics);
+        verifyNoInteractions(agent);
+    }
+
+    @Test
+    void visitorPersonalHistoryDoesNotUseTheOwnerSnapshotOrModel() {
+        var training = mock(SiteTrainingChat.class);
+        var books = mock(RunningEvidenceService.class);
+        var controller = new PrivateChatController(agent, TOKEN, books, true, 10, Optional.empty(), training);
+        WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
+                .bodyValue(Map.of("message", "我最近一个月跑量多少？"))
+                .exchange().expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value((String response) ->
+                        assertThat(response).contains("没有你的个人跑步记录"));
+        verifyNoInteractions(training, books, agent);
+    }
+
+    @Test
+    void explicitWeatherCityOverridesTheSiteDefaultCity() {
+        var books = mock(RunningEvidenceService.class);
+        String question = "结合今天上海天气，我能不能出去跑个 10 公里？";
+        when(books.collect(eq(question), argThat(context -> "上海".equals(context.city())))).thenReturn(Bundle.empty());
+        when(agent.privateChat(eq(question), anyString())).thenReturn("先根据实况安排轻松跑。");
+        var controller = new PrivateChatController(agent, TOKEN, books, true, 10);
+        WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
+                .bodyValue(Map.of("message", question, "context", Map.of("city", "深圳")))
+                .exchange().expectStatus().isOk();
+        verify(books).collect(eq(question), argThat(context -> "上海".equals(context.city())));
+    }
+
+    @Test
+    void answersSiteFeaturesFromTheLocalCatalog() {
+        var books = mock(RunningEvidenceService.class);
+        var controller = new PrivateChatController(agent, TOKEN, books, true, 10);
+        WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
+                .bodyValue(Map.of("message", "run.watsonzhu.cn 的看板有什么功能？"))
+                .exchange().expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value((String response) -> assertThat(response)
+                        .contains("/summary", "/journey"));
+        verifyNoInteractions(agent, books);
+    }
+
+    @Test
+    void persistentPainAddsSafetyAdviceEvenWhenTheModelOmitsIt() {
+        var books = mock(RunningEvidenceService.class);
+        String question = "我持续膝痛，还能继续跑吗？";
+        when(books.collect(eq(question), eq(AdviceContext.NONE))).thenReturn(Bundle.empty());
+        when(agent.privateChat(eq(question), anyString())).thenReturn("先观察膝盖状况。");
+        var controller = new PrivateChatController(agent, TOKEN, books, true, 10);
+        WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
+                .bodyValue(Map.of("message", question))
+                .exchange().expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value((String response) -> assertThat(response)
+                        .contains("停跑", "就医", "不替代专业运动医学或医生诊断"));
+        verify(books).collect(question, AdviceContext.NONE);
     }
 
     private WebTestClient.ResponseSpec post(String body, String token) {

@@ -381,7 +381,7 @@ public final class MarathonService {
                 .sorted(Comparator.comparing(Podium::raceDate).reversed())
                 .flatMap(podium -> podium.groups().stream().flatMap(group -> group.results().stream()
                         .filter(rank -> normalized(rank.athleteName()).equals(query))
-                        .map(rank -> new AthleteResult(seriesNames.get(podium.seriesId()), podium.year(),
+                        .map(rank -> new AthleteResult(seriesNames.get(podium.seriesId()), podium.year(), podium.raceDate(),
                                 podium.distance(), group.category(), group.subCategory(), rank, group.source()))))
                 .limit(20).toList();
     }
@@ -446,6 +446,6 @@ public final class MarathonService {
         }
     }
 
-    public record AthleteResult(String eventName, int year, Distance distance, Category category,
+    public record AthleteResult(String eventName, int year, LocalDate raceDate, Distance distance, Category category,
                                 SubCategory subCategory, Rank result, Source source) {}
 }

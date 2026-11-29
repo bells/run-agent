@@ -4,11 +4,13 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.List;
 
 import cn.watsonzhu.runagent.exception.RunningDataUnavailableException;
 import cn.watsonzhu.runagent.mcp.McpRunningStatistics;
 import cn.watsonzhu.runagent.mcp.McpRunningStatistics.Snapshot;
 import cn.watsonzhu.runagent.model.running.RunningSummary;
+import cn.watsonzhu.runagent.model.running.RunningActivitySummary;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -50,6 +52,26 @@ class SiteTrainingChatTest {
                 assertThat(text).contains("快照最新活动日未知", "跑步 1 次，共 5.00 公里"));
         verify(statistics).publicSummary(recent.startDate(), recent.endDate());
         verifyNoMoreInteractions(statistics);
+    }
+
+    @Test
+    void recentRunHighlightsUsePrivateDetailsOnlyForTheAuthorizedOwner() {
+        var end = LocalDate.parse("2026-11-29");
+        var start = end.minusDays(29);
+        var summary = new RunningSummary(start, end, 2, 25, 9_000);
+        when(statistics.publicSummary(start, end)).thenReturn(new Snapshot<>(summary, end));
+        when(statistics.summary(start, end)).thenReturn(new Snapshot<>(summary, end));
+        when(statistics.privateRecentRuns(start, end, 20)).thenReturn(List.of(
+                new RunningActivitySummary(1, end, 20, 7_200, 360),
+                new RunningActivitySummary(2, end.minusDays(1), 5, 1_500, 300)));
+
+        String question = "站主最近一个月的长距离和配速区间？";
+        assertThat(chat.answer(question, false)).hasValueSatisfying(text ->
+                assertThat(text).contains("公开汇总").doesNotContain("20.00 公里"));
+        verify(statistics, never()).privateRecentRuns(any(), any(), anyInt());
+        assertThat(chat.answer(question, true)).hasValueSatisfying(text ->
+                assertThat(text).contains("20.00 公里", "5:00 至 6:00/公里"));
+        verify(statistics).privateRecentRuns(start, end, 20);
     }
 
     @Test

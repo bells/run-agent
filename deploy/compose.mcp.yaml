@@ -5,6 +5,7 @@ services:
     volumes: !override
       - run-reviews:/var/lib/run-agent/reviews
       - run-conversations:/var/lib/run-agent/conversations
+      - run-marathon-facts:/var/lib/run-agent/marathon-facts
       - run-marathon-podiums:/var/lib/run-agent/marathon-podiums
       - type: bind
         source: ${RUN_AGENT_MARATHON_DATA_DIR:-./marathon-data}

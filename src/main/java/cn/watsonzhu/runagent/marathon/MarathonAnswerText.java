@@ -111,6 +111,10 @@ final class MarathonAnswerText {
     }
 
     static String athlete(List<AthleteResult> results) {
+        return athlete(results, "最近两年");
+    }
+
+    static String athlete(List<AthleteResult> results, String period) {
         if (results.isEmpty()) {
             return "现有数据未找到该姓名的已核验领奖台成绩。请核对选手姓名或提供官方榜单姓名。"
                     + "\n覆盖范围为本地已核验的最近两年全马、半马榜单。";
@@ -121,7 +125,7 @@ final class MarathonAnswerText {
             return "这个姓名在官方榜单中对应多个国籍记录。请在姓名后用括号补充国籍。候选："
                     + String.join("、", nationalities) + "。";
         }
-        var answer = new StringBuilder("已核验的领奖台成绩（最近两年）");
+        var answer = new StringBuilder("已核验的领奖台成绩（").append(period).append("）");
         for (var row : results) {
             answer.append("\n- ").append(row.year()).append(" 届 ").append(row.eventName()).append(" · ")
                     .append(distanceName(row.distance())).append(" · ").append(groupName(row.category(), row.subCategory()))
@@ -129,7 +133,7 @@ final class MarathonAnswerText {
                     .append(" 名 · ").append(row.result().finishTime());
             cite(answer, row.source());
         }
-        return answer.append("\n覆盖范围为本地已核验的最近两年全马、半马榜单。").toString();
+        return answer.append("\n覆盖范围为").append(period).append("本地已核验的全马、半马榜单。").toString();
     }
 
     static String weather(Weather forecast) {

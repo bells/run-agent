@@ -7,6 +7,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -15,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -56,12 +58,15 @@ final class MarathonUpdates {
     private static final Pattern METRIC_CLAUSE = Pattern.compile("[。；;！？!?、]|,(?![0-9]{3}(?:[,人名个万\\s。；;！？!?]|$))");
     private static final Pattern MARATHON = Pattern.compile("全程|全马|full marathon", Pattern.CASE_INSENSITIVE);
     private static final Pattern HALF = Pattern.compile("半程|半马|half marathon", Pattern.CASE_INSENSITIVE);
+    private static final Pattern PERCENT = Pattern.compile("(?<![0-9.])[0-9]{1,3}(?:\\.[0-9]{1,4})?\\s*%");
+    private static final Pattern FINISH_TIME = Pattern.compile("[0-9]{1,2}:[0-5][0-9]:[0-5][0-9]");
     private static final Logger LOG = LoggerFactory.getLogger(MarathonUpdates.class);
 
     private final Clock clock;
     private final int visitorLimit;
     private final int ownerLimit;
     private final Function<Query, Lookup> lookup;
+    private final MarathonFactStore store;
     private final Map<Query, Cached> cache = new LinkedHashMap<>();
     private LocalDate budgetDay;
     private int visitorRequests;
@@ -69,41 +74,61 @@ final class MarathonUpdates {
     private boolean inFlight;
 
     MarathonUpdates(Clock clock, int visitorLimit, int ownerLimit, Function<Query, Lookup> lookup) {
+        this(clock, visitorLimit, ownerLimit, lookup, null);
+    }
+
+    MarathonUpdates(Clock clock, int visitorLimit, int ownerLimit, Function<Query, Lookup> lookup,
+                    MarathonFactStore store) {
         if (visitorLimit < 1 || ownerLimit < 1) throw new IllegalArgumentException("Invalid marathon updates quota");
         this.clock = clock;
         this.visitorLimit = visitorLimit;
         this.ownerLimit = ownerLimit;
         this.lookup = lookup;
+        this.store = store;
     }
 
     String answer(Query query, boolean owner) {
-        String cachedOrRejected = admit(query, owner);
-        if (cachedOrRejected != null) return cachedOrRejected;
+        LocalDate today = LocalDate.now(clock.withZone(CHINA));
+        List<Supported> local = store == null ? List.of() : select(query, store.read(query), today);
+        Set<Fact> missing = query.missing(local);
+        if (!local.isEmpty() && missing.isEmpty()) return render(query, local);
+
+        Admission admission = admit(query, owner);
+        if (admission != null) {
+            return admission.cached() || local.isEmpty() ? admission.content()
+                    : render(query, local) + "\n\n" + admission.content();
+        }
 
         long started = System.nanoTime();
         try {
-            var evidence = select(query, lookup.apply(query));
+            Query search = missing.isEmpty() ? query : query.withRequested(missing);
+            var fetched = select(query, lookup.apply(search), today);
+            if (store != null && !fetched.isEmpty()) store.remember(query, fetched);
+            var evidence = Stream.concat(local.stream(), fetched.stream()).distinct()
+                    .sorted(Comparator.comparing(Supported::official).reversed()).toList();
             String outcome = evidence.isEmpty() ? "NO_EVIDENCE" : "SOURCED";
-            String answer = evidence.isEmpty() ? "未查到可核对的" + query.scope() + query.kind.label + "公开资料。"
+            String answer = evidence.isEmpty() ? "截至 " + today + "，未查到可核对的" + query.scope()
+                    + query.kind.label + "公开资料。"
                     : render(query, evidence);
             remember(query, answer, evidence.isEmpty() ? NEGATIVE_TTL : POSITIVE_TTL);
             logOutcome(query, outcome, started);
             return answer;
         } catch (RuntimeException failure) {
             logOutcome(query, "UNAVAILABLE", started);
-            return "赛事动态查询暂时不可用，请稍后再试。";
+            String unavailable = "赛事动态查询暂时不可用，请稍后再试。";
+            return local.isEmpty() ? unavailable : render(query, local) + "\n\n" + unavailable;
         } finally {
             release();
         }
     }
 
-    private synchronized String admit(Query query, boolean owner) {
+    private synchronized Admission admit(Query query, boolean owner) {
         Instant now = clock.instant();
         cache.values().removeIf(entry -> !now.isBefore(entry.expires()));
         Cached cached = cache.get(query);
         if (cached != null) {
             LOG.info("marathon_updates kind={} status=CACHE_HIT", query.kind());
-            return cached.answer();
+            return new Admission(cached.answer(), true);
         }
 
         LocalDate today = now.atZone(CHINA).toLocalDate();
@@ -114,11 +139,11 @@ final class MarathonUpdates {
         }
         if (owner ? ownerRequests >= ownerLimit : visitorRequests >= visitorLimit) {
             LOG.info("marathon_updates kind={} status=QUOTA", query.kind());
-            return owner ? "今天的站主赛事动态查询额度已用完。" : "今天的赛事动态访客查询额度已用完。";
+            return new Admission(owner ? "今天的站主赛事动态查询额度已用完。" : "今天的赛事动态访客查询额度已用完。", false);
         }
         if (inFlight) {
             LOG.info("marathon_updates kind={} status=BUSY", query.kind());
-            return "赛事动态正在查询，请稍后再试。";
+            return new Admission("赛事动态正在查询，请稍后再试。", false);
         }
         if (owner) ownerRequests++;
         else visitorRequests++;
@@ -135,12 +160,15 @@ final class MarathonUpdates {
         inFlight = false;
     }
 
-    private static List<Supported> select(Query query, Lookup lookup) {
+    private static List<Supported> select(Query query, Lookup lookup, LocalDate today) {
         var accepted = new ArrayList<Supported>();
         for (Finding finding : lookup.findings().stream().limit(24).toList()) {
             if (finding == null || finding.fact() == null || finding.fact().kind != query.kind()
                     || finding.source() < 0 || finding.source() >= lookup.sources().size()) continue;
             Source source = lookup.sources().get(finding.source());
+            if (source == null || source.url() == null
+                    || MarathonUpdatesClient.sourceUrl(source.url().toASCIIString()) == null
+                    || source.publishedAt() != null && source.publishedAt().isAfter(today)) continue;
             String quote = normalize(finding.quote());
             if (quote.length() < 4 || quote.length() > 300 || !normalize(source.text()).contains(quote)) continue;
             if (!supports(query, source, finding, quote)) continue;
@@ -155,6 +183,16 @@ final class MarathonUpdates {
 
     private static boolean supports(Query query, Source source, Finding finding, String quote) {
         if (query.kind() == Kind.ATHLETE) return supportsPlan(query, source, finding, quote);
+        if (query.kind() == Kind.ATHLETE_RESULT) return supportsResult(query, source, finding, quote);
+        if (query.kind() == Kind.SCHEDULE) return supportsSchedule(query, source, finding, quote);
+        if (finding.fact() == Fact.LOTTERY_RATE) return supportsLottery(query, source, finding, quote);
+        if (finding.fact() == Fact.COURSE_NOTE) {
+            return source.official(query.officialHosts()) && source.publishedAt() != null
+                    && sameEdition(source.title(), quote, query.year()) && bindsRace(query, source.title(), quote, quote)
+                    && (query.project() == null || query.project().equals(project(quote)))
+                    && !quote.contains("://") && !quote.contains("[") && !quote.contains("<")
+                    && Fact.COURSE_NOTE.marker.matcher(quote).find();
+        }
         String statement = finding.fact() == Fact.CAPACITY
                 ? CAPACITY_CHANGE.matcher(quote).replaceAll("$1为") : quote;
         if (!sameEdition(source.title(), statement, query.year())) return false;
@@ -167,6 +205,70 @@ final class MarathonUpdates {
                         ? supportsCount(finding.fact(), value, clause)
                         : NAME.matcher(value).matches() && clause.contains(value) && !NO_PARTICIPATION.matcher(clause).find()
                             && finding.fact().marker.matcher(clause).find());
+    }
+
+    private static boolean supportsSchedule(Query query, Source source, Finding finding, String quote) {
+        if (!source.official(query.officialHosts()) || source.publishedAt() == null
+                || !sameEdition(source.title(), quote, query.year())) return false;
+        String value = normalize(finding.value());
+        Pattern temporal;
+        try {
+            if (finding.fact() == Fact.START_TIME) {
+                LocalTime time = LocalTime.parse(value);
+                if (time.getSecond() != 0 || time.getNano() != 0 || value.length() != 5) return false;
+                temporal = Pattern.compile("(?<![0-9])0?" + time.getHour() + ":"
+                        + String.format(Locale.ROOT, "%02d", time.getMinute()) + "(?![0-9])");
+            } else {
+                LocalDate date = LocalDate.parse(value);
+                if (finding.fact() == Fact.RACE_DATE && date.getYear() != query.year()) return false;
+                if (Math.abs(date.getYear() - query.year()) > 1) return false;
+                temporal = Pattern.compile(Pattern.quote(date.toString()) + "|(?<![0-9])(?:"
+                        + date.getYear() + "年)?0?" + date.getMonthValue() + "月0?" + date.getDayOfMonth() + "[日号]");
+            }
+        } catch (java.time.DateTimeException invalid) {
+            return false;
+        }
+        return PLAN_SENTENCE.splitAsStream(quote).anyMatch(clause ->
+                bindsRace(query, source.title(), quote, clause) && finding.fact().marker.matcher(clause).find()
+                        && (!NO_PARTICIPATION.matcher(clause).find() || finding.fact() != Fact.START_TIME)
+                        && (query.project() == null || finding.fact() != Fact.START_TIME
+                            || query.project().equals(project(clause)))
+                        && temporal.matcher(clause).results().count() == 1);
+    }
+
+    private static boolean supportsLottery(Query query, Source source, Finding finding, String quote) {
+        String value = normalize(finding.value()).replace(" ", "");
+        if (!source.official(query.officialHosts()) || source.publishedAt() == null
+                || !sameEdition(source.title(), quote, query.year()) || !PERCENT.matcher(value).matches()) return false;
+        if (new BigDecimal(value.substring(0, value.length() - 1)).compareTo(BigDecimal.valueOf(100)) > 0) return false;
+        return METRIC_CLAUSE.splitAsStream(quote).anyMatch(clause -> {
+            if (query.project() != null && !query.project().equals(project(clause))) return false;
+            if (!bindsRace(query, source.title(), quote, clause) || FORECAST.matcher(clause).find()
+                    || !Fact.LOTTERY_RATE.marker.matcher(clause).find()) return false;
+            var percentages = PERCENT.matcher(clause).results().limit(2).toList();
+            return percentages.size() == 1 && percentages.getFirst().group().replace(" ", "").equals(value);
+        });
+    }
+
+    private static boolean supportsResult(Query query, Source source, Finding finding, String quote) {
+        LocalDate resultDate = finding.date();
+        String race = normalize(finding.race());
+        String time = normalize(finding.value());
+        if (resultDate == null || resultDate.isBefore(query.from()) || resultDate.isAfter(query.to())
+                || source.publishedAt() == null || source.publishedAt().isBefore(resultDate)
+                || !race.matches(EVENT_NAME) || !FINISH_TIME.matcher(time).matches()
+                || (query.project() != null && !query.project().equals(project(quote)))) return false;
+        boolean datedCoverage = !hasEdition(source.title()) && !hasEdition(quote)
+                && source.publishedAt().getYear() == resultDate.getYear()
+                && !source.publishedAt().isAfter(resultDate.plusDays(7));
+        if (!datedCoverage && !sameEdition(source.title(), quote, resultDate.getYear())) return false;
+        String shortDate = "(?<![0-9])0?" + resultDate.getMonthValue() + "\\s*月\\s*0?"
+                + resultDate.getDayOfMonth() + "\\s*[日号]";
+        var datePattern = Pattern.compile(shortDate + "|" + Pattern.quote(resultDate.toString()));
+        return PLAN_SENTENCE.splitAsStream(quote).anyMatch(clause -> clause.contains(query.subject())
+                && clause.contains(race) && datePattern.matcher(clause).find()
+                && Fact.RESULT.marker.matcher(clause).find() && !NO_PARTICIPATION.matcher(clause).find()
+                && FINISH_TIME.matcher(clause).results().map(match -> match.group()).distinct().toList().equals(List.of(time)));
     }
 
     private static boolean supportsCount(Fact fact, String value, String clause) {
@@ -262,9 +364,13 @@ final class MarathonUpdates {
             if (query.kind() == Kind.LINEUP && !item.official() && finding.fact() == Fact.CONFIRMED) label = "媒体报道";
             if (query.kind() == Kind.ATHLETE) label = item.official() ? "官方公布" : "媒体报道";
             String project = item.project() == null ? "" : "（" + item.project() + "）";
-            String value = query.kind() == Kind.ATHLETE
-                    ? finding.date() + " 计划参加" + normalize(finding.race()) : normalize(finding.value());
-            if (query.kind() == Kind.REGISTRATION) value += " 人";
+            String value = switch (finding.fact()) {
+                case PLAN -> finding.date() + " 计划参加" + normalize(finding.race());
+                case RESULT -> finding.date() + " " + normalize(finding.race()) + " · " + normalize(finding.value());
+                case COURSE_NOTE -> normalize(finding.quote());
+                default -> normalize(finding.value());
+            };
+            if (query.kind() == Kind.REGISTRATION && finding.fact() != Fact.LOTTERY_RATE) value += " 人";
             String line = "- **" + label + "**" + project + " · " + value;
             lines.computeIfAbsent(line, ignored -> new ArrayList<>()).add(item.source());
         }
@@ -273,7 +379,8 @@ final class MarathonUpdates {
                         .distinct().limit(3).collect(Collectors.joining("、")))
                 .collect(Collectors.joining("\n"));
         String note = "";
-        if (query.kind() == Kind.REGISTRATION && evidence.stream().noneMatch(item -> item.finding().fact() == Fact.APPLICATIONS)) {
+        if (query.kind() == Kind.REGISTRATION && query.requested().isEmpty()
+                && evidence.stream().noneMatch(item -> item.finding().fact() == Fact.APPLICATIONS)) {
             note = "\n\n本次查到的资料未给出可核对的预报名人数。";
         }
         if (query.kind() == Kind.REGISTRATION && evidence.stream()
@@ -284,6 +391,11 @@ final class MarathonUpdates {
         }
         if (query.kind() == Kind.ATHLETE && evidence.stream().map(item -> item.finding().race()).distinct().count() > 1) {
             note = "\n\n公开来源指向不同赛事，暂无法确认最终安排。";
+        }
+        var missing = query.missing(evidence);
+        if (!missing.isEmpty()) {
+            note += "\n\n未查到可核验的" + missing.stream().sorted().map(fact -> fact.label)
+                    .collect(Collectors.joining("、")) + "。";
         }
         return "### " + query.scope() + query.kind().label + "\n\n" + result + note;
     }
@@ -299,7 +411,10 @@ final class MarathonUpdates {
     enum Kind {
         REGISTRATION("报名与参赛数据", "预报名 报名人数 参赛规模 抽签"),
         LINEUP("精英阵容", "精英选手 特邀 参赛阵容 名单"),
-        ATHLETE("参赛计划", "马拉松 参赛 下一站");
+        ATHLETE("参赛计划", "马拉松 参赛 下一站"),
+        ATHLETE_RESULT("近期比赛成绩", "马拉松 最新比赛成绩 完赛 战报"),
+        COURSE("赛道公开资料", "赛道 路线 爬升 竞赛规程"),
+        SCHEDULE("赛事时间", "比赛日期 起跑时间 报名开始 报名截止");
 
         final String label;
         final String searchTerms;
@@ -318,6 +433,13 @@ final class MarathonUpdates {
         CONFIRMED(Kind.LINEUP, "官方确认", "确认参赛|确认出战|确定参赛|报名参赛|正式公布|首发名单|参赛名单"),
         INVITED(Kind.LINEUP, "受邀", "邀请|受邀|特邀"),
         REPORTED(Kind.LINEUP, "媒体报道", "参赛|出战|领衔|阵容"),
+        LOTTERY_RATE(Kind.REGISTRATION, "中签率", "中签率|lottery (?:rate|odds)"),
+        RESULT(Kind.ATHLETE_RESULT, "完赛成绩", "完赛|冲线|夺冠|获第|获得|成绩"),
+        COURSE_NOTE(Kind.COURSE, "赛道说明", "赛道|路线|路段|爬升|坡"),
+        RACE_DATE(Kind.SCHEDULE, "比赛日期", "比赛日期|比赛时间|举行|举办|开赛|开跑|起跑"),
+        START_TIME(Kind.SCHEDULE, "起跑时间", "开赛|开跑|起跑|鸣枪"),
+        REG_OPEN(Kind.SCHEDULE, "报名开始时间", "开启报名|开始报名|报名开启|报名开始|启动报名|起开放报名|报名通道开启"),
+        REG_DEADLINE(Kind.SCHEDULE, "报名截止时间", "截止报名|报名截止|报名结束|报名时间截至|报名截至"),
         PLAN(Kind.ATHLETE, "参赛计划", "(?:将|确认|计划|会|确定)(?:去)?(?:参加|出战|参赛)|报名参赛");
 
         final Kind kind;
@@ -332,16 +454,44 @@ final class MarathonUpdates {
     }
 
     record Query(Kind kind, String subject, int year, LocalDate from, LocalDate to, String project,
-                 List<String> aliases, List<String> officialHosts) {
+                 List<String> aliases, List<String> officialHosts, Set<Fact> requested) {
+        Query(Kind kind, String subject, int year, LocalDate from, LocalDate to, String project,
+              List<String> aliases, List<String> officialHosts) {
+            this(kind, subject, year, from, to, project, aliases, officialHosts, Set.of());
+        }
+
+        Query {
+            requested = Set.copyOf(requested);
+        }
+
         String scope() {
-            return kind == Kind.ATHLETE ? subject + " " : year + " 年" + subject + (project == null ? " " : "（" + project + "）");
+            return kind == Kind.ATHLETE || kind == Kind.ATHLETE_RESULT ? subject + " "
+                    : year + " 年" + subject + (project == null ? " " : "（" + project + "）");
+        }
+
+        String storageKey() {
+            return kind + "|" + compact(subject) + "|" + year + "|" + (project == null ? "" : project);
+        }
+
+        Set<Fact> missing(List<Supported> evidence) {
+            var present = evidence.stream().map(item -> item.finding().fact()).collect(Collectors.toSet());
+            return requested.stream().filter(fact -> !present.contains(fact)).collect(Collectors.toUnmodifiableSet());
+        }
+
+        Query withRequested(Set<Fact> facts) {
+            return new Query(kind, subject, year, from, to, project, aliases, officialHosts, facts);
         }
 
         String searchText() {
             String dateOrEdition = kind == Kind.ATHLETE && from.equals(to)
                     ? from.format(DateTimeFormatter.ofPattern("uuuu年M月d日")) : Integer.toString(year);
-            if (kind == Kind.ATHLETE && from.getYear() != to.getYear()) dateOrEdition += " " + to.getYear();
-            return subject + " " + dateOrEdition + (project == null ? "" : " " + project) + " " + kind.searchTerms;
+            if ((kind == Kind.ATHLETE || kind == Kind.ATHLETE_RESULT) && from.getYear() != to.getYear()) {
+                dateOrEdition += " " + to.getYear();
+            }
+            if (kind == Kind.ATHLETE_RESULT) dateOrEdition += " " + from + " 至 " + to;
+            String terms = requested.isEmpty() ? kind.searchTerms
+                    : requested.stream().sorted().map(fact -> fact.label).collect(Collectors.joining(" "));
+            return subject + " " + dateOrEdition + (project == null ? "" : " " + project) + " " + terms;
         }
     }
 
@@ -361,8 +511,9 @@ final class MarathonUpdates {
 
     record Finding(int source, Fact fact, String value, String race, LocalDate date, String quote) {}
     record Lookup(List<Source> sources, List<Finding> findings) {}
-    private record Supported(Finding finding, Source source, boolean official, String project) {}
+    record Supported(Finding finding, Source source, boolean official, String project) {}
     private record Cached(String answer, Instant expires) {}
+    private record Admission(String content, boolean cached) {}
 
     private static void logOutcome(Query query, String status, long started) {
         LOG.info("marathon_updates kind={} status={} elapsedMs={}", query.kind(), status,

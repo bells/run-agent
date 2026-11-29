@@ -8,6 +8,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.YearMonth;
 import java.time.ZoneId;
+import java.util.EnumSet;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -46,7 +47,7 @@ public final class MarathonChat {
                     + "|(?:最近|接下来|近三个月|未来三个月|下个?月|本月|\\d{1,2}\\s*月).{0,18}"
                     + "(?:有|有哪些|有什么).{0,8}" + EVENT_WORD);
     private static final String RACE_DATE_QUESTION = "比赛(?:日期|时间)";
-    private static final Pattern SCHEDULE = Pattern.compile("赛程|赛历|竞赛规程|开跑|开赛|起跑|开幕|举办|"
+    private static final Pattern SCHEDULE = Pattern.compile("赛程|赛历|竞赛规程|开跑|开赛|起跑|开幕|举办|鸣枪|发枪|"
             + RACE_DATE_QUESTION + "|报名|截止|倒计时|什么时候|啥时候|何时|哪(?:一)?天|几月几[日号]|还[有剩]几[天周]|多久|几号");
     private static final Pattern OFFICIAL_PODIUM = Pattern.compile("官方成绩|历届成绩|上届成绩|总榜|中国籍榜|国内榜"
             + "|排名|名次|领奖台|冠军|亚军|季军|前三|战报");
@@ -54,21 +55,24 @@ public final class MarathonChat {
             + RACE_DATE_QUESTION + "|(?:什么时候|何时|哪(?:一)?天)比赛|报名|倒计时");
     private static final Pattern PODIUM_QUESTION = Pattern.compile("官方成绩|上届成绩|历届成绩|女子组成绩|男子组成绩"
             + "|(?:冠军|亚军|季军|前三).{0,5}(?:是谁|成绩|排名|是哪些)|(?:谁|哪位|哪些人).{0,8}(?:冠军|亚军|季军|前三)");
+    private static final Pattern REGISTRATION_OPEN_QUESTION = Pattern.compile(
+            "开始|开启|开放|什么时候报名|几号报名|报名时间");
+    private static final Pattern GUN_TIME_QUESTION = Pattern.compile("几点|起跑时间|开跑时间|发枪时间|发枪|鸣枪");
     private static final Pattern SCHEDULE_QUESTION = Pattern.compile("赛历|赛程|报名截止|" + RACE_DATE_QUESTION
             + "|(?:什么时候|何时|哪(?:一)?天).{0,5}(?:比赛|开跑|开赛|起跑|报名)");
-    private static final Pattern WEATHER = Pattern.compile("天气|预报|气温|温度|下雨|降雨|风力|风速|空气质量");
+    private static final Pattern WEATHER = Pattern.compile("天气|预报(?!名)|气温|温度|下雨|降雨|风力|风速|空气质量");
     private static final Pattern ADVICE = Pattern.compile("训练|备赛|减量|补给|碳水|配速|策略|穿什么|怎么穿|建议|装备|书籍"
             + "|原则|准备|热身|怎么练|如何练|提高.{0,6}成绩");
     private static final Pattern PARTICIPATION = Pattern.compile("参加|参赛|准备跑|计划跑|要跑|我.{0,14}跑");
     private static final Pattern TRAINING_WEATHER = Pattern.compile(
-            "(?:训练|热身|慢跑|晨跑|夜跑|间歇跑|长跑|跑步)(?:时段|期间|时|当天|前)?的?\\s*(?:天气|预报|气温)"
-                    + "|(?:天气|预报|气温).{0,6}(?:适合|能否|可以|是否).{0,6}(?:训练|热身|慢跑|晨跑|夜跑|跑步)");
+            "(?:训练|热身|慢跑|晨跑|夜跑|间歇跑|长跑|跑步)(?:时段|期间|时|当天|前)?的?\\s*(?:天气|预报(?!名)|气温)"
+                    + "|(?:天气|预报(?!名)|气温).{0,6}(?:适合|能否|可以|是否).{0,6}(?:训练|热身|慢跑|晨跑|夜跑|跑步)");
     private static final Pattern TRAINING_LOCATION = Pattern.compile(
             "(?:我(?:现在)?在|我住在|训练地点[是为]|训练在|在)([\\p{IsHan}]{2,12}?)"
                     + "(?=\\s*(?:[，,；;、。？！?!]|今天|明天|明早|后天|训练|跑步|热身|晨跑|夜跑))");
     private static final Pattern RACE_WEATHER = Pattern.compile(
-            "(?:比赛|赛事|开赛|开跑|起跑|赛日)[^，,。？?！!；;\\n]{0,10}(?:天气|预报|气温|下雨|降雨)"
-                    + "|(?:天气|预报|气温)[^，,。？?！!；;\\n]{0,10}(?:比赛|开跑|起跑)");
+            "(?:比赛|赛事|开赛|开跑|起跑|赛日)[^，,。？?！!；;\\n]{0,10}(?:天气|预报(?!名)|气温|下雨|降雨)"
+                    + "|(?:天气|预报(?!名)|气温)[^，,。？?！!；;\\n]{0,10}(?:比赛|开跑|起跑)");
     private static final Pattern EXPLICIT_CITY = Pattern.compile(
             "(?:^|在|查|看|想了解)([\\p{IsHan}]{2,8}(?:省|市|自治区|特别行政区))(?=.{0,16}(?:什么|哪些|赛事|比赛|马拉松))"
                     + "|在([\\p{IsHan}]{2,8}?)(?=附近|有(?:什么|哪些)|下个?月|这个月|\\d{1,2}\\s*月)");
@@ -106,7 +110,7 @@ public final class MarathonChat {
     private static final Pattern REGISTRATION_DATA = Pattern.compile(
             "预?报名(?:总?人数|人次|数|有?多少人|几人|了多少人|了多少)|(?:多少|几)人(?:预)?报名"
                     + "|(?:参赛|抽签|直通|报名|竞赛)(?:总?名额|规模)|(?:赛事|全马|半马)规模"
-                    + "|(?:参赛|起跑)(?:总?人数|有?多少人|几人)|(?:多少|几)人(?:参加|参赛|起跑)");
+                    + "|(?:参赛|起跑)(?:总?人数|有?多少人|几人)|(?:多少|几)人(?:参加|参赛|起跑)|中签率|抽签概率");
     private static final Pattern ELITE_LINEUP = Pattern.compile(
             "精英(?:选手|跑者|名单|阵容)|(?:国内|国际|国外)?名将|特邀(?:选手|名单|阵容)|参赛阵容");
     private static final String QUERY_PREFIX = "(?:(?:请问|帮我查(?:一下)?|查一下|想知道)\\s*)?";
@@ -119,6 +123,9 @@ public final class MarathonChat {
             + "\\s*(?:哪[一]?[场个站]|哪里|哪儿|什么)(?:的|一场)?"
             + "(?:马拉松|半程马拉松|半马|全马|比赛|赛事)?[\\s。？！?!]*$");
 
+    private static final Pattern RECENT_ATHLETE = Pattern.compile("^" + QUERY_PREFIX
+            + "(?:跑者|选手|运动员)?(张水华|大正|管油胜|贾俄仁加|何杰)\\s*(?:最近|近期|最新|近一个月|这个月|本月)"
+            + "[^。？！?!]{0,24}(?:成绩|战报|战绩|完赛|动态)[^。？！?!]{0,12}[。？！?!]*$");
     private static final Pattern INTERVIEW_TOPIC = Pattern.compile("采访|访谈|引述|发布会");
     private static final Pattern COURSE_TOPIC = Pattern.compile("赛道|路线");
     private static final Pattern PODIUM_ROLE = Pattern.compile("冠军|亚军|季军");
@@ -183,7 +190,7 @@ public final class MarathonChat {
         boolean participation = matches(PARTICIPATION, text);
         boolean podiumQuestion = officialPodium && (!matches(INTERVIEW_TOPIC, text) || matches(PODIUM_QUESTION, text));
         if (!weather && !podiumQuestion && !matches(SCHEDULE_QUESTION, text) && matches(NARRATIVE, text)) {
-            var narrative = narrative(text, advice);
+            var narrative = narrative(text, advice, owner);
             if (narrative.isPresent()) return narrative;
         }
         if (!(podium || weather || advice || schedule || list || participation)) return Optional.empty();
@@ -214,8 +221,9 @@ public final class MarathonChat {
         String distance = distance(text);
         LocalDate today = LocalDate.now(clock.withZone(CHINA));
         Integer year = year(text, today);
+        boolean fillOfficialResults = owner || (updates != null && year != null && podium);
         String podiumText = race != null && podium
-                ? MarathonAnswerText.podium(marathons.podium(race, year, category(text), distance, owner,
+                ? MarathonAnswerText.podium(marathons.podium(race, year, category(text), distance, fillOfficialResults,
                         owner && text.contains("刷新")))
                 : "";
         if (!podiumText.isEmpty() && !(advice || weather || schedule)) {
@@ -234,6 +242,10 @@ public final class MarathonChat {
                 .toList();
         String content = podiumText.isEmpty() ? "" : podiumText + "\n\n";
         content += MarathonAnswerText.calendar(calendar, entries, distance);
+        if (updates != null && race != null && schedule && !podium) {
+            String fallback = scheduleFallback(text, race, year, distance, entries, owner);
+            if (!fallback.isBlank()) content += "\n\n" + fallback;
+        }
 
         AdviceContext planned = context.withChatHints(message);
         CalendarEntry raceEntry = race != null && entries.size() == 1 ? entries.getFirst() : null;
@@ -256,9 +268,16 @@ public final class MarathonChat {
         return Optional.of(new Reply(content, modelContext, advice, weatherPlan.context(), weatherPlan.note()));
     }
 
-    private Optional<Reply> narrative(String text, boolean advice) {
+    private Optional<Reply> narrative(String text, boolean advice, boolean owner) {
+        var raceIds = raceEvidence == null ? java.util.Set.<String>of() : raceEvidence.raceIdsInQuestion(text);
+        if (raceIds.isEmpty() && matches(COURSE_TOPIC, text)) {
+            var races = mentionedRaces(text);
+            if (races.size() == 1) {
+                return marathons.series().stream().filter(item -> item.name().equals(races.getFirst())).findFirst()
+                        .flatMap(series -> courseFallback(text, series, owner));
+            }
+        }
         if (raceEvidence == null) return Optional.empty();
-        var raceIds = raceEvidence.raceIdsInQuestion(text);
         if (raceIds.isEmpty()) {
             return !advice && matches(RACE_WORD, text)
                     ? Optional.of(Reply.facts("目前没有匹配这场赛事的已核对公开资料。"))
@@ -281,7 +300,13 @@ public final class MarathonChat {
                 sources = sources.stream().filter(match -> match.text().contains(requested)).toList();
             }
         }
-        if (sources.isEmpty()) return Optional.of(Reply.facts("目前没有匹配该届次和主题的已核对公开资料。"));
+        if (sources.isEmpty()) {
+            if (kind == MarathonEvidenceIndex.Kind.COURSE_GUIDE) {
+                var series = marathons.series().stream().filter(item -> item.seriesId().equals(raceId)).findFirst();
+                if (series.isPresent()) return courseFallback(text, series.orElseThrow(), owner);
+            }
+            return Optional.of(Reply.facts("目前没有匹配该届次和主题的已核对公开资料。"));
+        }
         String passages = sources.stream().map(match -> {
             var citation = match.citation();
             return "- " + citation.year() + " 届 · " + match.text() + "\n  出处 " + citation.publisher()
@@ -291,9 +316,57 @@ public final class MarathonChat {
                 false, AdviceContext.NONE, "", true));
     }
 
-    private Optional<Reply> update(String text, boolean owner) {
-        var athlete = UPCOMING_ATHLETE.matcher(text.strip());
+    private String scheduleFallback(String text, String race, Integer year, String distance,
+                                    List<CalendarEntry> entries, boolean owner) {
+        var fields = EnumSet.noneOf(MarathonUpdates.Fact.class);
+        Event event = entries.size() == 1 ? entries.getFirst().event() : null;
+        if (text.contains("报名") && matches(REGISTRATION_OPEN_QUESTION, text)) {
+            fields.add(MarathonUpdates.Fact.REG_OPEN);
+        }
+        if (text.contains("报名") && text.contains("截止") && (event == null || event.regDeadline() == null)) {
+            fields.add(MarathonUpdates.Fact.REG_DEADLINE);
+        }
+        if (matches(GUN_TIME_QUESTION, text)
+                && (event == null || distance == null && event.startTimes().isEmpty()
+                    || distance != null && !event.startTimes().containsKey(Distance.valueOf(distance)))) {
+            fields.add(MarathonUpdates.Fact.START_TIME);
+        }
+        if (event == null && !text.contains("报名") && matches(OFFICIAL_SCHEDULE, text)) {
+            fields.add(MarathonUpdates.Fact.RACE_DATE);
+        }
+        if (fields.isEmpty()) return "";
+        var series = marathons.series().stream().filter(item -> item.name().equals(race)).findFirst().orElse(null);
+        if (series == null || series.officialHosts().isEmpty()) return "";
+        int edition = year != null ? year : event != null ? event.year() : LocalDate.now(clock.withZone(CHINA)).getYear();
+        var query = new MarathonUpdates.Query(MarathonUpdates.Kind.SCHEDULE, race, edition, null, null,
+                project(text), series.aliases(), series.officialHosts(), fields);
+        return updates.answer(query, owner);
+    }
+
+    private Optional<Reply> courseFallback(String text, Series series, boolean owner) {
+        if (updates == null || series.officialHosts().isEmpty()) return Optional.empty();
         LocalDate today = LocalDate.now(clock.withZone(CHINA));
+        Integer requestedYear = year(text, today);
+        var query = new MarathonUpdates.Query(MarathonUpdates.Kind.COURSE, series.name(),
+                requestedYear == null ? today.getYear() : requestedYear, null, null, project(text),
+                series.aliases(), series.officialHosts(), EnumSet.of(MarathonUpdates.Fact.COURSE_NOTE));
+        return Optional.of(Reply.facts(updates.answer(query, owner)));
+    }
+
+    private Optional<Reply> update(String text, boolean owner) {
+        LocalDate today = LocalDate.now(clock.withZone(CHINA));
+        var recent = RECENT_ATHLETE.matcher(text.strip());
+        if (recent.matches()) {
+            String name = recent.group(1);
+            LocalDate from = text.contains("本月") || text.contains("这个月") ? today.withDayOfMonth(1) : today.minusDays(29);
+            String project = project(text);
+            var local = marathons.athlete(name).stream().filter(row -> !row.raceDate().isBefore(from))
+                    .filter(row -> project == null || project.equals(project(row.distance()))).toList();
+            if (!local.isEmpty()) return Optional.of(Reply.facts(MarathonAnswerText.athlete(local, from + " 至 " + today)));
+            return Optional.of(Reply.facts(updates.answer(new MarathonUpdates.Query(MarathonUpdates.Kind.ATHLETE_RESULT,
+                    name, today.getYear(), from, today, project, List.of(), List.of()), owner)));
+        }
+        var athlete = UPCOMING_ATHLETE.matcher(text.strip());
         if (athlete.matches()) {
             String name = athlete.group(1);
             if (name.matches(".*(?:[我你他她它们谁]|同事|同学|朋友|队友|跑友|家人|孩子|姓名|名字).*")) return Optional.empty();
@@ -337,11 +410,28 @@ public final class MarathonChat {
             edition = marathons.calendar(null, null, distance, 1, race, false, false).events().stream()
                     .findFirst().map(entry -> entry.event().year()).orElse(today.getYear());
         }
-        String project = distance == null ? null : Distance.HALF_MARATHON.name().equals(distance) ? "半马" : "全马";
+        var fields = EnumSet.noneOf(MarathonUpdates.Fact.class);
+        if (kind == MarathonUpdates.Kind.REGISTRATION) {
+            if (text.contains("中签率") || text.contains("抽签概率")) fields.add(MarathonUpdates.Fact.LOTTERY_RATE);
+            if (text.contains("预报名") || text.contains("多少人报名") || text.contains("报名人数") || text.contains("报名多少")) {
+                fields.add(MarathonUpdates.Fact.APPLICATIONS);
+            }
+            if (text.contains("名额") || text.contains("规模")) fields.add(MarathonUpdates.Fact.CAPACITY);
+            if (text.contains("实际参赛") || text.contains("实际起跑")) fields.add(MarathonUpdates.Fact.STARTERS);
+        }
         var query = new MarathonUpdates.Query(kind, race, edition == null ? today.getYear() : edition,
-                null, null, project, series == null ? List.of() : series.aliases(),
-                series == null ? List.of() : series.officialHosts());
+                null, null, project(text), series == null ? List.of() : series.aliases(),
+                series == null ? List.of() : series.officialHosts(), fields);
         return Optional.of(Reply.facts(updates.answer(query, owner)));
+    }
+
+    private static String project(String text) {
+        String distance = distance(text);
+        return distance == null ? null : project(Distance.valueOf(distance));
+    }
+
+    private static String project(Distance distance) {
+        return distance == Distance.HALF_MARATHON ? "半马" : "全马";
     }
 
     private List<String> mentionedRaces(String text) {

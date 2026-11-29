@@ -28,11 +28,13 @@ services:
       RUN_AGENT_MARATHON_SUB_THREE_SNAPSHOT: /marathon-data/marathon-sub3.json
       RUN_AGENT_MARATHON_EVIDENCE_CORPUS: /marathon-data/marathon-evidence.json
       RUN_AGENT_CONVERSATIONS_DIR: /var/lib/run-agent/conversations
+      RUN_AGENT_MARATHON_FACT_DIR: /var/lib/run-agent/marathon-facts
       RUN_AGENT_MARATHON_PODIUM_DIR: /var/lib/run-agent/marathon-podiums
     ports:
       - "127.0.0.1:18080:8080"
     volumes:
       - run-conversations:/var/lib/run-agent/conversations
+      - run-marathon-facts:/var/lib/run-agent/marathon-facts
       - run-marathon-podiums:/var/lib/run-agent/marathon-podiums
       - type: bind
         source: ${RUN_AGENT_MARATHON_DATA_DIR:-./marathon-data}
@@ -61,3 +63,4 @@ services:
 volumes:
   run-conversations:
   run-marathon-podiums:
+  run-marathon-facts:

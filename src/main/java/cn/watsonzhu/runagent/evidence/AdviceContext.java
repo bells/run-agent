@@ -11,8 +11,20 @@ import tools.jackson.databind.JsonNode;
 public record AdviceContext(String city, LocalDateTime runningAt, String goal, RelativeTime relativeTime) {
     public static final AdviceContext NONE = new AdviceContext(null, null);
     private static final Set<String> FIELDS = Set.of("city", "runningAt", "goal");
+    private static final String DAY = "今天|今晚|今早|明天|明晚|明早|后天|现在|当前";
+    private static final String CITY = "([\\p{IsHan}]{2,8}?|[A-Za-z][A-Za-z .'-]{1,40}?)";
+    private static final String WEATHER = "(?:天气|气温|降水|风速|空气质量)";
+    private static final String RUN_DECISION = "(?:适合|能否|能不能|可以|能跑)";
     private static final Pattern CHAT_CITY = Pattern.compile(
-            "(?:我(?:现在)?在|我住在|地点[是为])([\\p{IsHan}A-Za-z· ]{1,30})(?=[，,。；;！？!?]|$)");
+            "(?:我(?:现在)?在|我住在|地点[是为])" + CITY + "\\s*(?=[，,。；;！？!?]|$|"
+                    + DAY + "|" + WEATHER + "|" + RUN_DECISION + ")");
+    private static final Pattern FORECAST_CITY = Pattern.compile(
+            "(?:^|[，,。；;！？!?])\\s*(?:(?:请问|结合|看看|查一下|想知道|想问|帮我查|根据|在)\\s*)?"
+                    + "(?:(?:" + DAY + ")\\s*" + CITY + "(?:的)?\\s*(?=" + WEATHER + "|" + RUN_DECISION + ")"
+                    + "|" + CITY + "\\s*(?=(?:" + DAY + ")\\s*(?:的)?(?:" + WEATHER + "|" + RUN_DECISION + ")"
+                    + "|(?:的)?" + WEATHER + "(?:怎么样|如何|预报|[？?，,。]|$)))");
+    private static final Pattern CURRENT_DAY = Pattern.compile("今天|现在|当前");
+    private static final Pattern DAY_HINT = Pattern.compile("(?:" + DAY + ")");
     private static final Pattern CHAT_TIME = Pattern.compile(
             "(今天|今晚|今早|明天|明晚|明早|后天)\\s*(凌晨|早上|上午|中午|下午|傍晚|晚上)?\\s*"
                     + "(\\d{1,2}|[零一二两三四五六七八九十]{1,3})(?:[:：]([0-5]\\d)|点(半)?)");
@@ -44,20 +56,32 @@ public record AdviceContext(String city, LocalDateTime runningAt, String goal, R
 
     public AdviceContext withChatHints(String message) {
         var matcher = CHAT_CITY.matcher(message);
-        String resolvedCity = matcher.find() ? matcher.group(1).strip() : city;
-        return new AdviceContext(resolvedCity, runningAt, goal,
-                runningAt == null ? relativeTime(message) : null);
+        var forecastCity = FORECAST_CITY.matcher(message);
+        String resolvedCity = matcher.find() ? matcher.group(1).strip()
+                : forecastCity.find() ? (forecastCity.group(1) == null ? forecastCity.group(2) : forecastCity.group(1)).strip()
+                : city;
+        RelativeTime explicit = relativeTime(message);
+        boolean requestsCurrentTime = CURRENT_DAY.matcher(message).find();
+        return new AdviceContext(resolvedCity, explicit == null && !requestsCurrentTime ? runningAt : null, goal, explicit);
     }
 
     LocalDateTime resolveTime(LocalDateTime now) {
         if (runningAt != null) return runningAt;
         if (relativeTime == null) return now;
-        return now.toLocalDate().plusDays(relativeTime.days()).atTime(relativeTime.time());
+        return now.toLocalDate().plusDays(relativeTime.days())
+                .atTime(relativeTime.time() == null ? now.toLocalTime() : relativeTime.time());
     }
 
     private static RelativeTime relativeTime(String message) {
         var match = CHAT_TIME.matcher(message);
-        if (!match.find()) return null;
+        if (!match.find()) {
+            var hint = DAY_HINT.matcher(message);
+            if (!hint.find()) return null;
+            String day = hint.group();
+            if ("今天".equals(day) || "现在".equals(day) || "当前".equals(day)) return null;
+            return new RelativeTime(day.startsWith("明") ? 1 : day.startsWith("后") ? 2 : 0,
+                    day.endsWith("晚") ? LocalTime.of(19, 0) : day.endsWith("早") ? LocalTime.of(7, 0) : null);
+        }
         String day = match.group(1);
         String period = match.group(2) == null ? day : match.group(2);
         int hour = hour(match.group(3));

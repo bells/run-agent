@@ -1,6 +1,7 @@
 package cn.watsonzhu.runagent.agent;
 
 import java.time.Duration;
+import cn.watsonzhu.runagent.service.SiteChatRoute;
 import cn.watsonzhu.runagent.observability.RunAgentObservation;
 import java.util.Arrays;
 import java.util.ArrayList;
@@ -125,7 +126,7 @@ public class RunAgentService {
     private String privateChatContent(String message, String evidence, List<ChatHistory.Entry> history, String responseFormat) {
         try {
             var request = chatClient.prompt()
-                    .system(prompts.chatSystemPrompt()
+                    .system(prompts.siteChatSystemPrompt() + "\nInitial intent: " + SiteChatRoute.detect(message).promptKey()
                             + """
 
                             This entry has no access to personal running data. For personal statistics, say the data is unavailable.

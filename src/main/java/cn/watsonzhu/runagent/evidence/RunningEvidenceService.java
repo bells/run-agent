@@ -50,7 +50,7 @@ public class RunningEvidenceService {
             String contextText = "Knowledge status: " + books.evidence().status()
                     + "\n" + books.promptContext()
                     + "\nWeather status: " + weather.status()
-                    + (weather.status() == EvidenceStatus.READY ? "\n" + weather : "");
+                    + (weather.status() == EvidenceStatus.READY ? "\n" + weather + "\n" + weather.sessionGuidance() : "");
             return new Bundle(new Evidence(books.evidence(), weather), contextText, books.excerpts(), books.citationCandidates());
         }).block();
     }
@@ -133,7 +133,37 @@ public class RunningEvidenceService {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Weather(EvidenceStatus status, String city, String timezone, String validAt,
                           String observedAt, Double temperatureC, Double apparentTemperatureC,
-                          Integer precipitationProbability, Double windKph, Integer europeanAqi) {
+                          Integer precipitationProbability, Double windKph, Integer europeanAqi,
+                          @com.fasterxml.jackson.annotation.JsonIgnore Double gustKph,
+                          @com.fasterxml.jackson.annotation.JsonIgnore Integer weatherCode) {
+        public Weather(EvidenceStatus status, String city, String timezone, String validAt,
+                       String observedAt, Double temperatureC, Double apparentTemperatureC,
+                       Integer precipitationProbability, Double windKph, Integer europeanAqi) {
+            this(status, city, timezone, validAt, observedAt, temperatureC, apparentTemperatureC,
+                    precipitationProbability, windKph, europeanAqi, null, null);
+        }
+
+        public boolean hasAdverseConditions() {
+            boolean severeWeather = weatherCode != null && switch (weatherCode) {
+                case 56, 57, 65, 66, 67, 71, 73, 75, 77, 82, 85, 86, 95, 96, 99 -> true;
+                default -> false;
+            };
+            boolean strongWind = (windKph != null && windKph >= 40) || (gustKph != null && gustKph >= 60);
+            Double feelsLike = apparentTemperatureC == null ? temperatureC : apparentTemperatureC;
+            return status == EvidenceStatus.READY && (severeWeather || strongWind
+                    || (feelsLike != null && feelsLike <= -15) || (europeanAqi != null && europeanAqi > 60));
+        }
+
+        private String sessionGuidance() {
+            if (hasAdverseConditions()) {
+                return "Conservative session guidance: recommend rescheduling outdoor running or indoor aerobic work. "
+                        + "Explain the applicable measured weather risk and keep the indoor option practical.";
+            }
+            return "Session guidance: distinguish a short easy run from intervals or a long run. "
+                    + "Report precipitation as probability, and disclose missing observations, including AQI if absent. "
+                    + "Weather evidence alone cannot establish route safety.";
+        }
+
         static Weather status(EvidenceStatus status) {
             return new Weather(status, null, null, null, null, null, null, null, null, null);
         }

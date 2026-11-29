@@ -28,14 +28,18 @@ class WeatherEvidenceServiceTest {
         ToolCallback forecast = mock(ToolCallback.class);
         when(catalog.findTool("weather", "openmeteo_search_locations")).thenReturn(Optional.of(search));
         when(catalog.findTool("weather", "openmeteo_get_forecast")).thenReturn(Optional.of(forecast));
-        when(catalog.findTool("weather", "openmeteo_get_air_quality")).thenReturn(Optional.empty());
+        ToolCallback air = mock(ToolCallback.class);
+        when(catalog.findTool("weather", "openmeteo_get_air_quality")).thenReturn(Optional.of(air));
+        when(air.call(any(), any())).thenReturn("""
+                {"hourly":[{"time":"2026-11-20T19:00","european_aqi":42}]}
+                """);
         when(search.call(any(), any())).thenReturn("""
                 {"results":[{"name":"上海","latitude":31.2,"longitude":121.5,"timezone":"Asia/Shanghai","population":24874500},
                 {"name":"上海","latitude":29.3,"longitude":121.1,"timezone":"Asia/Shanghai","population":null}]}
                 """);
         when(forecast.call(any(), any())).thenReturn("""
                 {"hourly":[{"time":"2026-11-20T18:00","temperature_2m":18.1,"precipitation_probability":0},
-                {"time":"2026-11-20T19:00","temperature_2m":17.5,"precipitation_probability":30}]}
+                {"time":"2026-11-20T19:00","temperature_2m":17.5,"precipitation_probability":30,"wind_speed_10m":20,"wind_gusts_10m":34,"weather_code":61}]}
                 """);
         var weather = new WeatherEvidenceService(beans, new JsonMapper(),
                 Clock.fixed(Instant.parse("2026-11-20T09:00:00Z"), ZoneOffset.UTC))
@@ -44,6 +48,10 @@ class WeatherEvidenceServiceTest {
         assertThat(weather.validAt()).isEqualTo("2026-11-20T19:00");
         assertThat(weather.temperatureC()).isEqualTo(17.5);
         assertThat(weather.precipitationProbability()).isEqualTo(30);
+        assertThat(weather.windKph()).isEqualTo(20);
+        assertThat(weather.gustKph()).isEqualTo(34);
+        assertThat(weather.weatherCode()).isEqualTo(61);
+        assertThat(weather.europeanAqi()).isEqualTo(42);
         verify(forecast).call(argThat(payload -> payload.contains("31.2")
                 && payload.contains("121.5") && payload.contains("Asia/Shanghai")
                 && !payload.contains("上海")), any());

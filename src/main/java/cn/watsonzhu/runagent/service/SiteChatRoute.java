@@ -1,0 +1,71 @@
+package cn.watsonzhu.runagent.service;
+
+import java.text.Normalizer;
+import java.util.regex.Pattern;
+
+/** Host routing decisions for the versioned website chat. */
+public record SiteChatRoute(Intent intent, boolean forecast, boolean books, boolean visitorHistory,
+                            boolean siteFeatures, boolean urgentInjury) {
+    public enum Intent {
+        OWNER_ACTIVITY, PERSONAL_TRAINING_DECISION, RACE_AND_ATHLETE_INFO, GEAR_AND_METRICS, INJURY_AND_SCIENCE
+    }
+
+    private static final Pattern OWNER = Pattern.compile("站主|博主|(?i:\\bWatson\\b)");
+    private static final Pattern RUN_HISTORY = Pattern.compile(
+            "跑量|跑了|跑过|跑了多少|跑多少|跑几次|跑步记录|训练(?:记录|情况|量)|配速|长距离|最长|路线|城市|明细|跑得(?:怎么样|如何)|个人最佳|最好成绩|(?i:\\bPB\\b)|跑步状态|去哪(?:里|儿).{0,4}跑");
+    private static final Pattern MY_HISTORY = Pattern.compile(
+            "^(?:请问|帮我查(?:一下)?|查一下)?\\s*(?:我(?:自己|的)?|本人)(?:最近|过去|今年|去年|上个?月|本月|上周|这周|跑步记录|训练记录|全马|半马|个人最佳|(?i:PB))[^，。？！?!]{0,32}$");
+    private static final Pattern ADVICE = Pattern.compile(
+            "训练建议|怎么训练|怎么练|如何练|训练计划|备赛|准备|热身|补给|配速|减量|穿什么|怎么穿|装备|书籍|调整|注意什么|影响|原理"
+                    + "|(?:适合|能否|能不能|可以|能跑).{0,10}(?:跑|训练|公里)");
+    private static final Pattern WEATHER = Pattern.compile(
+            "天气|预报(?!名)|气温|体感温度|室外温度|下雨|降雨|降水|下雪|降雪|风力|风速|空气质量|湿度|(?i:\\bAQI\\b)"
+                    + "|(?:现在|今天|今晚|明天|明早|明晚|后天).{0,16}(?:适合|能否|能不能|可以|能).{0,10}(?:跑|训练)");
+    private static final Pattern FORECAST_TIME = Pattern.compile(
+            "预报(?!名)|现在|当前|今天|今晚|明天|明早|明晚|后天|周末|这周|下周|会不会|几度"
+                    + "|天气(?:怎么样|如何)(?:[啊呢吗，,。？！?!]|\\s*$)");
+    private static final Pattern TRAINING_PLAN = Pattern.compile(
+            "备赛|训练计划|制定.{0,8}计划|准备.{0,12}(?:半马|全马|马拉松)|(?:半马|全马|马拉松).{0,12}(?:怎么|如何)准备");
+    private static final Pattern SCIENCE = Pattern.compile(
+            "疼|膝痛|脚痛|足底痛|刺痛|受伤|伤病|扭伤|拉伤|肿胀|黑指甲|髂胫束|筋膜炎|拉伸|热身|恢复|补给|碳水");
+    private static final Pattern URGENT = Pattern.compile(
+            "(?:持续|反复|一直|好几天|突然|剧烈|越来越|不能负重|无法负重).{0,12}(?:疼|痛|肿|受伤|扭伤|拉伤)"
+                    + "|(?:疼|痛|肿).{0,12}(?:持续|了好几天|了[两三四五六七八九十0-9]+天|越来越|不能负重|无法负重)"
+                    + "|疑似.{0,8}(?:骨折|扭伤|拉伤|急性)|(?:摔|扭|崴|听到.{0,4}响).{0,8}(?:肿|无法走|不能走|不能负重)"
+                    + "|(?:刚|跑步时).{0,8}(?:崴脚|扭了|扭伤|拉伤)");
+    private static final Pattern GEAR = Pattern.compile(
+            "跑鞋|碳板|鞋款|手表|装备|心率漂移|乳酸阈值|步频|步幅|训练负荷|有氧解耦|(?i:\\b(?:ATL|CTL|TSB|VO2max)\\b)");
+    private static final Pattern SITE = Pattern.compile("run\\.watsonzhu\\.cn|run[- ]?agent|watson running|这个网站|这个站点|这个助手|站点看板|跑步之旅",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern FUNCTION = Pattern.compile("功能|怎么用|如何用|哪里|在哪|怎么看|什么|可以|能做|入口|打开");
+    private static final Pattern RACE = Pattern.compile(
+            "赛历|中签率|破三.{0,6}(?:排名|人数|统计)|参赛阵容|(?:马拉松|半马|全马|赛事).{0,15}(?:报名|开跑|开赛|赛道|冠军|领奖台|战报|何时|几号)"
+                    + "|(?:张水华|大正|管油胜|贾俄仁加|何杰).{0,12}(?:最新|最近|近期|成绩|战报|动态|下一)");
+
+    public static SiteChatRoute detect(String message) {
+        String text = Normalizer.normalize(message, Normalizer.Form.NFKC).strip();
+        boolean advice = ADVICE.matcher(text).find();
+        boolean forecast = WEATHER.matcher(text).find()
+                && (!advice || FORECAST_TIME.matcher(text).find());
+        boolean science = SCIENCE.matcher(text).find();
+        boolean urgent = URGENT.matcher(text).find();
+        boolean site = SITE.matcher(text).find() && FUNCTION.matcher(text).find();
+        boolean visitorHistory = MY_HISTORY.matcher(text.replaceFirst("[。？！?!]$", "")).matches()
+                && RUN_HISTORY.matcher(text).find() && !ADVICE.matcher(text).find();
+        Intent intent;
+        if (urgent) intent = Intent.INJURY_AND_SCIENCE;
+        else if (OWNER.matcher(text).find() && RUN_HISTORY.matcher(text).find()) intent = Intent.OWNER_ACTIVITY;
+        else if (site) intent = Intent.GEAR_AND_METRICS;
+        else if (RACE.matcher(text).find()) intent = Intent.RACE_AND_ATHLETE_INFO;
+        else if (forecast || TRAINING_PLAN.matcher(text).find()) intent = Intent.PERSONAL_TRAINING_DECISION;
+        else if (science) intent = Intent.INJURY_AND_SCIENCE;
+        else if (GEAR.matcher(text).find()) intent = Intent.GEAR_AND_METRICS;
+        else intent = Intent.PERSONAL_TRAINING_DECISION;
+        return new SiteChatRoute(intent, forecast && !urgent, !forecast || advice,
+                visitorHistory && intent != Intent.OWNER_ACTIVITY, site && intent == Intent.GEAR_AND_METRICS, urgent);
+    }
+
+    public String promptKey() {
+        return intent.name().toLowerCase(java.util.Locale.ROOT);
+    }
+}

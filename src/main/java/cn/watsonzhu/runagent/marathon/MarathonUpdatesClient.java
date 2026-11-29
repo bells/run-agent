@@ -3,6 +3,7 @@ package cn.watsonzhu.runagent.marathon;
 import java.net.URI;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -32,6 +33,9 @@ final class MarathonUpdatesClient {
     private static final URI ENDPOINT = URI.create("https://api.tavily.com/search");
     private static final int MAX_RESULTS = 8;
     private static final Pattern LINK_HOST = Pattern.compile("(?:[a-z0-9-]+\\.)+[a-z][a-z0-9-]+");
+    private static final Pattern PUBLICATION = Pattern.compile(
+            "(?:发布时间|发布日期|发稿时间|published(?: on| at)?)\\s*[:：]?\\s*([0-9]{4}-[0-9]{2}-[0-9]{2})",
+            Pattern.CASE_INSENSITIVE);
     private static final Duration SEARCH_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration EXTRACT_TIMEOUT = Duration.ofSeconds(10);
     private static final String PROMPT = """
@@ -45,12 +49,18 @@ final class MarathonUpdatesClient {
             REGISTRATION facts: APPLICATIONS for pre-registration or lottery applicants, REGISTERED for
             registration figures without the pre-registration label, CAPACITY for places or announced capacity,
             STARTERS for actual starters or participants. Use value for the published quantity without the
-            人/名/个 unit. Keep qualifiers such as 约 or 超过. Never substitute capacity for applications.
+            人/名/个 unit. LOTTERY_RATE is a percentage explicitly published by the organizer; do not calculate it
+            or infer it from any totals. Keep qualifiers such as 约 or 超过. Never substitute capacity for applications.
             LINEUP facts: INVITED for invitations, CONFIRMED for an explicitly confirmed entry or a confirmed
             start list, REPORTED for a sourced report of participation. Use value for the exact name of one
             athlete per finding. Bare guest appearances, rumors, and withdrawals are not participation.
             ATHLETE facts: use PLAN, the exact race name, and the race date as YYYY-MM-DD. The quote must
             contain the named runner, race, and race date, and describe the runner's participation plan.
+            ATHLETE_RESULT facts: use RESULT, the exact race, date as YYYY-MM-DD and finish time as H:MM:SS.
+            The same sentence must give the requested athlete, race, date and finish time.
+            COURSE facts: use COURSE_NOTE with a short excerpt describing the requested race edition's course.
+            SCHEDULE facts: use RACE_DATE, START_TIME, REG_OPEN, or REG_DEADLINE.
+            Use YYYY-MM-DD for dates and local HH:MM for the gun time. Return only explicitly published dates or times.
             Omit fields that do not apply. Do not generate URLs or a prose answer.
             """;
 
@@ -82,7 +92,7 @@ final class MarathonUpdatesClient {
             return index + " | " + source.title() + "\n" + source.text();
         }).collect(Collectors.joining("\n\n"));
         String scope = query.searchText();
-        if (query.kind() == Kind.ATHLETE) scope += "\nDate range: " + query.from() + " to " + query.to();
+        if (query.from() != null && query.to() != null) scope += "\nDate range: " + query.from() + " to " + query.to();
         String input = "Query type: " + query.kind() + "\nScoped query: " + scope + "\n\nSearch excerpts:\n" + excerpts;
         var extraction = Mono.fromCallable(() -> extract(input)).subscribeOn(Schedulers.boundedElastic())
                 .block(EXTRACT_TIMEOUT);
@@ -94,7 +104,8 @@ final class MarathonUpdatesClient {
 
     private List<Source> search(Query query) {
         var body = Map.of(
-                "query", query.searchText(), "topic", "general", "search_depth", "advanced",
+                "query", query.searchText(), "topic", query.kind() == Kind.ATHLETE_RESULT ? "news" : "general",
+                "search_depth", "advanced",
                 "chunks_per_source", 2, "max_results", MAX_RESULTS, "include_answer", false,
                 "include_raw_content", false);
         var response = http.post().uri(ENDPOINT).headers(headers -> headers.setBearerAuth(apiKey))
@@ -113,7 +124,7 @@ final class MarathonUpdatesClient {
             String text = clip(node.path("content").asString(""), 1500);
             if (url != null && !text.isBlank()) {
                 sources.putIfAbsent(url, new Source(clip(node.path("title").asString(""), 180), url,
-                        date(node.path("published_date").asString("")), text));
+                        publicationDate(node.path("published_date").asString(""), text), text));
             }
         });
         return List.copyOf(sources.values());
@@ -157,12 +168,22 @@ final class MarathonUpdatesClient {
         return clean.substring(0, stop);
     }
 
+    private static LocalDate publicationDate(String providerDate, String excerpt) {
+        LocalDate date = date(providerDate);
+        if (date != null) return date;
+        var published = PUBLICATION.matcher(excerpt);
+        return published.find() ? date(published.group(1)) : null;
+    }
+
     private static LocalDate date(String value) {
-        if (value.length() < 10) return null;
         try {
-            return LocalDate.parse(value.substring(0, 10));
-        } catch (DateTimeParseException exception) {
-            return null;
+            return LocalDate.parse(value);
+        } catch (DateTimeParseException invalidDate) {
+            try {
+                return OffsetDateTime.parse(value).toLocalDate();
+            } catch (DateTimeParseException invalidTimestamp) {
+                return null;
+            }
         }
     }
 

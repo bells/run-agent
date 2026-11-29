@@ -33,7 +33,7 @@ public class RunningTools {
         this.runningDataService = runningDataService;
     }
 
-    @Tool(name = "getRunningSummary", description = "Get the user's real historical running statistics "
+    @Tool(name = "getRunningSummary", description = "Get real historical running statistics for the configured runner "
             + "for an inclusive date range. Use for own run count, total distance or duration. "
             + "Call separately for each period in a comparison. Do not use for general knowledge.")
     public RunningSummary getRunningSummary(

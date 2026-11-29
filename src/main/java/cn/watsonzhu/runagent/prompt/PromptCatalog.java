@@ -17,6 +17,7 @@ public class PromptCatalog {
     private static final String CURRENT_DATE_TOKEN = "{{CURRENT_DATE}}";
 
     private final String chatSystemPrompt;
+    private final String siteChatSystemPrompt;
     private final String intentSystemPrompt;
     private final String agentSystemPrompt;
     private final String trainingAnalysisWorkflowSystemPrompt;
@@ -50,6 +51,7 @@ public class PromptCatalog {
 
     public PromptCatalog(Resource chatSystemPrompt, Resource intentSystemPrompt, Resource agentSystemPrompt, Clock clock) {
         this.chatSystemPrompt = read(chatSystemPrompt);
+        this.siteChatSystemPrompt = read(new ClassPathResource("prompts/site-chat-system.txt"));
         this.intentSystemPrompt = read(intentSystemPrompt);
         this.agentSystemPrompt = read(agentSystemPrompt);
         this.trainingAnalysisWorkflowSystemPrompt = read(new ClassPathResource("prompts/training-analysis-workflow-system.txt"));
@@ -69,6 +71,11 @@ public class PromptCatalog {
     public String chatSystemPrompt() {
         // 每次请求再填入今天的日期，使模型能把“今年”“最近 30 天”转换成具体的 Tool 参数。
         return chatSystemPrompt.replace(CURRENT_DATE_TOKEN, LocalDate.now(clock).toString());
+    }
+
+    public String siteChatSystemPrompt() {
+        return siteChatSystemPrompt.replace(CURRENT_DATE_TOKEN,
+                LocalDate.now(clock.withZone(java.time.ZoneId.of("Asia/Shanghai"))).toString());
     }
 
     public String runningBookCitationsPrompt() { return runningBookCitationsPrompt; }

@@ -1,6 +1,7 @@
 package cn.watsonzhu.runagent.marathon;
 
 import java.net.URI;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -8,14 +9,28 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.controller.PrivateChatController;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
+import io.micrometer.observation.ObservationRegistry;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.model.Generation;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.test.web.reactive.server.WebTestClient;
+import org.springframework.web.reactive.function.client.ClientResponse;
+import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Mono;
 
 import static cn.watsonzhu.runagent.marathon.MarathonUpdates.*;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -49,7 +64,76 @@ class MarathonUpdatesHttpTest {
     }
 
     @Test
-    void recognizesNamedRacesAndDoesNotSendTrainingOrRegistrationDeadlineToSearch() {
+    void searchesOnlyTheMissingFieldAndReusesVerifiedFactsAfterRestart(@TempDir Path directory) {
+        var official = URI.create("https://race.example.org/applications");
+        var applications = new Query(Kind.REGISTRATION, "上海马拉松", 2026, null, null,
+                null, List.of("上马"), List.of("race.example.org"), Set.of(Fact.APPLICATIONS));
+        try (var first = new MarathonFactStore(directory, CLOCK)) {
+            String quote = "预报名人数为10万人。";
+            var updates = new MarathonUpdates(CLOCK, 12, 24, query -> new Lookup(
+                    List.of(new Source("2026上海马拉松", official, LocalDate.parse("2026-09-01"), quote)),
+                    List.of(new Finding(0, Fact.APPLICATIONS, "10万", null, null, quote))), first);
+            assertThat(updates.answer(applications, false)).contains("10万");
+        }
+
+        var requests = new AtomicInteger();
+        WebClient tavily = WebClient.builder().exchangeFunction(request -> {
+            requests.incrementAndGet();
+            assertThat(request.url()).isEqualTo(URI.create("https://api.tavily.com/search"));
+            return Mono.just(ClientResponse.create(HttpStatus.OK)
+                    .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                    .body("""
+                            {"results":[
+                              {"title":"2025上海马拉松","url":"https://race.example.org/old","published_date":"2025-09-01",
+                               "content":"2025上海马拉松中签率为15%。"},
+                              {"title":"2026上海马拉松","url":"https://race.example.org/current","published_date":"2026-09-01",
+                               "content":"2026上海马拉松中签率为12.5%。"},
+                              {"title":"2026上海马拉松","url":"https://race.example.org/undated",
+                               "content":"2026上海马拉松中签率为60%。"}
+                            ]}
+                            """).build());
+        }).build();
+        ChatModel extraction = prompt -> {
+            assertThat(prompt.getUserMessage().getText())
+                    .contains("Scoped query: 上海马拉松 2026 中签率").doesNotContain("预报名人数");
+            return new ChatResponse(List.of(new Generation(new AssistantMessage("""
+                    {"findings":[
+                      {"source":0,"fact":"LOTTERY_RATE","value":"15%","quote":"2025上海马拉松中签率为15%。"},
+                      {"source":1,"fact":"LOTTERY_RATE","value":"12.5%","quote":"2026上海马拉松中签率为12.5%。"},
+                      {"source":2,"fact":"LOTTERY_RATE","value":"60%","quote":"2026上海马拉松中签率为60%。"}
+                    ]}
+                    """))));
+        };
+        var remote = new MarathonUpdatesClient("test-key", extraction, ObservationRegistry.NOOP, tavily, false);
+
+        when(calendar.series()).thenReturn(List.of(new MarathonData.Series("sh", "上海马拉松", List.of("上马"),
+                List.of(), List.of("race.example.org"))));
+        String message = "今年上海马拉松预报名人数和中签率是多少？";
+        try (var store = new MarathonFactStore(directory, CLOCK)) {
+            var updates = new MarathonUpdates(CLOCK, 12, 24, remote::lookup, store);
+            post(updates, message).expectStatus().isOk().expectBody()
+                    .jsonPath("$.content").value((String reply) -> assertThat(reply)
+                            .contains("10万", "12.5%", "https://race.example.org/current", "2026-09-01")
+                            .doesNotContain("15%", "60%", "/old", "/undated"));
+        }
+        try (var restartedStore = new MarathonFactStore(directory, CLOCK)) {
+            var restarted = new MarathonUpdates(CLOCK, 12, 24, remote::lookup, restartedStore);
+            post(restarted, message).expectStatus().isOk().expectBody()
+                    .jsonPath("$.content").value((String reply) -> assertThat(reply).contains("10万", "12.5%"));
+        }
+        assertThat(requests).hasValue(1);
+        verifyNoInteractions(agent, evidence);
+    }
+
+    private WebTestClient.ResponseSpec post(MarathonUpdates updates, String message) {
+        var chat = new MarathonChat(calendar, CLOCK, null, null, updates);
+        var controller = new PrivateChatController(agent, "a".repeat(48), evidence, true, 10, Optional.of(chat));
+        return WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
+                .bodyValue(Map.of("message", message)).exchange();
+    }
+
+    @Test
+    void recognizesNamedRacesAndSendsOnlyMissingPublicRaceFieldsToSearch() {
         var captured = new AtomicReference<Query>();
         var updates = new MarathonUpdates(CLOCK, 12, 24, query -> {
             captured.set(query);
@@ -70,6 +154,9 @@ class MarathonUpdatesHttpTest {
                 .containsExactly("青溪马拉松", Kind.REGISTRATION, 2025);
         captured.set(null);
         chat.query("上马报名什么时候截止？", AdviceContext.NONE, false);
+        assertThat(captured.get()).extracting(Query::kind).isEqualTo(Kind.SCHEDULE);
+        assertThat(captured.get().searchText()).contains("报名截止");
+        captured.set(null);
         chat.query("我明天跑半马怎么补给？", AdviceContext.NONE, false);
         chat.query("我朋友明天参加哪场马拉松？", AdviceContext.NONE, false);
         chat.query("同事张三明天参加哪场马拉松？", AdviceContext.NONE, false);

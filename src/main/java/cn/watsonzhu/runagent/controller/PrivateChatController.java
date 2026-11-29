@@ -9,7 +9,6 @@ import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.regex.Pattern;
 
 import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.conversation.ChatHistory;
@@ -22,6 +21,7 @@ import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Evidence;
 import cn.watsonzhu.runagent.exception.AiRequestException;
 import cn.watsonzhu.runagent.marathon.MarathonChat;
 import cn.watsonzhu.runagent.service.SiteTrainingChat;
+import cn.watsonzhu.runagent.service.SiteChatRoute;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import org.slf4j.Logger;
@@ -52,14 +52,16 @@ public class PrivateChatController {
     private static final long INTERVAL_NANOS = Duration.ofSeconds(4).toNanos();
     private static final String BOOK_EXCERPT_REJECTED = "这次回答包含过长的原文。可以换个问法，我可以概括相关训练原则。";
     private static final String RACE_ADVICE_UNAVAILABLE = "训练建议暂不可用。";
-    private static final Pattern WEATHER_QUESTION = Pattern.compile(
-            "天气|预报|气温|体感温度|室外温度|下雨|降雨|降水|下雪|降雪|风力|风速|空气质量|湿度|(?i:\\bAQI\\b)"
-                    + "|(?:现在|今天|今晚|明天|明早|明晚|后天).{0,12}(?:适合|能否|能不能).{0,6}(?:跑|训练)");
-    private static final Pattern TRAINING_ADVICE = Pattern.compile(
-            "训练建议|怎么训练|怎么练|如何练|备赛|热身|补给|配速|减量|穿什么|怎么穿|装备|书籍|调整|注意什么|影响|原理");
-    private static final Pattern FORECAST_HINT = Pattern.compile(
-            "预报|现在|当前|今天|今晚|明天|明早|明晚|后天|周末|这周|下周|会不会|几度"
-                    + "|天气(?:怎么样|如何)(?:[啊呢吗，,。？！?!]|\\s*$)");
+    private static final String WEATHER_GUIDANCE =
+            "这个时段的预报达到保守的户外跑步调整条件。建议把间歇或长距离训练改期，或改做室内有氧。";
+    private static final String INJURY_GUIDANCE = "请先停跑，避免继续给疼痛部位加负荷，并及时就医。"
+            + "AI 建议不替代专业运动医学或医生诊断。";
+    private static final String SITE_FEATURES = """
+            - [跑步汇总](https://run.watsonzhu.cn/summary)可查公开跑量、趋势、个人最佳和地区分布。
+            - [跑步之旅](https://run.watsonzhu.cn/journey)按公开跑步记录展示跑过的省级行政区和国家。
+            - 网站右下角的 RunAgent 支持跑步问答、天气、赛事和训练查询。Classic 主题支持单次跑步复盘，
+              访客可复盘的活动由站点开放范围决定。
+            """.strip();
     private final RunAgentService agent;
     private final PrivateApiAccess access;
     private final RunningEvidenceService evidence;
@@ -133,29 +135,33 @@ public class PrivateChatController {
             return error(429, requestId, "RATE_LIMITED", "The request limit has been reached. Try again later.");
         }
         try {
-            if (marathons != null) {
+            var route = SiteChatRoute.detect(request.message());
+            if (route.visitorHistory() && !ownerAuthorized) {
+                return success(requestId, "我没有你的个人跑步记录。你可以提供近期里程或次数，我可以帮你分析。", null);
+            }
+            if (route.siteFeatures()) return success(requestId, SITE_FEATURES, null);
+            if (route.intent() == SiteChatRoute.Intent.OWNER_ACTIVITY) {
+                return answerOwner(requestId, request, ownerAuthorized);
+            }
+            if (marathons != null && !route.urgentInjury()) {
                 var race = marathons.query(request.message(), request.context(), ownerAuthorized);
                 if (race.isPresent()) return answerMarathon(requestId, request, race.orElseThrow());
             }
-            if (training != null) {
-                var summary = training.answer(request.message(), ownerAuthorized);
-                if (summary.isPresent()) {
-                    return success(new PrivateChatResponse(requestId, summary.orElseThrow(), null, ownerAuthorized));
-                }
+            if (route.intent() == SiteChatRoute.Intent.RACE_AND_ATHLETE_INFO) {
+                return success(requestId, "目前没有查到与这条问题匹配的可核验赛事资料。请补充赛事或跑者全名、届次及项目。", null);
             }
-            boolean trainingAdvice = TRAINING_ADVICE.matcher(request.message()).find();
-            boolean weatherRequested = WEATHER_QUESTION.matcher(request.message()).find()
-                    && (!trainingAdvice || FORECAST_HINT.matcher(request.message()).find());
-            String bookTopic = weatherRequested && !trainingAdvice ? null : request.message();
+            boolean weatherRequested = route.forecast();
+            String bookTopic = route.books() ? request.message() : null;
             var bundle = evidence != null && (weatherRequested || publicEnabled || evidence.citationsEnabled()
                     || !request.context().equals(AdviceContext.NONE))
                     ? collectEvidence(bookTopic,
                             weatherRequested ? request.context().withChatHints(request.message()) : AdviceContext.NONE)
                     : null;
+            if (route.urgentInjury()) return success(requestId, INJURY_GUIDANCE, bundle);
             if (bookTopic != null && bundle != null && evidence.citationsEnabled()) {
                 var answer = citedAnswer(request, bundle.promptContext(), bundle);
                 if (!bundle.allowsAnswer(answer.plainText())) return success(requestId, BOOK_EXCERPT_REJECTED, bundle);
-                return success(requestId, answer.content(), bundle, answer.citations());
+                return success(requestId, withWeatherGuidance(answer.content(), bundle, route), bundle, answer.citations());
             }
             String content = modelAnswer(request, bundle == null ? "" : bundle.promptContext(), bundle != null);
             if (bundle != null && content != null && !bundle.allowsAnswer(content)) {
@@ -163,10 +169,22 @@ public class PrivateChatController {
             }
             return content == null || content.isBlank()
                     ? error(502, requestId, "AI_SERVICE_ERROR", "The AI service returned no answer.")
-                    : success(requestId, content, bundle);
+                    : success(requestId, withWeatherGuidance(content, bundle, route), bundle);
         } finally {
             admission.finish();
         }
+    }
+
+    private static String withWeatherGuidance(String content, Bundle bundle, SiteChatRoute route) {
+        return route.forecast() && route.books() && bundle != null && bundle.evidence().weather().hasAdverseConditions()
+                ? WEATHER_GUIDANCE + "\n\n" + content : content;
+    }
+
+    private ResponseEntity<?> answerOwner(String requestId, PrivateChatRequest request, boolean authorized) {
+        var summary = training == null ? Optional.<String>empty() : training.answer(request.message(), authorized);
+        return success(new PrivateChatResponse(requestId, summary.orElse(
+                "目前未查到站主的这项跑步数据。可查询站主近期跑量、跑步次数或指定项目的近似个人最佳。"),
+                null, authorized && summary.isPresent()));
     }
 
     private Bundle collectEvidence(String topic, AdviceContext context) {

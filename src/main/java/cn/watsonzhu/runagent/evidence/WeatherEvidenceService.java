@@ -72,14 +72,14 @@ class WeatherEvidenceService {
         Map<String, Object> arguments = new LinkedHashMap<>(Map.of("latitude", latitude, "longitude", longitude,
                 "timezone", timezone, "forecast_days", days + 1));
         arguments.put("hourly_variables", List.of("temperature_2m", "apparent_temperature",
-                "precipitation_probability", "wind_speed_10m"));
+                "precipitation_probability", "wind_speed_10m", "wind_gusts_10m", "weather_code"));
         var hourly = call(catalog, "openmeteo_get_forecast", arguments);
         if (hourly == null) return Weather.status(EvidenceStatus.UNAVAILABLE);
         var values = hour(hourly.path("hourly"), target);
         if (values == null) return Weather.status(EvidenceStatus.NO_MATCH);
         Double temperature = decimal(values.field("temperature_2m"));
         Double apparent = decimal(values.field("apparent_temperature"));
-        Integer precipitation = integer(values.field("precipitation_probability"));
+        Integer precipitation = boundedInteger(values.field("precipitation_probability"), 100);
         Double wind = decimal(values.field("wind_speed_10m"));
         if (temperature == null && apparent == null && precipitation == null && wind == null) {
             return Weather.status(EvidenceStatus.NO_MATCH);
@@ -89,7 +89,8 @@ class WeatherEvidenceService {
                 .subscribeOn(Schedulers.boundedElastic()).timeout(Duration.ofMillis(900))
                 .onErrorComplete().block();
         return new Weather(EvidenceStatus.READY, city, timezone, target.toString(), clock.instant().toString(),
-                temperature, apparent, precipitation, wind, airQuality);
+                temperature, apparent, precipitation, wind, airQuality,
+                decimal(values.field("wind_gusts_10m")), boundedInteger(values.field("weather_code"), 99));
     }
 
     private Integer airQuality(McpCatalog catalog, Map<String, Object> arguments, LocalDateTime target, long days) {
@@ -98,7 +99,7 @@ class WeatherEvidenceService {
         var data = call(catalog, "openmeteo_get_air_quality", arguments);
         if (data == null) return null;
         var values = hour(data.path("hourly"), target);
-        return values == null ? null : integer(values.field("european_aqi"));
+        return values == null ? null : boundedInteger(values.field("european_aqi"), Integer.MAX_VALUE);
     }
 
     private JsonNode call(McpCatalog catalog, String tool, Map<String, ?> arguments) {
@@ -169,8 +170,9 @@ class WeatherEvidenceService {
         return value.isNumber() && Double.isFinite(value.asDouble()) ? value.asDouble() : null;
     }
 
-    private static Integer integer(JsonNode value) {
-        return value.isNumber() && value.canConvertToInt() ? (int) Math.round(value.asDouble()) : null;
+    private static Integer boundedInteger(JsonNode value, int max) {
+        double number = value.asDouble(Double.NaN);
+        return value.isNumber() && number >= 0 && number <= max ? (int) Math.round(number) : null;
     }
 
     private record Hour(JsonNode values, int index) {

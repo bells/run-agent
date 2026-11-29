@@ -48,7 +48,14 @@ class MarathonConfiguration {
 
     @Bean
     @ConditionalOnProperty(prefix = "run-agent.marathon", name = "updates-enabled", havingValue = "true")
-    MarathonUpdates marathonUpdates(ChatModel model, ObservationRegistry observations,
+    MarathonFactStore marathonFactStore(
+            @Value("${run-agent.marathon.fact-directory:.run-agent/marathon-facts}") Path directory) {
+        return new MarathonFactStore(directory, Clock.systemUTC());
+    }
+
+    @Bean
+    @ConditionalOnProperty(prefix = "run-agent.marathon", name = "updates-enabled", havingValue = "true")
+    MarathonUpdates marathonUpdates(ChatModel model, ObservationRegistry observations, MarathonFactStore store,
             @Value("${run-agent.marathon.tavily-api-key:}") String apiKey,
             @Value("${run-agent.marathon.updates-visitor-daily-limit:12}") int visitorLimit,
             @Value("${run-agent.marathon.updates-owner-daily-limit:24}") int ownerLimit,
@@ -57,7 +64,7 @@ class MarathonConfiguration {
             LoggerFactory.getLogger(MarathonConfiguration.class).warn("marathon_updates status=MISSING_SEARCH_KEY");
         }
         var client = new MarathonUpdatesClient(apiKey, model, observations, disableThinking);
-        return new MarathonUpdates(Clock.systemUTC(), visitorLimit, ownerLimit, client::lookup);
+        return new MarathonUpdates(Clock.systemUTC(), visitorLimit, ownerLimit, client::lookup, store);
     }
 
     @Bean

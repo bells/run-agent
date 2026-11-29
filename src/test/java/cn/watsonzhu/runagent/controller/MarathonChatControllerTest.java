@@ -103,9 +103,9 @@ class MarathonChatControllerTest {
     void asksWhichAthleteWhenTheSameNameHasConflictingNationalities() {
         var source = new Source("https://race.example.org/result", "测试主办方", CLOCK.instant());
         when(marathons.athlete("同名选手")).thenReturn(List.of(
-                new AthleteResult("测试甲马拉松", 2026, Distance.MARATHON, Category.WOMEN, SubCategory.OVERALL,
+                new AthleteResult("测试甲马拉松", 2026, LocalDate.parse("2026-01-01"), Distance.MARATHON, Category.WOMEN, SubCategory.OVERALL,
                         new Rank(1, "同名选手", "CHN", "02:20:00", null), source),
-                new AthleteResult("测试乙马拉松", 2026, Distance.MARATHON, Category.WOMEN, SubCategory.OVERALL,
+                new AthleteResult("测试乙马拉松", 2026, LocalDate.parse("2026-01-01"), Distance.MARATHON, Category.WOMEN, SubCategory.OVERALL,
                         new Rank(2, "同名选手", "KEN", "02:21:00", null), source)));
 
         post("同名选手最近有哪些领奖台成绩？", null).expectStatus().isOk().expectBody().jsonPath("$.content")

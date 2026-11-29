@@ -1,13 +1,16 @@
 package cn.watsonzhu.runagent.mcp;
 
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import cn.watsonzhu.runagent.exception.RunningDataUnavailableException;
 import cn.watsonzhu.runagent.model.running.DistanceType;
 import cn.watsonzhu.runagent.model.running.PersonalBest;
 import cn.watsonzhu.runagent.model.running.RunningSummary;
+import cn.watsonzhu.runagent.model.running.RunningActivitySummary;
 import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
@@ -87,6 +90,27 @@ public class McpRunningStatistics {
         }
     }
 
+    public List<RunningActivitySummary> privateRecentRuns(LocalDate start, LocalDate end, int limit) {
+        try {
+            if (limit < 1 || limit > 20) throw unavailable();
+            var result = toolResult("getRecentRuns", Map.of("startDate", start.toString(),
+                    "endDate", end.toString(), "limit", limit));
+            if (!result.isArray() || result.size() > limit) throw unavailable();
+            var runs = new ArrayList<RunningActivitySummary>();
+            for (var row : result) {
+                LocalDate day = date(row.path("date"));
+                if (day.isBefore(start) || day.isAfter(end)) throw unavailable();
+                var pace = row.path("averagePaceSecondsPerKm");
+                Integer seconds = pace.isMissingNode() || pace.isNull() ? null : Math.toIntExact(nonnegativeLong(pace));
+                runs.add(new RunningActivitySummary(nonnegativeLong(row.path("runId")), day,
+                        distance(row.path("distanceKm")), nonnegativeLong(row.path("durationSeconds")), seconds));
+            }
+            return List.copyOf(runs);
+        } catch (RuntimeException exception) {
+            throw unavailable();
+        }
+    }
+
     public boolean hasRunningTools() {
         var available = catalog.getIfAvailable();
         return available != null && McpPolicy.RUNNING_TOOLS.stream()
@@ -94,11 +118,19 @@ public class McpRunningStatistics {
     }
 
     private JsonNode call(String tool, Map<String, String> businessArguments, boolean publicScope) {
+        Map<String, String> arguments = new HashMap<>(businessArguments);
+        if (publicScope) arguments.put("scope", PUBLIC_SCOPE);
+        JsonNode result = toolResult(tool, arguments);
+        if (!result.isObject() || result.has("error")) throw unavailable();
+        // Older MCP releases may silently ignore unknown arguments and return private aggregates.
+        if (publicScope && !PUBLIC_SCOPE.equals(result.path("scope").asString())) throw unavailable();
+        return result;
+    }
+
+    private JsonNode toolResult(String tool, Map<String, ?> arguments) {
         var available = catalog.getIfAvailable();
         if (available == null) throw unavailable();
         var callback = available.findTool("running", tool).orElseThrow(McpRunningStatistics::unavailable);
-        Map<String, String> arguments = new HashMap<>(businessArguments);
-        if (publicScope) arguments.put("scope", PUBLIC_SCOPE);
         var blocks = json.readTree(callback.call(json.writeValueAsString(arguments), new ToolContext(Map.of())));
         // Spring AI 2.0.1 exposes a JSON array of MCP content blocks, with or without the text discriminator.
         if (!blocks.isArray() || blocks.size() != 1) throw unavailable();
@@ -107,11 +139,7 @@ public class McpRunningStatistics {
                 || !block.path("text").isString()) {
             throw unavailable();
         }
-        JsonNode result = json.readTree(block.path("text").asString());
-        if (!result.isObject() || result.has("error")) throw unavailable();
-        // Older MCP releases may silently ignore unknown arguments and return private aggregates.
-        if (publicScope && !PUBLIC_SCOPE.equals(result.path("scope").asString())) throw unavailable();
-        return result;
+        return json.readTree(block.path("text").asString());
     }
 
     private static long nonnegativeLong(JsonNode value) {

@@ -45,16 +45,17 @@ public final class MarathonChat {
                     + "|(?:比赛|赛事)(?:日历|赛历)|(?:热门|重点|重量级)(?:的)?(?:比赛|赛事|马拉松|半马|全马)"
                     + "|(?:最近|接下来|近三个月|未来三个月|下个?月|本月|\\d{1,2}\\s*月).{0,18}"
                     + "(?:有|有哪些|有什么).{0,8}" + EVENT_WORD);
-    private static final Pattern SCHEDULE = Pattern.compile("赛程|赛历|竞赛规程|开跑|开赛|起跑|开幕|比赛日期|举办"
-            + "|报名|截止|倒计时|什么时候|啥时候|何时|哪天|几月几[日号]|还[有剩]几[天周]|多久|几号");
+    private static final String RACE_DATE_QUESTION = "比赛(?:日期|时间)";
+    private static final Pattern SCHEDULE = Pattern.compile("赛程|赛历|竞赛规程|开跑|开赛|起跑|开幕|举办|"
+            + RACE_DATE_QUESTION + "|报名|截止|倒计时|什么时候|啥时候|何时|哪(?:一)?天|几月几[日号]|还[有剩]几[天周]|多久|几号");
     private static final Pattern OFFICIAL_PODIUM = Pattern.compile("官方成绩|历届成绩|上届成绩|总榜|中国籍榜|国内榜"
             + "|排名|名次|领奖台|冠军|亚军|季军|前三|战报");
-    private static final Pattern OFFICIAL_SCHEDULE = Pattern.compile("赛程|赛历|竞赛规程|开跑|开赛|起跑|开幕|比赛日期|举办"
-            + "|(?:什么时候|何时|哪天)比赛|报名|倒计时");
+    private static final Pattern OFFICIAL_SCHEDULE = Pattern.compile("赛程|赛历|竞赛规程|开跑|开赛|起跑|开幕|举办|"
+            + RACE_DATE_QUESTION + "|(?:什么时候|何时|哪(?:一)?天)比赛|报名|倒计时");
     private static final Pattern PODIUM_QUESTION = Pattern.compile("官方成绩|上届成绩|历届成绩|女子组成绩|男子组成绩"
             + "|(?:冠军|亚军|季军|前三).{0,5}(?:是谁|成绩|排名|是哪些)|(?:谁|哪位|哪些人).{0,8}(?:冠军|亚军|季军|前三)");
-    private static final Pattern SCHEDULE_QUESTION = Pattern.compile("赛历|赛程|比赛日期|报名截止"
-            + "|(?:什么时候|何时|哪天).{0,5}(?:比赛|开跑|开赛|起跑|报名)");
+    private static final Pattern SCHEDULE_QUESTION = Pattern.compile("赛历|赛程|报名截止|" + RACE_DATE_QUESTION
+            + "|(?:什么时候|何时|哪(?:一)?天).{0,5}(?:比赛|开跑|开赛|起跑|报名)");
     private static final Pattern WEATHER = Pattern.compile("天气|预报|气温|温度|下雨|降雨|风力|风速|空气质量");
     private static final Pattern ADVICE = Pattern.compile("训练|备赛|减量|补给|碳水|配速|策略|穿什么|怎么穿|建议|装备|书籍"
             + "|原则|准备|热身|怎么练|如何练|提高.{0,6}成绩");

@@ -21,6 +21,16 @@ class MarathonChatTest {
             new MarathonPodiumStore(json, null), null, CLOCK), CLOCK);
 
     @Test
+    void answersTheShanghaiRaceDateFromTheOfficialCalendar() {
+        var answer = chat.query("今年上海马拉松的比赛时间是哪一天", new AdviceContext("深圳", null), false)
+                .orElseThrow();
+
+        assertThat(answer.content()).contains("上海马拉松", "2026-12-06", "07:00", "上海市文化和旅游局");
+        assertThat(answer.adviceRequested()).isFalse();
+        assertThat(answer.weatherContext()).isEqualTo(AdviceContext.NONE);
+    }
+
+    @Test
     void qualitativeRaceQuestionsRetrieveOnlyNamedRaceEvidenceAndKeepCitations(@TempDir Path temp) throws Exception {
         Path path = Files.writeString(temp.resolve("race-evidence.json"), """
                 {"schemaVersion":1,"documents":[{"id":"fixture-course","raceId":"fixture_marathon","year":2026,

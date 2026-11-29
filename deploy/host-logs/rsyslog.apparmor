@@ -1,0 +1,5 @@
+/etc/run-agent-logs/rsyslog.conf{,.new} r,
+/run/run-agent-logs/ r,
+/run/run-agent-logs/ingest.sock rw,
+/usr/local/libexec/run-agent-rotate-log rix,
+/{,usr/}bin/{sh,dash,mv} rix,

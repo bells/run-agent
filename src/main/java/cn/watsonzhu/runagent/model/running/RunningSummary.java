@@ -10,4 +10,7 @@ public record RunningSummary(
         double totalDistanceKm,
         long totalDurationSeconds
 ) implements java.io.Serializable {
+    public Long averagePaceSecondsPerKm() {
+        return totalDistanceKm > 0 ? Math.round(totalDurationSeconds / totalDistanceKm) : null;
+    }
 }

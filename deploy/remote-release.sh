@@ -8,6 +8,8 @@ legacy_data_dir="$release_root/data"
 private_data_dir="$release_root/private-data"
 public_data_dir="$release_root/public-data"
 project=run-agent-private
+host_log_config=${RUN_AGENT_HOST_LOG_CONFIG_DIR:-/etc/run-agent-logs}
+use_host_logging=true
 stage=
 docker_sudo=false
 trap 'if [[ -n $stage ]]; then rm -rf -- "$stage"; fi' EXIT
@@ -61,6 +63,12 @@ compose() {
       RUN_AGENT_DATA_DIR="$private_data_dir"
     fi
   fi
+  if [[ $use_host_logging == true && -f $host_log_config/compose.run-agent.yaml ]]; then
+    options+=(-f "$host_log_config/compose.run-agent.yaml")
+    if [[ -f $directory/compose.mcp.yaml ]]; then
+      options+=(-f "$host_log_config/compose.running-mcp.yaml")
+    fi
+  fi
   prepare_data_directory || return
   mkdir -p -m 755 -- "$RUN_AGENT_MARATHON_DATA_DIR" || return
   docker compose "${options[@]}" "$@"
@@ -68,6 +76,23 @@ compose() {
 
 activate() {
   compose "$1" up --detach --remove-orphans --wait --wait-timeout 90
+}
+
+check_host_logging() {
+  [[ -f $host_log_config/compose.run-agent.yaml ]] || return 0
+  if [[ ! -f $host_log_config/compose.running-mcp.yaml ]]; then
+    printf 'Host log Compose override is incomplete.\n' >&2
+    return 1
+  fi
+  if ! systemctl is-active --quiet run-agent-logs.service; then
+    printf 'Host log collector is not active.\n' >&2
+    return 1
+  fi
+  # The Docker daemon must be able to connect, even when systemd reports the collector active.
+  docker run --rm --network none --pull never --entrypoint /bin/true \
+    --log-driver syslog --log-opt syslog-address=unixgram:///run/run-agent-logs/ingest.sock \
+    --log-opt syslog-format=rfc5424micro --log-opt tag=run-agent-logging-probe \
+    --log-opt cache-disabled=true "run-agent:$1"
 }
 
 record() {
@@ -81,15 +106,20 @@ restore_pending() {
   local pending
   pending=$(cat "$release_root/pending")
   if [[ -n $current ]]; then
-    activate "$current" || fail "Could not restore $current. Recovery will retry on the next run."
+    if ! { check_host_logging "$current" && activate "$current"; }; then
+      [[ -f $host_log_config/compose.run-agent.yaml ]] || fail "Could not restore $current. Recovery will retry on the next run."
+      printf 'Retrying recovery of %s with the bundled Docker logging configuration.\n' "$current" >&2
+      use_host_logging=false activate "$current" || fail "Could not restore $current. Recovery will retry on the next run."
+    fi
   else
-    compose "$pending" down || fail "Could not remove the unsuccessful first release."
+    use_host_logging=false compose "$pending" down || fail "Could not remove the unsuccessful first release."
   fi
   rm -- "$release_root/pending"
 }
 
 switch_to() {
   local candidate=$1
+  check_host_logging "$candidate" || fail "Host log preflight failed. Active release left in place."
   record pending "$candidate"
   if activate "$candidate"; then
     record active "$candidate" "$current"
@@ -217,7 +247,6 @@ prepare_data_directory
 
 exec 9>"$release_root/deploy.lock"
 flock -n 9 || fail "Another release operation is running."
-
 current=
 previous=
 if [[ -f $release_root/active ]]; then

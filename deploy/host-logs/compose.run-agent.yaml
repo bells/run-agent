@@ -1,0 +1,9 @@
+services:
+  run-agent:
+    logging: !override
+      driver: syslog
+      options:
+        syslog-address: "unixgram:///run/run-agent-logs/ingest.sock"
+        syslog-format: rfc5424micro
+        tag: run-agent
+        cache-disabled: "true"

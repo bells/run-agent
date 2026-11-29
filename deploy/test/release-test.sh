@@ -5,6 +5,7 @@ deploy_dir=$(cd "$(dirname "$0")/.." && pwd)
 workspace=$(mktemp -d)
 trap 'rm -rf "$workspace"' EXIT
 export RUN_AGENT_DEPLOY_DIR="$workspace/releases"
+export RUN_AGENT_HOST_LOG_CONFIG_DIR="$workspace/host-logs"
 export RUN_AGENT_TEST_LOG="$workspace/docker.log"
 export RUN_AGENT_TEST_FAIL="$workspace/failing-image"
 export PATH="$workspace/bin:$PATH"
@@ -21,7 +22,12 @@ case "$1" in
     printf '%s\n' "$*" >> "$RUN_AGENT_TEST_LOG.build"
     exit 0 ;;
   info|ps) exit 0 ;;
+  run)
+    printf '%s\n' "$*" >> "$RUN_AGENT_TEST_LOG.probe"
+    if [[ -e "$RUN_AGENT_TEST_LOG.socket-blocked" ]]; then exit 1; fi
+    exit 0 ;;
   compose)
+    printf '%s\n' "$*" >> "$RUN_AGENT_TEST_LOG.compose"
     while [[ $1 != --env-file ]]; do shift; done
     source "$2"
     shift 2
@@ -47,6 +53,11 @@ if ! command -v flock >/dev/null; then
   chmod +x "$workspace/bin/flock"
 fi
 chmod +x "$workspace/bin/docker"
+cat > "$workspace/bin/systemctl" <<'SYSTEMCTL'
+#!/usr/bin/env bash
+[[ $* == 'is-active --quiet run-agent-logs.service' && ! -e $RUN_AGENT_TEST_LOG.collector-down ]]
+SYSTEMCTL
+chmod +x "$workspace/bin/systemctl"
 
 release_a=aaaaaaaaaaaa-001122334455
 release_b=bbbbbbbbbbbb-001122334455
@@ -106,8 +117,26 @@ printf '%s\n' "$release_b" > "$state/pending"
 deploy "$release_c"
 assert_state "$release_c" "$release_a"
 [[ $(head -n 1 "$RUN_AGENT_TEST_LOG") == "up run-agent:$release_a" ]]
+mkdir "$RUN_AGENT_HOST_LOG_CONFIG_DIR"
+touch "$RUN_AGENT_HOST_LOG_CONFIG_DIR/compose.run-agent.yaml" "$RUN_AGENT_HOST_LOG_CONFIG_DIR/compose.running-mcp.yaml"
+touch "$RUN_AGENT_TEST_LOG.collector-down"
+if bash "$deploy_dir/remote-release.sh" rollback; then
+  printf 'Rollback unexpectedly proceeded with the host log collector inactive\n' >&2
+  exit 1
+fi
+assert_state "$release_c" "$release_a"
+rm "$RUN_AGENT_TEST_LOG.collector-down"
+touch "$RUN_AGENT_TEST_LOG.socket-blocked"
+if bash "$deploy_dir/remote-release.sh" rollback; then
+  printf 'Rollback unexpectedly proceeded when Docker could not reach the log socket\n' >&2
+  exit 1
+fi
+assert_state "$release_c" "$release_a"
+grep -q -- "--log-driver syslog.*run-agent:$release_a" "$RUN_AGENT_TEST_LOG.probe"
+rm "$RUN_AGENT_TEST_LOG.socket-blocked"
 bash "$deploy_dir/remote-release.sh" rollback
 assert_state "$release_a" "$release_c"
+[[ $(tail -n 1 "$RUN_AGENT_TEST_LOG.compose") == *"-f $RUN_AGENT_HOST_LOG_CONFIG_DIR/compose.run-agent.yaml up"* ]]
 
 bundle "$release_mcp"
 mcp_stage="$workspace/$release_mcp"
@@ -116,6 +145,7 @@ printf '0123456789abcdef0123456789abcdef01234567\n' > "$mcp_stage/mcp-revision"
 tar -C "$mcp_stage" -cf - release-id run-agent-revision compose.yaml Dockerfile run-agent.jar compose.mcp.yaml \
   running-mcp.jar mcp-revision | bash "$deploy_dir/remote-release.sh" deploy-mcp
 assert_state "$release_mcp" "$release_a"
+[[ $(tail -n 1 "$RUN_AGENT_TEST_LOG.compose") == *"-f $RUN_AGENT_HOST_LOG_CONFIG_DIR/compose.run-agent.yaml -f $RUN_AGENT_HOST_LOG_CONFIG_DIR/compose.running-mcp.yaml up"* ]]
 [[ $(tail -n 1 "$RUN_AGENT_TEST_LOG.mount") == "$state/private-data" ]]
 printf '[{"type":"Run"}]\n' > "$state/private-data/activities.json"
 grep -Fx "RUN_AGENT_MCP_IMAGE=running-mcp-server:$release_mcp" "$state/releases/$release_mcp/release.env"
@@ -124,8 +154,28 @@ mcp_revision=$(cat "$mcp_stage/mcp-revision")
 grep -q "org.opencontainers.image.revision=$mcp_revision" "$RUN_AGENT_TEST_LOG.build"
 bash "$deploy_dir/remote-release.sh" rollback
 assert_state "$release_a" "$release_mcp"
+[[ $(tail -n 1 "$RUN_AGENT_TEST_LOG.compose") == *"-f $RUN_AGENT_HOST_LOG_CONFIG_DIR/compose.run-agent.yaml up"* ]]
 [[ $(tail -n 1 "$RUN_AGENT_TEST_LOG.mount") == "$state/data" ]]
 [[ ! -e "$state/data/activities.json" ]]
 [[ -f "$state/private-data/activities.json" ]]
+
+printf '%s\n' "$release_mcp" > "$state/pending"
+touch "$RUN_AGENT_TEST_LOG.socket-blocked"
+if bash "$deploy_dir/remote-release.sh" rollback; then
+  printf 'A new rollback unexpectedly proceeded while host logging was unavailable\n' >&2
+  exit 1
+fi
+assert_state "$release_a" "$release_mcp"
+[[ $(tail -n 1 "$RUN_AGENT_TEST_LOG.compose") != *"$RUN_AGENT_HOST_LOG_CONFIG_DIR"* ]]
+
+for service in run-agent running-mcp; do
+  log="$workspace/$service.log"
+  for number in 1 2 3 4; do
+    printf '%s\n' "$number" > "$log"
+    sh "$deploy_dir/host-logs/rotate.sh" "$log"
+  done
+  [[ ! -e "$log" && ! -e "$log.3" ]]
+  [[ $(cat "$log.1") == 4 && $(cat "$log.2") == 3 ]]
+done
 
 printf 'Release and rollback tests passed\n'

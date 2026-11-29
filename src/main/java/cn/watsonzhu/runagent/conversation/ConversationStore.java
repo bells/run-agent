@@ -10,6 +10,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Evidence;
@@ -22,6 +23,7 @@ import tools.jackson.databind.ObjectMapper;
 @Component
 @ConditionalOnProperty(name = {"run-agent.private-chat.enabled", "run-agent.conversations.enabled"}, havingValue = "true")
 public class ConversationStore {
+    private static final String PRIVATE_ANSWER_PLACEHOLDER = "已在站主会话中显示跑步统计。";
     private final String url;
     private final ObjectMapper json;
 
@@ -48,14 +50,20 @@ public class ConversationStore {
                         CREATE TABLE IF NOT EXISTS conversation_turns (
                             sequence INTEGER PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id),
                             id TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, evidence TEXT, request_id TEXT,
+                            private_answer TEXT,
                             UNIQUE(conversation_id, id)
                         )
                         """);
-                boolean hasRequestId;
-                try (var columns = statement.executeQuery("SELECT 1 FROM pragma_table_info('conversation_turns') WHERE name = 'request_id'")) {
-                    hasRequestId = columns.next();
+                var columnNames = new HashSet<String>();
+                try (var columns = statement.executeQuery("SELECT name FROM pragma_table_info('conversation_turns')")) {
+                    while (columns.next()) columnNames.add(columns.getString(1));
                 }
-                if (!hasRequestId) statement.executeUpdate("ALTER TABLE conversation_turns ADD COLUMN request_id TEXT");
+                if (!columnNames.contains("request_id")) {
+                    statement.executeUpdate("ALTER TABLE conversation_turns ADD COLUMN request_id TEXT");
+                }
+                if (!columnNames.contains("private_answer")) {
+                    statement.executeUpdate("ALTER TABLE conversation_turns ADD COLUMN private_answer TEXT");
+                }
                 statement.executeUpdate("""
                         CREATE INDEX IF NOT EXISTS conversation_turn_order ON conversation_turns(conversation_id, sequence)
                         """);
@@ -80,7 +88,8 @@ public class ConversationStore {
     public List<Turn> transcript(String id) {
         return withConnection(connection -> {
             try (var statement = connection.prepareStatement("""
-                    SELECT t.id, t.question, t.answer, t.evidence, t.request_id FROM conversations c
+                    SELECT t.id, t.question, COALESCE(t.private_answer, t.answer), t.evidence, t.request_id
+                    FROM conversations c
                     JOIN conversation_turns t ON t.conversation_id = c.id
                     WHERE c.id = ? AND c.title IS NOT NULL ORDER BY t.sequence
                     """)) {
@@ -113,7 +122,8 @@ public class ConversationStore {
     public Turn findTurn(String id, String turnId) {
         return withConnection(connection -> {
             try (var statement = connection.prepareStatement("""
-                    SELECT id, question, answer, evidence, request_id FROM conversation_turns WHERE conversation_id = ? AND id = ?
+                    SELECT id, question, COALESCE(private_answer, answer), evidence, request_id
+                    FROM conversation_turns WHERE conversation_id = ? AND id = ?
                     """)) {
                 statement.setString(1, id);
                 statement.setString(2, turnId);
@@ -136,6 +146,10 @@ public class ConversationStore {
     }
 
     public boolean append(String id, boolean create, Turn turn) {
+        return append(id, create, turn, false);
+    }
+
+    public boolean append(String id, boolean create, Turn turn, boolean privateAnswer) {
         return withConnection(connection -> {
             connection.setAutoCommit(false);
             long now = Instant.now().toEpochMilli();
@@ -161,15 +175,17 @@ public class ConversationStore {
                 }
             }
             try (var statement = connection.prepareStatement("""
-                    INSERT INTO conversation_turns (conversation_id, id, question, answer, evidence, request_id)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO conversation_turns (conversation_id, id, question, answer, evidence, request_id, private_answer)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """)) {
                 statement.setString(1, id);
                 statement.setString(2, turn.id());
                 statement.setString(3, turn.question());
-                statement.setString(4, turn.answer());
+                // Older releases also read answer for model history, so keep private statistics out of that column.
+                statement.setString(4, privateAnswer ? PRIVATE_ANSWER_PLACEHOLDER : turn.answer());
                 statement.setString(5, turn.evidence() == null ? null : json.writeValueAsString(turn.evidence()));
                 statement.setString(6, turn.requestId());
+                statement.setString(7, privateAnswer ? turn.answer() : null);
                 statement.executeUpdate();
             }
             connection.commit();

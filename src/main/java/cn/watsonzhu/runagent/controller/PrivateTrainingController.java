@@ -181,10 +181,9 @@ public class PrivateTrainingController {
                 var snapshot = publicRequest ? statistics.publicSummary(range.start(), range.end())
                         : statistics.summary(range.start(), range.end());
                 var summary = snapshot.value();
-                Long pace = summary.totalDistanceKm() > 0
-                        ? Math.round(summary.totalDurationSeconds() / summary.totalDistanceKm()) : null;
                 yield new SummaryResult("SUMMARY", id, snapshot.through(), summary.startDate(), summary.endDate(),
-                        summary.runCount(), summary.totalDistanceKm(), summary.totalDurationSeconds(), pace, null, null);
+                        summary.runCount(), summary.totalDistanceKm(), summary.totalDurationSeconds(),
+                        summary.averagePaceSecondsPerKm(), null, null);
             }
             case BestQuery(DistanceType type) -> {
                 var snapshot = publicRequest ? statistics.publicPersonalBest(type) : statistics.personalBest(type);

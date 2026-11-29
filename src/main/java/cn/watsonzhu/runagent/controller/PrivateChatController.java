@@ -9,6 +9,7 @@ import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.regex.Pattern;
 
 import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.conversation.ChatHistory;
@@ -20,6 +21,8 @@ import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Citation;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Evidence;
 import cn.watsonzhu.runagent.exception.AiRequestException;
 import cn.watsonzhu.runagent.marathon.MarathonChat;
+import cn.watsonzhu.runagent.service.SiteTrainingChat;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,10 +52,19 @@ public class PrivateChatController {
     private static final long INTERVAL_NANOS = Duration.ofSeconds(4).toNanos();
     private static final String BOOK_EXCERPT_REJECTED = "这次回答包含过长的原文。可以换个问法，我可以概括相关训练原则。";
     private static final String RACE_ADVICE_UNAVAILABLE = "训练建议暂不可用。";
+    private static final Pattern WEATHER_QUESTION = Pattern.compile(
+            "天气|预报|气温|体感温度|室外温度|下雨|降雨|降水|下雪|降雪|风力|风速|空气质量|湿度|(?i:\\bAQI\\b)"
+                    + "|(?:现在|今天|今晚|明天|明早|明晚|后天).{0,12}(?:适合|能否|能不能).{0,6}(?:跑|训练)");
+    private static final Pattern TRAINING_ADVICE = Pattern.compile(
+            "训练建议|怎么训练|怎么练|如何练|备赛|热身|补给|配速|减量|穿什么|怎么穿|装备|书籍|调整|注意什么|影响|原理");
+    private static final Pattern FORECAST_HINT = Pattern.compile(
+            "预报|现在|当前|今天|今晚|明天|明早|明晚|后天|周末|这周|下周|会不会|几度"
+                    + "|天气(?:怎么样|如何)(?:[啊呢吗，,。？！?!]|\\s*$)");
     private final RunAgentService agent;
     private final PrivateApiAccess access;
     private final RunningEvidenceService evidence;
     private final MarathonChat marathons;
+    private final SiteTrainingChat training;
     private final boolean publicEnabled;
     private final Admission owner = new Admission(Integer.MAX_VALUE);
     private final Admission visitor;
@@ -60,16 +72,28 @@ public class PrivateChatController {
     @Autowired
     public PrivateChatController(RunAgentService agent, @Value("${run-agent.private-chat.token:}") String token,
             RunningEvidenceService evidence, @Value("${run-agent.public-api.enabled:false}") boolean publicEnabled,
-            @Value("${run-agent.public-api.chat-daily-limit:40}") int publicDailyLimit, Optional<MarathonChat> marathons) {
-        this(agent, token, evidence, publicEnabled, publicDailyLimit, marathons.orElse(null));
+            @Value("${run-agent.public-api.chat-daily-limit:40}") int publicDailyLimit, Optional<MarathonChat> marathons,
+            SiteTrainingChat training) {
+        this(agent, token, evidence, publicEnabled, publicDailyLimit, marathons.orElse(null), training);
+    }
+
+    public PrivateChatController(RunAgentService agent, String token, RunningEvidenceService evidence,
+                                 boolean publicEnabled, int publicDailyLimit, Optional<MarathonChat> marathons) {
+        this(agent, token, evidence, publicEnabled, publicDailyLimit, marathons, null);
     }
 
     PrivateChatController(RunAgentService agent, String token, RunningEvidenceService evidence,
                           boolean publicEnabled, int publicDailyLimit, MarathonChat marathons) {
+        this(agent, token, evidence, publicEnabled, publicDailyLimit, marathons, null);
+    }
+
+    PrivateChatController(RunAgentService agent, String token, RunningEvidenceService evidence, boolean publicEnabled,
+                          int publicDailyLimit, MarathonChat marathons, SiteTrainingChat training) {
         this.agent = agent;
         this.access = new PrivateApiAccess(token);
         this.evidence = evidence;
         this.marathons = marathons;
+        this.training = training;
         this.publicEnabled = publicEnabled;
         this.visitor = new Admission(publicDailyLimit);
     }
@@ -113,10 +137,22 @@ public class PrivateChatController {
                 var race = marathons.query(request.message(), request.context(), ownerAuthorized);
                 if (race.isPresent()) return answerMarathon(requestId, request, race.orElseThrow());
             }
-            var bundle = evidence != null && (publicEnabled || evidence.citationsEnabled() || !request.context().equals(AdviceContext.NONE))
-                    ? collectEvidence(request.message(), request.context().withChatHints(request.message()))
+            if (training != null) {
+                var summary = training.answer(request.message(), ownerAuthorized);
+                if (summary.isPresent()) {
+                    return success(new PrivateChatResponse(requestId, summary.orElseThrow(), null, ownerAuthorized));
+                }
+            }
+            boolean trainingAdvice = TRAINING_ADVICE.matcher(request.message()).find();
+            boolean weatherRequested = WEATHER_QUESTION.matcher(request.message()).find()
+                    && (!trainingAdvice || FORECAST_HINT.matcher(request.message()).find());
+            String bookTopic = weatherRequested && !trainingAdvice ? null : request.message();
+            var bundle = evidence != null && (weatherRequested || publicEnabled || evidence.citationsEnabled()
+                    || !request.context().equals(AdviceContext.NONE))
+                    ? collectEvidence(bookTopic,
+                            weatherRequested ? request.context().withChatHints(request.message()) : AdviceContext.NONE)
                     : null;
-            if (bundle != null && evidence.citationsEnabled()) {
+            if (bookTopic != null && bundle != null && evidence.citationsEnabled()) {
                 var answer = citedAnswer(request, bundle.promptContext(), bundle);
                 if (!bundle.allowsAnswer(answer.plainText())) return success(requestId, BOOK_EXCERPT_REJECTED, bundle);
                 return success(requestId, answer.content(), bundle, answer.citations());
@@ -238,8 +274,13 @@ public class PrivateChatController {
     }
 
     private static ResponseEntity<?> success(String requestId, String content, Bundle bundle, List<Citation> citations) {
+        return success(new PrivateChatResponse(requestId, content,
+                bundle == null ? null : bundle.evidence().withCitations(citations), false));
+    }
+
+    private static ResponseEntity<?> success(PrivateChatResponse answer) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
-                .body(new PrivateChatResponse(requestId, content, bundle == null ? null : bundle.evidence().withCitations(citations)));
+                .body(answer);
     }
 
     private static final class Admission {
@@ -296,5 +337,5 @@ public class PrivateChatController {
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    record PrivateChatResponse(String requestId, String content, Evidence evidence) {}
+    record PrivateChatResponse(String requestId, String content, Evidence evidence, @JsonIgnore boolean privateAnswer) {}
 }

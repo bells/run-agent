@@ -2,7 +2,9 @@ package cn.watsonzhu.runagent.controller;
 
 import java.nio.file.Path;
 import java.sql.DriverManager;
+import java.time.LocalDate;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -12,6 +14,9 @@ import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.conversation.ChatHistory;
 import cn.watsonzhu.runagent.conversation.ConversationStore;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.*;
+import cn.watsonzhu.runagent.mcp.McpRunningStatistics;
+import cn.watsonzhu.runagent.model.running.RunningSummary;
+import cn.watsonzhu.runagent.service.SiteTrainingChat;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.test.web.reactive.server.WebTestClient;
@@ -27,6 +32,41 @@ class ConversationControllerTest {
     private static final String ID = UUID.randomUUID().toString();
     private final RunAgentService agent = mock(RunAgentService.class);
     @TempDir Path directory;
+
+    @Test
+    void privateTrainingTurnReplaysButDoesNotEnterModelHistory() throws Exception {
+        var store = new ConversationStore(directory.toString(), new JsonMapper());
+        var statistics = mock(McpRunningStatistics.class);
+        when(statistics.summary(any(), any())).thenAnswer(call -> {
+            LocalDate start = call.getArgument(0);
+            LocalDate end = call.getArgument(1);
+            return new McpRunningStatistics.Snapshot<>(new RunningSummary(start, end, 3, 42.25, 15210), end);
+        });
+        var chat = new PrivateChatController(agent, TOKEN, null, true, 10, Optional.empty(),
+                new SiteTrainingChat(statistics, true));
+        var client = WebTestClient.bindToController(new ConversationController(store, chat, TOKEN)).build();
+        String question = "站主最近一个月跑了多少";
+        String first = request(UUID.randomUUID().toString(), question, true);
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            send(client, first).expectStatus().isOk().expectBody()
+                    .jsonPath("$.answer").value(String.class, content -> assertThat(content).contains("42.25 公里"));
+        }
+        verify(statistics, times(1)).summary(any(), any());
+        verifyNoInteractions(agent);
+
+        var restartedStore = new ConversationStore(directory.toString(), new JsonMapper());
+        var restarted = client(restartedStore);
+        restarted.get().uri(BASE + "/" + ID).headers(headers -> headers.setBearerAuth(TOKEN))
+                .exchange().expectStatus().isOk().expectBody()
+                .jsonPath("$[0].answer").value(String.class, content -> assertThat(content).contains("42.25 公里"));
+        var history = List.of(new ChatHistory.Entry("user", question),
+                new ChatHistory.Entry("assistant", "已在站主会话中显示跑步统计。"));
+        when(agent.privateChat("怎样安排恢复跑？", "", history)).thenReturn("保持轻松强度。");
+        send(restarted, request(UUID.randomUUID().toString(), "怎样安排恢复跑？", false))
+                .expectStatus().isOk().expectBody().jsonPath("$.answer").isEqualTo("保持轻松强度。");
+        verify(agent).privateChat("怎样安排恢复跑？", "", history);
+    }
 
     @Test
     void savesReplaysAndResumesAcrossInstancesThenDeletesWithoutResurrection() throws Exception {

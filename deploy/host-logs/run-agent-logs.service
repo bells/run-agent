@@ -1,0 +1,22 @@
+[Unit]
+Description=Persistent RunAgent container logs
+Before=docker.service
+
+[Service]
+Type=exec
+ExecStart=/usr/sbin/rsyslogd -n -iNONE -f /etc/run-agent-logs/rsyslog.conf
+ExecStartPost=/bin/sh -c 'until test -S /run/run-agent-logs/ingest.sock; do sleep 0.1; done'
+TimeoutStartSec=10s
+User=syslog
+Group=adm
+RuntimeDirectory=run-agent-logs
+RuntimeDirectoryMode=0750
+LogsDirectory=run-agent
+LogsDirectoryMode=0750
+NoNewPrivileges=true
+CapabilityBoundingSet=
+# The socket must be visible in Docker's mount namespace under rsyslog's AppArmor profile.
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

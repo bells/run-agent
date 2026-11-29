@@ -117,7 +117,7 @@ public class ConversationController {
             var reply = chat.answer(requestId, chatRequest, true);
             if (!(reply.getBody() instanceof PrivateChatResponse answer)) return reply;
             var saved = new Turn(request.turnId(), chatRequest.message(), answer.content(), answer.evidence(), answer.requestId());
-            return store.append(id, request.create(), saved) ? success(saved) : missing(requestId);
+            return store.append(id, request.create(), saved, answer.privateAnswer()) ? success(saved) : missing(requestId);
         } finally {
             writing.release();
         }

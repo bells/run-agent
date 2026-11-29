@@ -1,6 +1,8 @@
 package cn.watsonzhu.runagent.mcp;
 
+import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 
 import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
@@ -9,17 +11,21 @@ import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Evidence;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Knowledge;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Source;
+import cn.watsonzhu.runagent.model.running.RunningSummary;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Import;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.reactive.server.WebTestClient;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -41,6 +47,33 @@ class PublicTrainingRouteTest {
     @Autowired ApplicationContext context;
     @MockitoBean RunAgentService agent;
     @MockitoBean RunningEvidenceService evidence;
+    @MockitoSpyBean McpRunningStatistics statistics;
+
+    @Test
+    void siteOwnerTrainingChatUsesOnlyTheSnapshotAuthorizedForTheCaller() {
+        doAnswer(call -> summary(call.getArgument(0), call.getArgument(1), 5))
+                .when(statistics).publicSummary(any(), any());
+        doAnswer(call -> summary(call.getArgument(0), call.getArgument(1), 12.5))
+                .when(statistics).summary(any(), any());
+        var client = WebTestClient.bindToApplicationContext(context).build();
+        var question = Map.of("message", "站主最近一个月的跑步状态如何", "context", Map.of("city", "深圳"));
+        client.post().uri("/api/v1/chat").bodyValue(question).exchange().expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value(String.class, answer -> assertThat(answer)
+                        .contains("公开", "5.00 公里", "前一周期").doesNotContain("12.50", "深圳"))
+                .jsonPath("$.evidence").doesNotExist();
+        client.post().uri("/api/v1/chat").headers(headers -> headers.setBearerAuth(PrivateTrainingRouteTest.TOKEN))
+                .bodyValue(question).exchange().expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value(String.class, answer -> assertThat(answer)
+                        .contains("12.50 公里", "6:00/公里").doesNotContain("深圳"))
+                .jsonPath("$.evidence").doesNotExist();
+
+        verifyNoInteractions(agent, evidence);
+    }
+
+    private static McpRunningStatistics.Snapshot<RunningSummary> summary(LocalDate start, LocalDate end, double km) {
+        assertThat(end.toEpochDay() - start.toEpochDay()).isEqualTo(29);
+        return new McpRunningStatistics.Snapshot<>(new RunningSummary(start, end, 1, km, Math.round(km * 360)), end);
+    }
 
     @Test
     void anonymousSummarySelectsPublicSnapshotAndTheOwnerKeepsPrivateStatistics() {

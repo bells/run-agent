@@ -1,7 +1,9 @@
 package cn.watsonzhu.runagent.controller;
 
 import java.util.List;
+import java.util.Map;
 import cn.watsonzhu.runagent.agent.RunAgentService;
+import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.*;
 import cn.watsonzhu.runagent.model.CitedBookAnswer;
@@ -60,6 +62,59 @@ class PrivateChatControllerTest {
                 .exchange().expectStatus().isOk().expectBody()
                 .jsonPath("$.content").isEqualTo("热身建议")
                 .jsonPath("$.evidence.weather.status").isEqualTo("NOT_REQUESTED");
+        verify(evidence).collect("跑前热身", AdviceContext.NONE);
+    }
+
+    @Test
+    void weatherOnlySkipsBooksAndBookCitationFormatting() {
+        var evidence = mock(RunningEvidenceService.class);
+        when(evidence.citationsEnabled()).thenReturn(true);
+        var weatherContext = new AdviceContext("深圳", null);
+        when(evidence.collectForChat(null, weatherContext)).thenReturn(Bundle.empty());
+        String question = "深圳现在天气怎么样？";
+        when(agent.privateChat(question, "")).thenReturn("暂未查到天气。");
+        var weatherClient = WebTestClient.bindToController(
+                new PrivateChatController(agent, TOKEN, evidence, true, 10)).build();
+
+        weatherClient.post().uri("/api/v1/chat").header("Content-Type", "application/json")
+                .bodyValue(Map.of("message", question, "context", Map.of("city", "深圳")))
+                .exchange().expectStatus().isOk().expectBody()
+                .jsonPath("$.content").isEqualTo("暂未查到天气。");
+        verify(evidence).collectForChat(null, weatherContext);
+        verify(agent).privateChat(question, "");
+        verifyNoMoreInteractions(agent);
+    }
+
+    @Test
+    void trainingPerceivedEffortAndGeneralHeatAdviceDoNotUseLocalWeather() {
+        for (String question : List.of("阈值跑的体感是什么样？", "高温天气下怎么调整配速？")) {
+            var evidence = mock(RunningEvidenceService.class);
+            when(evidence.collect(question, AdviceContext.NONE)).thenReturn(Bundle.empty());
+            when(agent.privateChat(question, "")).thenReturn("训练建议");
+            var knowledgeClient = WebTestClient.bindToController(
+                    new PrivateChatController(agent, TOKEN, evidence, true, 10)).build();
+
+            knowledgeClient.post().uri("/api/v1/chat").header("Content-Type", "application/json")
+                    .bodyValue(Map.of("message", question, "context", Map.of("city", "深圳")))
+                    .exchange().expectStatus().isOk();
+            verify(evidence).collect(question, AdviceContext.NONE);
+        }
+    }
+
+    @Test
+    void explicitForecastAndTrainingAdviceCanUseBothSources() {
+        var evidence = mock(RunningEvidenceService.class);
+        var weatherContext = new AdviceContext("深圳", null);
+        String question = "深圳现在天气怎么样？跑步配速怎么调整？";
+        when(evidence.collect(question, weatherContext)).thenReturn(Bundle.empty());
+        when(agent.privateChat(question, "")).thenReturn("训练建议");
+        var mixedClient = WebTestClient.bindToController(
+                new PrivateChatController(agent, TOKEN, evidence, true, 10)).build();
+
+        mixedClient.post().uri("/api/v1/chat").header("Content-Type", "application/json")
+                .bodyValue(Map.of("message", question, "context", Map.of("city", "深圳")))
+                .exchange().expectStatus().isOk();
+        verify(evidence).collect(question, weatherContext);
     }
 
     @Test

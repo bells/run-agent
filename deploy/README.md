@@ -53,6 +53,17 @@ ssh -N -L 127.0.0.1:18081:127.0.0.1:18080 run-agent-hk
 
 此模式从指定 Running MCP Server 提交构建第二个镜像。两仓均默认使用各自的 `HEAD`。两个进程使用 Linux 主机网络并绑定回环。MCP 在 `127.0.0.1:8090/mcp` 提供工具，独自挂载数据目录。RunAgent API 仍使用 `127.0.0.1:18080`。RunAgent 的启动健康检查需要发现三个 Running MCP 工具。更新 MCP 版本时用同一命令重新发布，以便 RunAgent 在启动时重新发现工具。回滚会按上一次健康发布的配置恢复单服务或双服务。
 
+## 宿主机持久日志
+
+在有 systemd 和 rsyslog 的 Ubuntu 宿主机，将本仓库的 `deploy/host-logs/` 复制到宿主机，再以 root 执行该目录下的 `install.sh`。它安装专用的 `run-agent-logs.service` 和两份 Compose 日志配置。发布与回滚先用短命容器检查 Docker 到日志 socket 的连通性。恢复中断的发布时，可在收集器故障后临时用原 Docker 日志配置恢复上一版服务。首次切换前可把现存的 `docker logs --timestamps` 保留在相应服务的宿主机文件中，避免容器替换时失去可读历史。
+
+每个服务在 `/var/log/run-agent/` 中保留一个当前文件和最多两个历史文件，到约 10 MiB 时轮转。RunAgent 文件名为 `run-agent.log`，Running MCP 为 `running-mcp.log`。历史文件后缀为 `.1` 和 `.2`。排障时使用宿主机文件搜索请求 ID。
+
+```bash
+sudo grep -hF -- '<requestId>' /var/log/run-agent/run-agent.log*
+sudo journalctl -u run-agent-logs.service
+```
+
 ## 生产探测
 
 `bash deploy/smoke-public.sh` 检查公开首页、汇总页和两条 API 的匿名拒绝。GitHub Actions 定时运行探测。部署后另用受控令牌和合成快照确认统计结果，并验证通用问答。

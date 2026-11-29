@@ -1,0 +1,9 @@
+services:
+  running-mcp:
+    logging: !override
+      driver: syslog
+      options:
+        syslog-address: "unixgram:///run/run-agent-logs/ingest.sock"
+        syslog-format: rfc5424micro
+        tag: running-mcp
+        cache-disabled: "true"

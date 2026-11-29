@@ -1,5 +1,6 @@
 package cn.watsonzhu.runagent.mcp;
 
+import java.time.LocalDate;
 import java.util.List;
 
 import io.modelcontextprotocol.spec.McpSchema;
@@ -116,6 +117,20 @@ class PrivateTrainingRouteTest {
                     "getRunningSummary", "getRecentRuns", "getPersonalBest");
             when(client.callTool(any())).thenAnswer(call -> {
                 McpSchema.CallToolRequest request = call.getArgument(0);
+                if ("getRunningSummary".equals(request.name()) && "PUBLIC".equals(request.arguments().get("scope"))) {
+                    var start = LocalDate.parse((String) request.arguments().get("startDate"));
+                    var end = LocalDate.parse((String) request.arguments().get("endDate"));
+                    if (end.toEpochDay() - start.toEpochDay() == 29) {
+                        return McpSchema.CallToolResult.builder().addTextContent("""
+                                {"scope":"PUBLIC","startDate":"%s","endDate":"%s","runCount":3,
+                                 "totalDistanceKm":19.0,"totalDurationSeconds":6840,"dataThrough":"%s",
+                                 "activityProfile":{"medianDistanceKm":6,"longestDistanceKm":8,
+                                  "minPaceSecondsPerKm":340,"maxPaceSecondsPerKm":380,"locatedRunCount":2,
+                                  "locations":[{"level":"city","name":"杭州市","province":"浙江省",
+                                                "runCount":2,"distanceKm":14.0}]}}
+                                """.formatted(start, end, end.minusDays(1))).build();
+                    }
+                }
                 if ("PUBLIC".equals(request.arguments().get("scope"))
                         && "2026-11-01".equals(request.arguments().get("startDate"))) {
                     return McpSchema.CallToolResult.builder().addTextContent("""

@@ -10,6 +10,7 @@ import cn.watsonzhu.runagent.exception.RunningDataUnavailableException;
 import cn.watsonzhu.runagent.mcp.McpRunningStatistics;
 import cn.watsonzhu.runagent.mcp.McpRunningStatistics.Snapshot;
 import cn.watsonzhu.runagent.model.running.RunningSummary;
+import cn.watsonzhu.runagent.model.running.PublicActivityProfile;
 import cn.watsonzhu.runagent.model.running.RunningActivitySummary;
 import org.junit.jupiter.api.Test;
 
@@ -26,12 +27,15 @@ class SiteTrainingChatTest {
         var latestRun = LocalDate.parse("2026-11-28");
         var recent = new RunningSummary(LocalDate.parse("2026-10-31"), LocalDate.parse("2026-11-29"), 3, 30, 10_800);
         var earlier = new RunningSummary(LocalDate.parse("2026-10-01"), LocalDate.parse("2026-10-30"), 2, 20, 7_200);
-        when(statistics.publicSummary(recent.startDate(), recent.endDate())).thenReturn(new Snapshot<>(recent, latestRun));
+        var profile = new PublicActivityProfile(8, 15, 330, 390, 0, List.of());
+        when(statistics.publicSummary(recent.startDate(), recent.endDate()))
+                .thenReturn(new Snapshot<>(recent, latestRun, profile));
         when(statistics.publicSummary(earlier.startDate(), earlier.endDate())).thenReturn(new Snapshot<>(earlier, latestRun));
 
         assertThat(chat.answer("请问最近一个月，站主跑得怎么样？", false)).hasValueSatisfying(text ->
                 assertThat(text).contains("2026-10-31 至 2026-11-29", "最新活动日为 2026-11-28", "30.00 公里",
-                        "3:00:00", "6:00/公里", "2026-10-01 至 2026-10-30", "+10.00 公里"));
+                        "3:00:00", "6:00/公里", "2026-10-01 至 2026-10-30", "+10.00 公里", "跑量增加 50.0%", "主要来自跑步次数",
+                        "每次约 10.00 公里", "中位数 8.00 公里", "最长一跑 15.00 公里", "5:30 至 6:30/公里"));
         verify(statistics, never()).summary(any(), any());
     }
 

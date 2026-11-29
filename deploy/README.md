@@ -86,7 +86,9 @@ sudo journalctl -u run-agent-logs.service
 
 ## 公开体验、天气与在线书库
 
-使用现有同机 MCP 发布。准备与当前 Watson Running 发布版本一致的公开活动 JSON，用 `deploy/deploy.sh sync-public-data <ssh-target> <published-activities.json>` 导出并同步。脚本只保留公开 ID、运动类型、日期、距离和移动时长，并把快照写到独立的 `public-data` 目录。使用 `rollback-public-data` 独立回退公开快照。
+使用现有同机 MCP 发布。准备与当前 Watson Running 发布版本一致的公开活动 JSON。使用
+`deploy/deploy.sh sync-public-data <ssh-target> <published-activities.json> [trusted-watson-running-root]`
+导出并同步。脚本保留公开 ID、运动类型、日期、距离和移动时长。提供可信的 Watson Running 仓库路径时，会复用网站的地区目录和平台地点解析，仅导出能解析到的城市或省级行政区。原始位置文本、GPS、路线和起点不写入快照。未传目录的旧用法仍生成只有跑步数值的快照。独立的 `public-data` 支持 `rollback-public-data`。
 
 在服务器发布根目录配置以下项目。发布根目录默认为 `~/.local/share/run-agent`。
 

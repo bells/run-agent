@@ -209,6 +209,29 @@ class PrivateChatControllerTest {
     }
 
     @Test
+    void ownerLocationQuestionStaysOnPublicStatisticsWithAnOlderSnapshot() {
+        var statistics = mock(McpRunningStatistics.class);
+        when(statistics.publicSummary(any(), any())).thenAnswer(invocation -> {
+            LocalDate start = invocation.getArgument(0);
+            LocalDate end = invocation.getArgument(1);
+            return new McpRunningStatistics.Snapshot<>(
+                    new cn.watsonzhu.runagent.model.running.RunningSummary(start, end, 8, 51.14, 19_135),
+                    end.minusDays(10));
+        });
+        var evidence = mock(RunningEvidenceService.class);
+        var controller = new PrivateChatController(agent, TOKEN, evidence, true, 10, Optional.empty(),
+                new SiteTrainingChat(statistics, true));
+        WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
+                .bodyValue(Map.of("message", "站主最近一个月经常在哪里跑步"))
+                .exchange().expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value((String reply) -> assertThat(reply)
+                        .contains("公开快照", "地点覆盖", "8 次"));
+        verify(statistics).publicSummary(any(), any());
+        verifyNoMoreInteractions(statistics);
+        verifyNoInteractions(agent, evidence);
+    }
+
+    @Test
     void visitorPersonalHistoryDoesNotUseTheOwnerSnapshotOrModel() {
         var training = mock(SiteTrainingChat.class);
         var books = mock(RunningEvidenceService.class);

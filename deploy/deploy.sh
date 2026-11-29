@@ -10,7 +10,7 @@ Usage:
   deploy/deploy.sh rollback <ssh-target>
   deploy/deploy.sh sync-data <ssh-target> <activities.json>
   deploy/deploy.sh rollback-data <ssh-target>
-  deploy/deploy.sh sync-public-data <ssh-target> <published-activities.json>
+  deploy/deploy.sh sync-public-data <ssh-target> <published-activities.json> [trusted-watson-running-root]
   deploy/deploy.sh rollback-public-data <ssh-target>
 
 Use an SSH alias or a user@host. Set RUN_AGENT_SSH_KNOWN_HOSTS to use a
@@ -58,11 +58,14 @@ case "$mode" in
     ref=${4:-HEAD}
     ;;
   sync-data|sync-public-data)
-    [[ $# == 3 ]] || usage
+    [[ $# == 3 || ( $mode == sync-public-data && $# == 4 ) ]] || usage
     snapshot=$(mktemp)
     trap 'rm -f -- "$snapshot"' EXIT
     export_options=()
-    if [[ $mode == sync-public-data ]]; then export_options+=(--public); fi
+    if [[ $mode == sync-public-data ]]; then
+      export_options+=(--public)
+      if [[ $# == 4 ]]; then export_options+=(--watson-running-root "$4"); fi
+    fi
     python3 "$deploy_dir/export-activities.py" "${export_options[@]}" "$3" > "$snapshot"
     encoded_script=$(encode < "$deploy_dir/remote-release.sh")
     checksum=$(shasum -a 256 < "$snapshot")

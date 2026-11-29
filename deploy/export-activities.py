@@ -1,10 +1,12 @@
 """Create the minimal read-only snapshot consumed by Running MCP Server."""
 
+import argparse
 import hmac
 import json
 import math
 import os
 import re
+import runpy
 import secrets
 import stat
 import sys
@@ -61,7 +63,30 @@ def duration_seconds(value: str) -> int:
     return days * 86_400 + hours * 3_600 + minutes * 60 + seconds
 
 
-def export(source: Path, key_path: Optional[Path]) -> bytes:
+def public_location_resolver(watson_running_root: Path):
+    module = runpy.run_path(str(watson_running_root / "run_page/geography/catalog.py"))
+    catalog = module["load_catalog"]()
+    parse = module["parse_provider_location"]
+
+    def resolve(row):
+        chain = parse(row.get("location_country"), catalog)
+        province = catalog.regions.get(chain["provinceId"])
+        city = catalog.regions.get(chain["cityId"])
+        if city and province and city["parentId"] == chain["provinceId"]:
+            return {
+                "region_id": chain["cityId"], "level": "city",
+                "name": city["name"], "province": province["name"],
+            }
+        if province:
+            return {"region_id": chain["provinceId"], "level": "province", "name": province["name"]}
+        return None
+
+    return resolve
+
+
+def export(source: Path, key_path: Optional[Path], resolve_location=None) -> bytes:
+    if key_path is not None and resolve_location is not None:
+        raise ValueError("Only public exports may include locations")
     with source.open("rb") as file:
         data = file.read(MAX_SOURCE_BYTES + 1)
     if len(data) > MAX_SOURCE_BYTES:
@@ -95,13 +120,18 @@ def export(source: Path, key_path: Optional[Path]) -> bytes:
             raise ValueError("Moving time exceeds the supported range")
         hours, remaining = divmod(seconds, 3_600)
         minutes, seconds = divmod(remaining, 60)
-        activities.append({
+        activity = {
             "run_id": source_id,
             "type": "Run",
             "distance": distance,
             "moving_time": f"{hours}:{minutes:02d}:{seconds:02d}",
             "start_date_local": normalize_date(row.get("start_date_local")),
-        })
+        }
+        if resolve_location is not None:
+            location = resolve_location(row)
+            if location is not None:
+                activity["public_location"] = location
+        activities.append(activity)
 
     if activities and key_path is not None:
         key = read_key(key_path)
@@ -121,15 +151,20 @@ def export(source: Path, key_path: Optional[Path]) -> bytes:
 
 
 if __name__ == "__main__":
-    public = len(sys.argv) == 3 and sys.argv[1] == "--public"
-    if not public and len(sys.argv) != 2:
-        sys.exit("Usage: export-activities.py [--public] <activities.json>")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--public", action="store_true")
+    parser.add_argument("--watson-running-root", type=Path, help="Trusted site checkout for public region lookup")
+    parser.add_argument("source", type=Path)
+    arguments = parser.parse_args()
+    if arguments.watson_running_root and not arguments.public:
+        parser.error("--watson-running-root requires --public")
     try:
         key_path = None
-        if not public:
+        if not arguments.public:
             default_key_path = Path.home() / ".local/state/run-agent/export-key"
             key_path = Path(os.environ.get("RUN_AGENT_EXPORT_KEY_FILE") or default_key_path)
-        snapshot = export(Path(sys.argv[-1]), key_path)
-    except (OSError, UnicodeError, ValueError, OverflowError) as error:
+        resolver = public_location_resolver(arguments.watson_running_root) if arguments.watson_running_root else None
+        snapshot = export(arguments.source, key_path, resolver)
+    except (OSError, UnicodeError, TypeError, ValueError, OverflowError, KeyError) as error:
         sys.exit(f"Could not export activities: {error.__class__.__name__}")
     sys.stdout.buffer.write(snapshot)

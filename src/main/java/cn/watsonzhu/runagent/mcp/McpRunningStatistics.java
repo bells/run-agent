@@ -5,10 +5,12 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import cn.watsonzhu.runagent.exception.RunningDataUnavailableException;
 import cn.watsonzhu.runagent.model.running.DistanceType;
 import cn.watsonzhu.runagent.model.running.PersonalBest;
+import cn.watsonzhu.runagent.model.running.PublicActivityProfile;
 import cn.watsonzhu.runagent.model.running.RunningSummary;
 import cn.watsonzhu.runagent.model.running.RunningActivitySummary;
 import org.springframework.ai.chat.model.ToolContext;
@@ -20,6 +22,7 @@ import tools.jackson.databind.ObjectMapper;
 @Component
 public class McpRunningStatistics {
     private static final String PUBLIC_SCOPE = "PUBLIC";
+    private static final Pattern REGION_LABEL = Pattern.compile("[\\p{L}\\p{M}][\\p{L}\\p{M} .·'’()（）-]{0,79}");
     private final ObjectProvider<McpCatalog> catalog;
     private final ObjectMapper json;
 
@@ -50,10 +53,53 @@ public class McpRunningStatistics {
             if (count < 0) throw unavailable();
             var summary = new RunningSummary(start, end, count, distance(result.path("totalDistanceKm")),
                     nonnegativeLong(result.path("totalDurationSeconds")));
-            return new Snapshot<>(summary, dataThrough(result));
+            var profile = publicScope ? publicProfile(result.path("activityProfile"), summary) : null;
+            return new Snapshot<>(summary, dataThrough(result), profile);
         } catch (RuntimeException exception) {
             throw unavailable();
         }
+    }
+
+    private static PublicActivityProfile publicProfile(JsonNode source, RunningSummary summary) {
+        if (!source.isObject()) return null;
+        try {
+            double median = distance(source.path("medianDistanceKm"));
+            double longest = distance(source.path("longestDistanceKm"));
+            Integer min = optionalPace(source.path("minPaceSecondsPerKm"));
+            Integer max = optionalPace(source.path("maxPaceSecondsPerKm"));
+            int located = Math.toIntExact(nonnegativeLong(source.path("locatedRunCount")));
+            var locations = source.path("locations");
+            if (located > summary.runCount() || median > longest || longest > summary.totalDistanceKm() + 0.000001
+                    || (min == null) != (max == null) || min != null && min > max
+                    || !locations.isArray() || locations.size() > 5) return null;
+            var rows = new ArrayList<PublicActivityProfile.Location>();
+            int represented = 0;
+            for (var row : locations) {
+                String level = row.path("level").asString("");
+                String name = row.path("name").asString("");
+                String province = row.path("province").asString("");
+                int count = Math.toIntExact(nonnegativeLong(row.path("runCount")));
+                represented = Math.addExact(represented, count);
+                if (count == 0 || represented > located || !REGION_LABEL.matcher(name).matches()
+                        || !(level.equals("province") && province.isEmpty()
+                            || level.equals("city") && REGION_LABEL.matcher(province).matches())) return null;
+                double totalKm = distance(row.path("distanceKm"));
+                if (totalKm > summary.totalDistanceKm() + 0.000001) return null;
+                rows.add(new PublicActivityProfile.Location(level, name, province.isEmpty() ? null : province,
+                        count, totalKm));
+            }
+            if (located > 0 && rows.isEmpty()) return null;
+            return new PublicActivityProfile(median, longest, min, max, located, List.copyOf(rows));
+        } catch (RunningDataUnavailableException | ArithmeticException invalidProfile) {
+            return null;
+        }
+    }
+
+    private static Integer optionalPace(JsonNode value) {
+        if (value.isMissingNode() || value.isNull()) return null;
+        int pace = Math.toIntExact(nonnegativeLong(value));
+        if (pace == 0) throw unavailable();
+        return pace;
     }
 
     public Snapshot<PersonalBest> personalBest(DistanceType type) {
@@ -166,5 +212,9 @@ public class McpRunningStatistics {
         return new RunningDataUnavailableException("Running data is unavailable");
     }
 
-    public record Snapshot<T>(T value, LocalDate through) {}
+    public record Snapshot<T>(T value, LocalDate through, PublicActivityProfile activityProfile) {
+        public Snapshot(T value, LocalDate through) {
+            this(value, through, null);
+        }
+    }
 }

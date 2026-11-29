@@ -3,8 +3,11 @@ package cn.watsonzhu.runagent.mcp;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import cn.watsonzhu.runagent.agent.RunAgentService;
+import cn.watsonzhu.runagent.controller.PrivateChatController;
+import cn.watsonzhu.runagent.service.SiteTrainingChat;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Bundle;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Evidence;
@@ -67,6 +70,23 @@ class PublicTrainingRouteTest {
                         .contains("12.50 公里", "6:00/公里").doesNotContain("深圳"))
                 .jsonPath("$.evidence").doesNotExist();
 
+        verifyNoInteractions(agent, evidence);
+    }
+
+    @Test
+    void ownerLocationChatRendersOnlyThePublicMcpProfileAndItsCoverage() {
+        var controller = new PrivateChatController(agent, PrivateTrainingRouteTest.TOKEN, evidence, true, 10,
+                Optional.empty(), context.getBean(SiteTrainingChat.class));
+        var client = WebTestClient.bindToController(controller).build();
+        client.post().uri("/api/v1/chat").bodyValue(Map.of(
+                        "message", "站主最近一个月经常在哪里跑步", "context", Map.of("city", "成都")))
+                .exchange().expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value(String.class, answer -> assertThat(answer)
+                        .contains("站主跑步地点", "2/3 次", "浙江省 · 杭州市，2 次，14.00 公里")
+                        .doesNotContain("成都"))
+                .jsonPath("$.evidence").doesNotExist();
+
+        verify(statistics).publicSummary(any(), any());
         verifyNoInteractions(agent, evidence);
     }
 

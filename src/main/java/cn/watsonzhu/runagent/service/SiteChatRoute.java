@@ -54,7 +54,7 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
                 && RUN_HISTORY.matcher(text).find() && !ADVICE.matcher(text).find();
         Intent intent;
         if (urgent) intent = Intent.INJURY_AND_SCIENCE;
-        else if (OWNER.matcher(text).find() && RUN_HISTORY.matcher(text).find()) intent = Intent.OWNER_ACTIVITY;
+        else if (OWNER.matcher(text).find() && (RUN_HISTORY.matcher(text).find() || SiteTrainingChat.mentionsPlace(text))) intent = Intent.OWNER_ACTIVITY;
         else if (site) intent = Intent.GEAR_AND_METRICS;
         else if (RACE.matcher(text).find()) intent = Intent.RACE_AND_ATHLETE_INFO;
         else if (forecast || TRAINING_PLAN.matcher(text).find()) intent = Intent.PERSONAL_TRAINING_DECISION;

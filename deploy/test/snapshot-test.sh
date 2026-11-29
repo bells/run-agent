@@ -74,6 +74,45 @@ first, second = (json.loads(pathlib.Path(path).read_text()) for path in sys.argv
 assert first[1] == second[0], "Stable internal ID changed after reordering"
 PY
 
+# Exercise the optional provider geography output without requiring a site checkout in CI.
+mkdir -p "$workspace/site/run_page/geography"
+cat > "$workspace/site/run_page/geography/catalog.py" <<'PYFIXTURE'
+from types import SimpleNamespace
+
+def load_catalog():
+    return SimpleNamespace(regions={
+        "demo-province": {"level": "province", "name": "样例省"},
+        "demo-city": {"level": "city", "name": "样例市", "parentId": "demo-province"},
+    })
+
+def parse_provider_location(value, catalog):
+    if value == "synthetic provider raw address":
+        return {"provinceId": "demo-province", "cityId": "demo-city"}
+    return {"provinceId": None, "cityId": None}
+PYFIXTURE
+python3 - "$workspace/source.json" "$workspace/site-data.json" <<'PYFIXTURE'
+import json
+import pathlib
+import sys
+source, target = map(pathlib.Path, sys.argv[1:])
+rows = json.loads(source.read_text())
+rows[0]["location_country"] = "synthetic provider raw address"
+target.write_text(json.dumps(rows))
+PYFIXTURE
+python3 "$deploy_dir/export-activities.py" --public --watson-running-root "$workspace/site" \
+  "$workspace/site-data.json" > "$workspace/public-with-location.json"
+python3 - "$workspace/public-with-location.json" <<'PYFIXTURE'
+import json
+import pathlib
+import sys
+value = pathlib.Path(sys.argv[1]).read_text()
+assert "synthetic provider raw address" not in value
+assert "summary_polyline" not in value
+first, last = json.loads(value)
+assert first["public_location"] == {"region_id": "demo-city", "level": "city", "name": "样例市", "province": "样例省"}
+assert "public_location" not in last
+PYFIXTURE
+
 for bad_fields in \
   '5000,"0:30:00","2025-02-30"' \
   '5000,"0:90:00","2025-02-01"' \

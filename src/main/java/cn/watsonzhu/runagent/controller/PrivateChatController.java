@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import cn.watsonzhu.runagent.agent.RunAgentService;
@@ -20,6 +21,8 @@ import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Evidence;
 import cn.watsonzhu.runagent.exception.AiRequestException;
 import cn.watsonzhu.runagent.marathon.MarathonChat;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -40,6 +43,8 @@ import static cn.watsonzhu.runagent.controller.PrivateApiAccess.error;
 @RestController
 @ConditionalOnProperty(name = "run-agent.private-chat.enabled", havingValue = "true")
 public class PrivateChatController {
+    static final String REQUEST_ID_HEADER = "X-Request-Id";
+    private static final Logger LOGGER = LoggerFactory.getLogger(PrivateChatController.class);
     private static final Duration TIMEOUT = Duration.ofSeconds(30);
     private static final long INTERVAL_NANOS = Duration.ofSeconds(4).toNanos();
     private static final String BOOK_EXCERPT_REJECTED = "这次回答包含过长的原文。可以换个问法，我可以概括相关训练原则。";
@@ -85,9 +90,9 @@ public class PrivateChatController {
         String requestId = UUID.randomUUID().toString();
         boolean anonymous = publicEnabled && authorization == null;
         if (!anonymous && !access.allows(authorization)) {
-            return Mono.just(PrivateApiAccess.unauthorized(requestId));
+            return trackRequest("chat", requestId, Mono.just(PrivateApiAccess.unauthorized(requestId)));
         }
-        return body.flatMap(node -> {
+        var response = body.flatMap(node -> {
                     var request = PrivateChatRequest.from(node);
                     return request == null || (!anonymous && !request.history().isEmpty())
                             ? Mono.just(invalid(requestId))
@@ -95,6 +100,7 @@ public class PrivateChatController {
                 })
                 .switchIfEmpty(Mono.fromSupplier(() -> invalid(requestId)))
                 .onErrorResume(ServerWebInputException.class, exception -> Mono.just(invalid(requestId)));
+        return trackRequest("chat", requestId, response);
     }
 
     ResponseEntity<?> answer(String requestId, PrivateChatRequest request, boolean ownerAuthorized) {
@@ -139,6 +145,21 @@ public class PrivateChatController {
     private String modelAnswer(PrivateChatRequest request, String evidence, boolean hasEvidence) {
         if (!request.history().isEmpty()) return agent.privateChat(request.message(), evidence, request.history());
         return hasEvidence ? agent.privateChat(request.message(), evidence) : agent.privateChat(request.message());
+    }
+
+    static Mono<ResponseEntity<?>> trackRequest(String route, String requestId, Mono<ResponseEntity<?>> result) {
+        long startedAt = System.nanoTime();
+        return result.<ResponseEntity<?>>map(response -> {
+            var headers = new HttpHeaders();
+            headers.addAll(response.getHeaders());
+            // An idempotent turn can return the request ID of the original answer.
+            if (!headers.containsHeader(REQUEST_ID_HEADER)) headers.set(REQUEST_ID_HEADER, requestId);
+            LOGGER.info("RunAgent chat route={} requestId={} responseRequestId={} status={} durationMs={}",
+                    route, requestId, headers.getFirst(REQUEST_ID_HEADER), response.getStatusCode().value(),
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));
+            return new ResponseEntity<>(response.getBody(), headers, response.getStatusCode());
+        }).doOnError(failure -> LOGGER.info("RunAgent chat route={} requestId={} status=error durationMs={}",
+                route, requestId, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)));
     }
 
     static Mono<ResponseEntity<?>> execute(String requestId, Callable<ResponseEntity<?>> operation) {

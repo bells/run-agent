@@ -29,6 +29,8 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ObjectNode;
 
 import static cn.watsonzhu.runagent.controller.PrivateApiAccess.error;
+import static cn.watsonzhu.runagent.controller.PrivateChatController.REQUEST_ID_HEADER;
+import static cn.watsonzhu.runagent.controller.PrivateChatController.trackRequest;
 
 @RestController
 @RequestMapping("/api/v1/conversations")
@@ -83,15 +85,20 @@ public class ConversationController {
             @RequestHeader(name = HttpHeaders.AUTHORIZATION, required = false) String authorization,
             @RequestBody(required = false) Mono<JsonNode> body) {
         String requestId = UUID.randomUUID().toString();
-        if (!access.allows(authorization)) return Mono.just(PrivateApiAccess.unauthorized(requestId));
-        if (!ID.matcher(id).matches()) return Mono.just(missing(requestId));
-        return body.flatMap(node -> {
+        if (!access.allows(authorization)) {
+            return trackRequest("conversation-turn", requestId, Mono.just(PrivateApiAccess.unauthorized(requestId)));
+        }
+        if (!ID.matcher(id).matches()) {
+            return trackRequest("conversation-turn", requestId, Mono.just(missing(requestId)));
+        }
+        var response = body.flatMap(node -> {
                     var request = TurnRequest.parse(node);
                     return request == null ? Mono.just(invalid(requestId))
                             : execute(requestId, () -> saveTurn(requestId, id, request));
                 })
                 .switchIfEmpty(Mono.fromSupplier(() -> invalid(requestId)))
                 .onErrorResume(ServerWebInputException.class, failure -> Mono.just(invalid(requestId)));
+        return trackRequest("conversation-turn", requestId, response);
     }
 
     private ResponseEntity<?> saveTurn(String requestId, String id, TurnRequest request) {
@@ -109,7 +116,7 @@ public class ConversationController {
             var chatRequest = new PrivateChatRequest(request.chat().message(), request.chat().context(), store.recent(id));
             var reply = chat.answer(requestId, chatRequest, true);
             if (!(reply.getBody() instanceof PrivateChatResponse answer)) return reply;
-            var saved = new Turn(request.turnId(), chatRequest.message(), answer.content(), answer.evidence());
+            var saved = new Turn(request.turnId(), chatRequest.message(), answer.content(), answer.evidence(), answer.requestId());
             return store.append(id, request.create(), saved) ? success(saved) : missing(requestId);
         } finally {
             writing.release();
@@ -128,7 +135,11 @@ public class ConversationController {
     }
 
     private static ResponseEntity<?> success(Object value) {
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(value);
+        var response = ResponseEntity.ok().cacheControl(CacheControl.noStore());
+        if (value instanceof Turn turn && turn.requestId() != null) {
+            response.header(REQUEST_ID_HEADER, turn.requestId());
+        }
+        return response.body(value);
     }
 
     private static ResponseEntity<?> missing(String requestId) {

@@ -1,6 +1,7 @@
 package cn.watsonzhu.runagent.controller;
 
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -41,9 +42,13 @@ class ConversationControllerTest {
         verifyNoInteractions(agent);
 
         when(agent.privateChat("半马目标")).thenReturn("每周训练三次");
-        send(client, first).expectStatus().isOk().expectHeader().valueEquals("Cache-Control", "no-store")
-                .expectBody().jsonPath("$.id").isEqualTo(firstTurn).jsonPath("$.answer").isEqualTo("每周训练三次");
-        send(client, first).expectStatus().isOk();
+        var firstResponse = send(client, first).expectStatus().isOk().expectHeader().valueEquals("Cache-Control", "no-store")
+                .expectBody().jsonPath("$.id").isEqualTo(firstTurn).jsonPath("$.answer").isEqualTo("每周训练三次")
+                .jsonPath("$.requestId").isNotEmpty().returnResult();
+        String requestId = firstResponse.getResponseHeaders().getFirst("X-Request-Id");
+        assertThat(requestId).matches("[a-f0-9-]{36}");
+        send(client, first).expectStatus().isOk().expectHeader().valueEquals("X-Request-Id", requestId)
+                .expectBody().jsonPath("$.requestId").isEqualTo(requestId);
         send(client, request(firstTurn, "另一个问题", true)).expectStatus().isEqualTo(409);
         verify(agent, times(1)).privateChat("半马目标");
 
@@ -51,7 +56,8 @@ class ConversationControllerTest {
         restarted.get().uri(BASE).headers(headers -> headers.setBearerAuth(TOKEN))
                 .exchange().expectStatus().isOk().expectBody().jsonPath("$[0].title").isEqualTo("半马目标");
         restarted.get().uri(BASE + "/" + ID).headers(headers -> headers.setBearerAuth(TOKEN))
-                .exchange().expectStatus().isOk().expectBody().jsonPath("$[0].answer").isEqualTo("每周训练三次");
+                .exchange().expectStatus().isOk().expectBody().jsonPath("$[0].answer").isEqualTo("每周训练三次")
+                .jsonPath("$[0].requestId").isEqualTo(requestId);
         var history = List.of(new ChatHistory.Entry("user", "半马目标"),
                 new ChatHistory.Entry("assistant", "每周训练三次"));
         when(agent.privateChat("那长跑呢", "", history)).thenReturn("周日安排长跑");
@@ -101,14 +107,41 @@ class ConversationControllerTest {
         var source = new Source("合成指南", "配速");
         var evidence = new Evidence(new Knowledge(EvidenceStatus.READY, List.of(source)), Bundle.empty().evidence().weather());
         var citation = new Citation(1, "original-chunk", source.title(), source.chapter());
-        var old = new ConversationStore.Turn(UUID.randomUUID().toString(), "旧问题", "旧回答", evidence);
-        var newer = new ConversationStore.Turn(UUID.randomUUID().toString(), "新问题", "新回答 [1]", evidence.withCitations(List.of(citation)));
+        var old = new ConversationStore.Turn(UUID.randomUUID().toString(), "旧问题", "旧回答", evidence, null);
+        var newer = new ConversationStore.Turn(UUID.randomUUID().toString(), "新问题", "新回答 [1]", evidence.withCitations(List.of(citation)), UUID.randomUUID().toString());
         assertThat(store.append(ID, true, old)).isTrue();
         assertThat(store.append(ID, false, newer)).isTrue();
 
         var reopened = new ConversationStore(directory.toString(), new JsonMapper());
         assertThat(reopened.findTurn(ID, old.id())).isEqualTo(old);
         assertThat(reopened.findTurn(ID, newer.id())).isEqualTo(newer);
+    }
+
+    @Test
+    void migratesTheOldSQLiteSchemaAndKeepsOldAnswersWithoutAnId() throws Exception {
+        String turnId = UUID.randomUUID().toString();
+        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("conversations.sqlite"));
+             var statement = connection.createStatement()) {
+            statement.executeUpdate("CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT, updated_at INTEGER NOT NULL)");
+            statement.executeUpdate("""
+                    CREATE TABLE conversation_turns (
+                        sequence INTEGER PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id),
+                        id TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, evidence TEXT,
+                        UNIQUE(conversation_id, id)
+                    )
+                    """);
+            statement.executeUpdate("INSERT INTO conversations VALUES ('%s', '旧问题', 1)".formatted(ID));
+            statement.executeUpdate("INSERT INTO conversation_turns VALUES (1, '%s', '%s', '旧问题', '旧回答', NULL)"
+                    .formatted(ID, turnId));
+        }
+
+        var client = client(new ConversationStore(directory.toString(), new JsonMapper()));
+        client.get().uri(BASE + "/" + ID).headers(headers -> headers.setBearerAuth(TOKEN))
+                .exchange().expectStatus().isOk().expectBody().jsonPath("$[0].answer").isEqualTo("旧回答")
+                .jsonPath("$[0].requestId").doesNotHaveJsonPath();
+        when(agent.privateChat(eq("新问题"), eq(""), anyList())).thenReturn("新回答");
+        send(client, request(UUID.randomUUID().toString(), "新问题", false))
+                .expectStatus().isOk().expectBody().jsonPath("$.requestId").isNotEmpty();
     }
 
     private WebTestClient client(ConversationStore store) {

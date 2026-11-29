@@ -37,6 +37,8 @@ public class ConversationStore {
         url = "jdbc:sqlite:" + root.resolve("conversations.sqlite");
         withConnection(connection -> {
             try (var statement = connection.createStatement()) {
+                // Serialize the schema check with other initializers of this SQLite file.
+                statement.executeUpdate("BEGIN IMMEDIATE");
                 statement.executeUpdate("""
                         CREATE TABLE IF NOT EXISTS conversations (
                             id TEXT PRIMARY KEY, title TEXT, updated_at INTEGER NOT NULL
@@ -45,13 +47,19 @@ public class ConversationStore {
                 statement.executeUpdate("""
                         CREATE TABLE IF NOT EXISTS conversation_turns (
                             sequence INTEGER PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id),
-                            id TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, evidence TEXT,
+                            id TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, evidence TEXT, request_id TEXT,
                             UNIQUE(conversation_id, id)
                         )
                         """);
+                boolean hasRequestId;
+                try (var columns = statement.executeQuery("SELECT 1 FROM pragma_table_info('conversation_turns') WHERE name = 'request_id'")) {
+                    hasRequestId = columns.next();
+                }
+                if (!hasRequestId) statement.executeUpdate("ALTER TABLE conversation_turns ADD COLUMN request_id TEXT");
                 statement.executeUpdate("""
                         CREATE INDEX IF NOT EXISTS conversation_turn_order ON conversation_turns(conversation_id, sequence)
                         """);
+                statement.executeUpdate("COMMIT");
             }
             return null;
         });
@@ -72,7 +80,7 @@ public class ConversationStore {
     public List<Turn> transcript(String id) {
         return withConnection(connection -> {
             try (var statement = connection.prepareStatement("""
-                    SELECT t.id, t.question, t.answer, t.evidence FROM conversations c
+                    SELECT t.id, t.question, t.answer, t.evidence, t.request_id FROM conversations c
                     JOIN conversation_turns t ON t.conversation_id = c.id
                     WHERE c.id = ? AND c.title IS NOT NULL ORDER BY t.sequence
                     """)) {
@@ -105,7 +113,7 @@ public class ConversationStore {
     public Turn findTurn(String id, String turnId) {
         return withConnection(connection -> {
             try (var statement = connection.prepareStatement("""
-                    SELECT id, question, answer, evidence FROM conversation_turns WHERE conversation_id = ? AND id = ?
+                    SELECT id, question, answer, evidence, request_id FROM conversation_turns WHERE conversation_id = ? AND id = ?
                     """)) {
                 statement.setString(1, id);
                 statement.setString(2, turnId);
@@ -153,13 +161,15 @@ public class ConversationStore {
                 }
             }
             try (var statement = connection.prepareStatement("""
-                    INSERT INTO conversation_turns (conversation_id, id, question, answer, evidence) VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO conversation_turns (conversation_id, id, question, answer, evidence, request_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """)) {
                 statement.setString(1, id);
                 statement.setString(2, turn.id());
                 statement.setString(3, turn.question());
                 statement.setString(4, turn.answer());
                 statement.setString(5, turn.evidence() == null ? null : json.writeValueAsString(turn.evidence()));
+                statement.setString(6, turn.requestId());
                 statement.executeUpdate();
             }
             connection.commit();
@@ -193,7 +203,7 @@ public class ConversationStore {
             while (rows.next()) {
                 String evidence = rows.getString(4);
                 turns.add(new Turn(rows.getString(1), rows.getString(2), rows.getString(3),
-                        evidence == null ? null : json.readValue(evidence, Evidence.class)));
+                        evidence == null ? null : json.readValue(evidence, Evidence.class), rows.getString(5)));
             }
             return turns;
         }
@@ -221,7 +231,7 @@ public class ConversationStore {
     public record Summary(String id, String title, long updatedAt) {}
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    public record Turn(String id, String question, String answer, Evidence evidence) {}
+    public record Turn(String id, String question, String answer, Evidence evidence, String requestId) {}
 
     public static final class StorageException extends RuntimeException {
         private StorageException(SQLException cause) {

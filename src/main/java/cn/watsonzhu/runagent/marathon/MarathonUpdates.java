@@ -60,6 +60,18 @@ final class MarathonUpdates {
     private static final Pattern HALF = Pattern.compile("半程|半马|half marathon", Pattern.CASE_INSENSITIVE);
     private static final Pattern PERCENT = Pattern.compile("(?<![0-9.])[0-9]{1,3}(?:\\.[0-9]{1,4})?\\s*%");
     private static final Pattern FINISH_TIME = Pattern.compile("[0-9]{1,2}:[0-5][0-9]:[0-5][0-9]");
+    private static final Pattern RESULT_DATE = Pattern.compile(
+            "(?<![0-9])(?:[0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2}|[0-9]{1,2}\\s*月\\s*[0-9]{1,2}\\s*[日号])(?![0-9])");
+    private static final Pattern UNCONFIRMED_RESULT = Pattern.compile(
+            "未能|无缘|未获|没有|未夺|没能|争夺|冲击|力争|有望|目标|预计|将获|将夺|曾获|曾夺|此前|去年|上届");
+    private static final Pattern RESULT_PROJECT = Pattern.compile("(?:女子|男子)(?:组)?(?:全程马拉松|半程马拉松|半马|全马)");
+    private static final Pattern SHORT_RACE_RESULT = Pattern.compile("(?:十|五|10|5)\\s*(?:公里|千米|[kK](?:[mM])?)\\s*(?:组|项目|赛|冠军|亚军|季军)");
+    private static final String RANK_VERB = "(?:夺得|拿下|获得|拿到|摘得|摘下|斩获|取得|赢得|获|排名|位列|名列|排在|获评|荣膺|成为)(?:了)?";
+    private static final String RANK_CATEGORY = "(?:(?:男子|女子)(?:组)?\\s*)?(?:(?:全程|半程)马拉松|半马|全马)?"
+            + "\\s*(?:总榜|中国籍(?:组|分榜)?|国内(?:组|分榜)?)?\\s*";
+    private static final String RESULT_TIME_TEXT = "(?:[0-9]{1,2}:[0-5][0-9]:[0-5][0-9]|[0-9]{1,2}\\s*(?:小?时)"
+            + "\\s*[0-9]{1,2}\\s*分\\s*[0-9]{1,2}\\s*秒)",
+            TIMING_LABEL = "(?:枪声(?:成绩|时间|计时|用时)|净(?:成绩|时间|计时|用时)|芯片(?:成绩|计时|用时)|成绩|用时)";
     private static final Logger LOG = LoggerFactory.getLogger(MarathonUpdates.class);
 
     private final Clock clock;
@@ -88,12 +100,19 @@ final class MarathonUpdates {
     }
 
     String answer(Query query, boolean owner) {
+        return answer(query, owner, null);
+    }
+
+    String answer(Query query, boolean owner, String requestId) {
         LocalDate today = LocalDate.now(clock.withZone(CHINA));
         List<Supported> local = store == null ? List.of() : select(query, store.read(query), today);
         Set<Fact> missing = query.missing(local);
-        if (!local.isEmpty() && missing.isEmpty()) return render(query, local);
+        if (!local.isEmpty() && missing.isEmpty()) {
+            if (requestId != null) LOG.info("marathon_updates kind={} status=STORED requestId={}", query.kind(), requestId);
+            return render(query, local);
+        }
 
-        Admission admission = admit(query, owner);
+        Admission admission = admit(query, owner, requestId);
         if (admission != null) {
             return admission.cached() || local.isEmpty() ? admission.content()
                     : render(query, local) + "\n\n" + admission.content();
@@ -107,14 +126,13 @@ final class MarathonUpdates {
             var evidence = Stream.concat(local.stream(), fetched.stream()).distinct()
                     .sorted(Comparator.comparing(Supported::official).reversed()).toList();
             String outcome = evidence.isEmpty() ? "NO_EVIDENCE" : "SOURCED";
-            String answer = evidence.isEmpty() ? "截至 " + today + "，未查到可核对的" + query.scope()
-                    + query.kind.label + "公开资料。"
+            String answer = evidence.isEmpty() ? noEvidence(query, today)
                     : render(query, evidence);
             remember(query, answer, evidence.isEmpty() ? NEGATIVE_TTL : POSITIVE_TTL);
-            logOutcome(query, outcome, started);
+            logOutcome(query, outcome, requestId, started);
             return answer;
         } catch (RuntimeException failure) {
-            logOutcome(query, "UNAVAILABLE", started);
+            logOutcome(query, "UNAVAILABLE", requestId, started);
             String unavailable = "赛事动态查询暂时不可用，请稍后再试。";
             return local.isEmpty() ? unavailable : render(query, local) + "\n\n" + unavailable;
         } finally {
@@ -122,12 +140,20 @@ final class MarathonUpdates {
         }
     }
 
-    private synchronized Admission admit(Query query, boolean owner) {
+    private static String noEvidence(Query query, LocalDate today) {
+        if (query.kind() == Kind.ATHLETE_RESULT && !query.requested().isEmpty()) {
+            return "未查到可核验的" + query.scope() + "公开"
+                    + query.requested().stream().sorted().map(fact -> fact.label).collect(Collectors.joining("或")) + "。";
+        }
+        return "截至 " + today + "，未查到可核对的" + query.scope() + query.kind.label + "公开资料。";
+    }
+
+    private synchronized Admission admit(Query query, boolean owner, String requestId) {
         Instant now = clock.instant();
         cache.values().removeIf(entry -> !now.isBefore(entry.expires()));
         Cached cached = cache.get(query);
         if (cached != null) {
-            LOG.info("marathon_updates kind={} status=CACHE_HIT", query.kind());
+            LOG.info("marathon_updates kind={} status=CACHE_HIT requestId={}", query.kind(), requestId);
             return new Admission(cached.answer(), true);
         }
 
@@ -138,11 +164,11 @@ final class MarathonUpdates {
             ownerRequests = 0;
         }
         if (owner ? ownerRequests >= ownerLimit : visitorRequests >= visitorLimit) {
-            LOG.info("marathon_updates kind={} status=QUOTA", query.kind());
+            LOG.info("marathon_updates kind={} status=QUOTA requestId={}", query.kind(), requestId);
             return new Admission(owner ? "今天的站主赛事动态查询额度已用完。" : "今天的赛事动态访客查询额度已用完。", false);
         }
         if (inFlight) {
-            LOG.info("marathon_updates kind={} status=BUSY", query.kind());
+            LOG.info("marathon_updates kind={} status=BUSY requestId={}", query.kind(), requestId);
             return new Admission("赛事动态正在查询，请稍后再试。", false);
         }
         if (owner) ownerRequests++;
@@ -165,14 +191,18 @@ final class MarathonUpdates {
         for (Finding finding : lookup.findings().stream().limit(24).toList()) {
             if (finding == null || finding.fact() == null || finding.fact().kind != query.kind()
                     || finding.source() < 0 || finding.source() >= lookup.sources().size()) continue;
+            if (query.kind() == Kind.ATHLETE_RESULT && !query.requested().isEmpty()
+                    && !query.requested().contains(finding.fact())) continue;
             Source source = lookup.sources().get(finding.source());
             if (source == null || source.url() == null
                     || MarathonUpdatesClient.sourceUrl(source.url().toASCIIString()) == null
                     || source.publishedAt() != null && source.publishedAt().isAfter(today)) continue;
             String quote = normalize(finding.quote());
             if (quote.length() < 4 || quote.length() > 300 || !normalize(source.text()).contains(quote)) continue;
-            if (!supports(query, source, finding, quote)) continue;
-            accepted.add(new Supported(finding, source, source.official(query.officialHosts()), project(quote)));
+            String scopedEvidence = query.kind() == Kind.ATHLETE_RESULT
+                    ? resultStatement(query, source, finding, quote) : supports(query, source, finding, quote) ? quote : null;
+            if (scopedEvidence == null) continue;
+            accepted.add(new Supported(finding, source, source.official(query.officialHosts()), project(scopedEvidence)));
         }
         if (query.kind() == Kind.ATHLETE && !accepted.isEmpty()) {
             LocalDate first = accepted.stream().map(item -> item.finding().date()).min(LocalDate::compareTo).orElseThrow();
@@ -183,7 +213,6 @@ final class MarathonUpdates {
 
     private static boolean supports(Query query, Source source, Finding finding, String quote) {
         if (query.kind() == Kind.ATHLETE) return supportsPlan(query, source, finding, quote);
-        if (query.kind() == Kind.ATHLETE_RESULT) return supportsResult(query, source, finding, quote);
         if (query.kind() == Kind.SCHEDULE) return supportsSchedule(query, source, finding, quote);
         if (finding.fact() == Fact.LOTTERY_RATE) return supportsLottery(query, source, finding, quote);
         if (finding.fact() == Fact.COURSE_NOTE) {
@@ -250,25 +279,111 @@ final class MarathonUpdates {
         });
     }
 
-    private static boolean supportsResult(Query query, Source source, Finding finding, String quote) {
+    private static String resultStatement(Query query, Source source, Finding finding, String quote) {
         LocalDate resultDate = finding.date();
         String race = normalize(finding.race());
-        String time = normalize(finding.value());
         if (resultDate == null || resultDate.isBefore(query.from()) || resultDate.isAfter(query.to())
-                || source.publishedAt() == null || source.publishedAt().isBefore(resultDate)
-                || !race.matches(EVENT_NAME) || !FINISH_TIME.matcher(time).matches()
-                || (query.project() != null && !query.project().equals(project(quote)))) return false;
-        boolean datedCoverage = !hasEdition(source.title()) && !hasEdition(quote)
+                || source.publishedAt() != null && source.publishedAt().isBefore(resultDate)
+                || !race.matches(EVENT_NAME) || !matchesRequestedRace(query, race)) return null;
+        boolean datedCoverage = source.publishedAt() != null && !hasEdition(source.title()) && !hasEdition(quote)
                 && source.publishedAt().getYear() == resultDate.getYear()
                 && !source.publishedAt().isAfter(resultDate.plusDays(7));
-        if (!datedCoverage && !sameEdition(source.title(), quote, resultDate.getYear())) return false;
+        if (!datedCoverage && !sameEdition(source.title(), quote, resultDate.getYear())) return null;
         String shortDate = "(?<![0-9])0?" + resultDate.getMonthValue() + "\\s*月\\s*0?"
                 + resultDate.getDayOfMonth() + "\\s*[日号]";
-        var datePattern = Pattern.compile(shortDate + "|" + Pattern.quote(resultDate.toString()));
-        return PLAN_SENTENCE.splitAsStream(quote).anyMatch(clause -> clause.contains(query.subject())
-                && clause.contains(race) && datePattern.matcher(clause).find()
-                && Fact.RESULT.marker.matcher(clause).find() && !NO_PARTICIPATION.matcher(clause).find()
-                && FINISH_TIME.matcher(clause).results().map(match -> match.group()).distinct().toList().equals(List.of(time)));
+        var datePattern = Pattern.compile(shortDate + "|" + Pattern.quote(resultDate.toString())
+                + "|" + resultDate.getYear() + "/0?" + resultDate.getMonthValue() + "/0?" + resultDate.getDayOfMonth());
+        var statements = PLAN_SENTENCE.splitAsStream(quote).toList();
+        if (finding.fact() == Fact.RESULT && query.requested().isEmpty()) {
+            String time = normalize(finding.value());
+            boolean verified = FINISH_TIME.matcher(time).matches()
+                    && (query.project() == null || query.project().equals(project(quote))) && statements.stream().anyMatch(clause ->
+                    clause.contains(query.subject()) && clause.contains(race) && datePattern.matcher(clause).find()
+                            && Fact.RESULT.marker.matcher(clause).find() && !NO_PARTICIPATION.matcher(clause).find()
+                            && FINISH_TIME.matcher(clause).results().map(match -> match.group()).distinct().toList()
+                                    .equals(List.of(time)));
+            return verified ? quote : null;
+        }
+
+        // A race report can establish its event and date in the opening sentence, then list individual results.
+        boolean singleRaceDate = onlyRaceDate(quote, datePattern) && !hasOtherRace(quote, race)
+                && statements.stream().anyMatch(clause -> clause.contains(race) && datePattern.matcher(clause).find());
+        return statements.stream().filter(clause -> !NO_PARTICIPATION.matcher(clause).find()
+                && !FORECAST.matcher(clause).find() && !UNCONFIRMED_RESULT.matcher(clause).find()
+                && !SHORT_RACE_RESULT.matcher(clause).find()
+                && (query.project() == null || query.project().equals(project(clause)))
+                && (singleRaceDate || clause.contains(race) && datePattern.matcher(clause).find() && onlyRaceDate(clause, datePattern))
+                && !hasOtherRace(clause, race)
+                && (finding.fact() == Fact.RANK ? supportsRank(query.subject(), race, clause, normalize(finding.value()))
+                        : supportsTimedResult(query.subject(), race, clause, finding))).findFirst().orElse(null);
+    }
+
+    private static boolean onlyRaceDate(String text, Pattern datePattern) {
+        return RESULT_DATE.matcher(text).results().allMatch(match -> datePattern.matcher(match.group()).matches());
+    }
+
+    private static boolean hasOtherRace(String clause, String race) {
+        String remaining = RESULT_PROJECT.matcher(clause.replace(race, " ")).replaceAll(" ");
+        return NAMED_RACE.matcher(GENERIC_PROJECT.matcher(remaining).replaceAll(" ")).find();
+    }
+
+    private static boolean matchesRequestedRace(Query query, String race) {
+        return query.race() == null || compact(race).equals(compact(query.race()))
+                || query.aliases().stream().anyMatch(alias -> compact(race).equals(compact(alias)));
+    }
+
+    private static String resultLead(String athlete, String race) {
+        return Pattern.quote(athlete) + "\\s*[,，]?\\s*(?:(?:在|于)\\s*(?:[0-9]{4}\\s*年?\\s*)?"
+                + Pattern.quote(race) + "(?:比赛中|赛中|中)?\\s*)?";
+    }
+
+    private static boolean supportsRank(String athlete, String race, String statement, String value) {
+        if (!value.matches("[1-9][0-9]{0,5}")) return false;
+        String named = Pattern.quote(athlete);
+        String label = switch (value) {
+            case "1" -> "冠军";
+            case "2" -> "亚军";
+            case "3" -> "季军";
+            default -> null;
+        };
+        String lead = resultLead(athlete, race) + "(?:(?:以|凭借)\\s*(?:" + TIMING_LABEL + "\\s*[:：]?\\s*)?"
+                + RESULT_TIME_TEXT + "\\s*(?:的?(?:成绩|用时))?\\s*)?";
+        String scope = "(?:" + Pattern.quote(race) + "\\s*)?" + RANK_CATEGORY;
+        if (label != null && (Pattern.compile(lead + RANK_VERB + "\\s*" + scope + label).matcher(statement).find()
+                || Pattern.compile(label + "\\s*[:：]?\\s*" + named + "(?![\\p{L}·])").matcher(statement).find()
+                || value.equals("1") && Pattern.compile(lead + "(?:夺冠|折桂)").matcher(statement).find())) return true;
+        String ordinal = switch (value) {
+            case "1" -> "(?:1|一)";
+            case "2" -> "(?:2|二)";
+            case "3" -> "(?:3|三)";
+            default -> Pattern.quote(value);
+        };
+        return Pattern.compile(lead + "(?:" + scope + "第\\s*" + ordinal + "\\s*名|" + RANK_VERB + "\\s*" + scope + "第\\s*" + ordinal
+                + "(?![0-9一二三四五六七八九十百千轮场届站]))").matcher(statement).find();
+    }
+
+    private static boolean supportsTimedResult(String athlete, String race, String statement, Finding finding) {
+        String time = normalize(finding.value());
+        if (!FINISH_TIME.matcher(time).matches()) return false;
+        String marker = switch (finding.fact()) {
+            case GUN_TIME -> "枪声(?:成绩|时间|计时|用时)";
+            case NET_TIME -> "(?:净(?:成绩|时间|计时|用时)|芯片(?:成绩|计时|用时))";
+            default -> "(?:" + TIMING_LABEL + "|跑出)";
+        };
+        String[] parts = time.split(":");
+        String duration = "(?:" + Pattern.quote(time) + "|0?" + Integer.parseInt(parts[0]) + "\\s*小?时\\s*0?"
+                + Integer.parseInt(parts[1]) + "\\s*分\\s*0?" + Integer.parseInt(parts[2]) + "\\s*秒)";
+        String prefix = finding.fact() == Fact.RESULT ? "(?:以\\s*(?:" + marker + ")?|" + marker + ")"
+                : "(?:以)?\\s*" + marker;
+        String gap = "\\s*[:：]?\\s*";
+        String directResult = prefix + gap + duration + "(?![0-9])";
+        if (finding.fact() == Fact.RESULT) return Pattern.compile(resultLead(athlete, race) + directResult).matcher(statement).find();
+        String otherTiming = finding.fact() == Fact.NET_TIME ? "枪声(?:成绩|时间|计时|用时)"
+                : "(?:净(?:成绩|时间|计时|用时)|芯片(?:成绩|计时|用时))";
+        String continuedResult = "(?:以)?\\s*" + otherTiming + gap + RESULT_TIME_TEXT
+                + "\\s*(?:完赛|完成\\s*" + RANK_CATEGORY + ")?\\s*[,，]\\s*" + marker + gap + duration + "(?![0-9])";
+        return Pattern.compile(resultLead(athlete, race) + "(?:" + directResult + "|" + continuedResult + ")")
+                .matcher(statement).find();
     }
 
     private static boolean supportsCount(Fact fact, String value, String clause) {
@@ -366,7 +481,9 @@ final class MarathonUpdates {
             String project = item.project() == null ? "" : "（" + item.project() + "）";
             String value = switch (finding.fact()) {
                 case PLAN -> finding.date() + " 计划参加" + normalize(finding.race());
-                case RESULT -> finding.date() + " " + normalize(finding.race()) + " · " + normalize(finding.value());
+                case RESULT, GUN_TIME, NET_TIME -> finding.date() + " " + normalize(finding.race()) + " · " + normalize(finding.value());
+                case RANK -> finding.date() + " " + normalize(finding.race()) + " · "
+                        + (normalize(finding.value()).equals("1") ? "冠军（第 1 名）" : "第 " + normalize(finding.value()) + " 名");
                 case COURSE_NOTE -> normalize(finding.quote());
                 default -> normalize(finding.value());
             };
@@ -391,6 +508,12 @@ final class MarathonUpdates {
         }
         if (query.kind() == Kind.ATHLETE && evidence.stream().map(item -> item.finding().race()).distinct().count() > 1) {
             note = "\n\n公开来源指向不同赛事，暂无法确认最终安排。";
+        }
+        if (query.kind() == Kind.ATHLETE_RESULT && evidence.stream()
+                .collect(Collectors.groupingBy(item -> List.of(item.finding().race(), item.finding().date(),
+                        item.finding().fact(), String.valueOf(item.project()))))
+                .values().stream().anyMatch(items -> items.stream().map(item -> item.finding().value()).distinct().count() > 1)) {
+            note += "\n\n同一赛事与项目的公开披露有差异，暂无法确认唯一结果。";
         }
         var missing = query.missing(evidence);
         if (!missing.isEmpty()) {
@@ -435,6 +558,9 @@ final class MarathonUpdates {
         REPORTED(Kind.LINEUP, "媒体报道", "参赛|出战|领衔|阵容"),
         LOTTERY_RATE(Kind.REGISTRATION, "中签率", "中签率|lottery (?:rate|odds)"),
         RESULT(Kind.ATHLETE_RESULT, "完赛成绩", "完赛|冲线|夺冠|获第|获得|成绩"),
+        RANK(Kind.ATHLETE_RESULT, "名次", "名次|冠军|排名"),
+        GUN_TIME(Kind.ATHLETE_RESULT, "枪声成绩", "枪声成绩"),
+        NET_TIME(Kind.ATHLETE_RESULT, "净成绩", "净成绩"),
         COURSE_NOTE(Kind.COURSE, "赛道说明", "赛道|路线|路段|爬升|坡"),
         RACE_DATE(Kind.SCHEDULE, "比赛日期", "比赛日期|比赛时间|举行|举办|开赛|开跑|起跑"),
         START_TIME(Kind.SCHEDULE, "起跑时间", "开赛|开跑|起跑|鸣枪"),
@@ -454,10 +580,15 @@ final class MarathonUpdates {
     }
 
     record Query(Kind kind, String subject, int year, LocalDate from, LocalDate to, String project,
-                 List<String> aliases, List<String> officialHosts, Set<Fact> requested) {
+                 List<String> aliases, List<String> officialHosts, Set<Fact> requested, String race) {
         Query(Kind kind, String subject, int year, LocalDate from, LocalDate to, String project,
               List<String> aliases, List<String> officialHosts) {
             this(kind, subject, year, from, to, project, aliases, officialHosts, Set.of());
+        }
+
+        Query(Kind kind, String subject, int year, LocalDate from, LocalDate to, String project,
+              List<String> aliases, List<String> officialHosts, Set<Fact> requested) {
+            this(kind, subject, year, from, to, project, aliases, officialHosts, requested, null);
         }
 
         Query {
@@ -465,6 +596,10 @@ final class MarathonUpdates {
         }
 
         String scope() {
+            if (kind == Kind.ATHLETE_RESULT && !requested.isEmpty()) {
+                return (from.equals(to) ? from.toString() : from + " 至 " + to) + " " + subject
+                        + (race == null ? "" : " · " + race) + (project == null ? "" : "（" + project + "）") + " ";
+            }
             return kind == Kind.ATHLETE || kind == Kind.ATHLETE_RESULT ? subject + " "
                     : year + " 年" + subject + (project == null ? " " : "（" + project + "）");
         }
@@ -479,18 +614,23 @@ final class MarathonUpdates {
         }
 
         Query withRequested(Set<Fact> facts) {
-            return new Query(kind, subject, year, from, to, project, aliases, officialHosts, facts);
+            return new Query(kind, subject, year, from, to, project, aliases, officialHosts, facts, race);
         }
 
         String searchText() {
-            String dateOrEdition = kind == Kind.ATHLETE && from.equals(to)
+            boolean athleteQuery = kind == Kind.ATHLETE || kind == Kind.ATHLETE_RESULT;
+            String dateOrEdition = athleteQuery && from.equals(to)
                     ? from.format(DateTimeFormatter.ofPattern("uuuu年M月d日")) : Integer.toString(year);
-            if ((kind == Kind.ATHLETE || kind == Kind.ATHLETE_RESULT) && from.getYear() != to.getYear()) {
+            if (athleteQuery && from.getYear() != to.getYear()) {
                 dateOrEdition += " " + to.getYear();
             }
-            if (kind == Kind.ATHLETE_RESULT) dateOrEdition += " " + from + " 至 " + to;
+            if (kind == Kind.ATHLETE_RESULT && !from.equals(to)) dateOrEdition += " " + from + " 至 " + to;
             String terms = requested.isEmpty() ? kind.searchTerms
                     : requested.stream().sorted().map(fact -> fact.label).collect(Collectors.joining(" "));
+            if (kind == Kind.ATHLETE_RESULT && !requested.isEmpty()) {
+                terms = (race == null ? "马拉松" : race) + " " + terms
+                        + (requested.contains(Fact.RANK) ? " 夺冠 成绩" : "");
+            }
             return subject + " " + dateOrEdition + (project == null ? "" : " " + project) + " " + terms;
         }
     }
@@ -515,8 +655,8 @@ final class MarathonUpdates {
     private record Cached(String answer, Instant expires) {}
     private record Admission(String content, boolean cached) {}
 
-    private static void logOutcome(Query query, String status, long started) {
-        LOG.info("marathon_updates kind={} status={} elapsedMs={}", query.kind(), status,
+    private static void logOutcome(Query query, String status, String requestId, long started) {
+        LOG.info("marathon_updates kind={} status={} requestId={} elapsedMs={}", query.kind(), status, requestId,
                 Duration.ofNanos(System.nanoTime() - started).toMillis());
     }
 }

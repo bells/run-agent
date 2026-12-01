@@ -4,6 +4,7 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.util.Optional;
 
+import cn.watsonzhu.runagent.prompt.PromptCatalog;
 import io.micrometer.observation.ObservationRegistry;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.model.ChatModel;
@@ -68,9 +69,17 @@ class MarathonConfiguration {
     }
 
     @Bean
+    @ConditionalOnProperty(prefix = "run-agent.marathon", name = "updates-enabled", havingValue = "true")
+    AthleteResultRouter athleteResultRouter(ChatModel model, ObservationRegistry observations, PromptCatalog prompts,
+            @Value("${run-agent.marathon.updates-disable-thinking:false}") boolean disableThinking) {
+        return new AthleteResultRouter(model, observations, prompts, disableThinking);
+    }
+
+    @Bean
     MarathonChat marathonChat(MarathonService service, MarathonSub3 subThree, MarathonEvidenceIndex raceEvidence,
-                              Optional<MarathonUpdates> updates) {
-        return new MarathonChat(service, Clock.systemUTC(), subThree, raceEvidence, updates.orElse(null));
+                              Optional<MarathonUpdates> updates, Optional<AthleteResultRouter> athleteResults) {
+        return new MarathonChat(service, Clock.systemUTC(), subThree, raceEvidence, updates.orElse(null),
+                athleteResults.orElse(null));
     }
 
     @Bean

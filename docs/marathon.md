@@ -49,9 +49,11 @@ python3 scripts/sync_marathon_events.py --output .run-agent/marathon_events.json
 | `RUN_AGENT_MARATHON_UPDATES_ENABLED` | `false` |
 | `RUN_AGENT_MARATHON_UPDATES_VISITOR_DAILY_LIMIT` | 所有访客共 12 次联网查询 |
 | `RUN_AGENT_MARATHON_UPDATES_OWNER_DAILY_LIMIT` | 站主 24 次联网查询 |
-| `RUN_AGENT_MARATHON_UPDATES_DISABLE_THINKING` | `false`。DeepSeek 网关可显式设为 `true`，仅在赛事动态结构化抽取时关闭推理，保留 JSON 输出预算。 |
+| `RUN_AGENT_MARATHON_UPDATES_DISABLE_THINKING` | `false`。DeepSeek 网关可显式设为 `true`，在赛事动态意图识别和证据抽取中关闭推理，保留 JSON 输出预算。 |
 
 额度按北京时间每日重置，与赛后成绩查证额度独立。服务先查赛历、已核验的领奖台和战报，再查本地动态事实库。缺少字段时只搜索对应类别或字段。每次动态查询最多使用一次有界搜索和一次结构化提取。搜索词来自规范化的赛事名称或公开跑者姓名、届次或日期区间。
+
+跑者赛果支持「昨天某位跑者拿第一没」和「她枪声成绩多少」等问法。规则无法确定时，站点使用一次最多等待 3 秒的结构化识别，从当前问题和最近两轮对话提取跑者、日期、赛事及所需字段。追问只继承可在上下文中定位的完整比赛日期。缺关键条件时定向追问，搜索仅接收经校验的查询字段。名次、完赛时间、净成绩和枪声成绩分别核验。日志可按请求 ID 对照 `athlete_result_route` 和 `marathon_updates`。
 
 中签率、赛程和赛道回填只接受可核对且带日期的官方来源。动态检索将通过核验且有明确发布日期的事实异步写入独立 SQLite 库。近期成绩保留两天，阵容和参赛计划保留六小时，报名、赛程和赛道信息保留七天。来源 URL、事实和支撑摘录一并保存。内存答案保留 30 分钟，暂未找到的结果保留 5 分钟。服务重启清空内存答案和计数，仍可读取未过期的本地事实。
 

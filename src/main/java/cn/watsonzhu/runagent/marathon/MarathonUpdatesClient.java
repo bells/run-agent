@@ -4,6 +4,8 @@ import java.net.URI;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -56,8 +58,13 @@ final class MarathonUpdatesClient {
             athlete per finding. Bare guest appearances, rumors, and withdrawals are not participation.
             ATHLETE facts: use PLAN, the exact race name, and the race date as YYYY-MM-DD. The quote must
             contain the named runner, race, and race date, and describe the runner's participation plan.
-            ATHLETE_RESULT facts: use RESULT, the exact race, date as YYYY-MM-DD and finish time as H:MM:SS.
-            The same sentence must give the requested athlete, race, date and finish time.
+            ATHLETE_RESULT facts: use the exact race name, date as YYYY-MM-DD and one fact per requested field.
+            RANK uses an explicitly reported placing as a positive integer (champion = 1, runner-up = 2,
+            third = 3). Do not infer a rank from a time or require a time for a rank. RESULT uses a published
+            finish time in H:MM:SS. Use GUN_TIME or NET_TIME only when that timing type is explicit in the quote.
+            The quote must identify the requested athlete and bind the result to the exact race date and event.
+            For RANK, GUN_TIME or NET_TIME the contiguous quote may include a race report's dateline as well
+            as the sentence describing the result. Do not confuse predictions or past editions with results.
             COURSE facts: use COURSE_NOTE with a short excerpt describing the requested race edition's course.
             SCHEDULE facts: use RACE_DATE, START_TIME, REG_OPEN, or REG_DEADLINE.
             Use YYYY-MM-DD for dates and local HH:MM for the gun time. Return only explicitly published dates or times.
@@ -180,9 +187,14 @@ final class MarathonUpdatesClient {
             return LocalDate.parse(value);
         } catch (DateTimeParseException invalidDate) {
             try {
-                return OffsetDateTime.parse(value).toLocalDate();
+                return OffsetDateTime.parse(value).atZoneSameInstant(CHINA).toLocalDate();
             } catch (DateTimeParseException invalidTimestamp) {
-                return null;
+                try {
+                    return ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME)
+                            .withZoneSameInstant(CHINA).toLocalDate();
+                } catch (DateTimeParseException invalidRfcDate) {
+                    return null;
+                }
             }
         }
     }

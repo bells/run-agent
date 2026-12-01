@@ -17,6 +17,7 @@ import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.controller.PrivateChatController;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
+import cn.watsonzhu.runagent.prompt.PromptCatalog;
 import io.micrometer.observation.ObservationRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -24,6 +25,7 @@ import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -43,6 +45,180 @@ class MarathonUpdatesHttpTest {
     private final MarathonService calendar = mock(MarathonService.class);
 
     @Test
+    void sameDayChampionQuestionsUseRaceEvidenceWithoutRequiringAFinishTime() {
+        LocalDate day = LocalDate.parse("2026-11-29");
+        var calls = new AtomicInteger();
+        String quote = "11月29日，张水华在仙游马拉松获得女子半程马拉松冠军。";
+        for (String message : List.of("今天张水华夺冠了吗", "昨天张水华跑马拉松夺冠了吗")) {
+            Clock clock = Clock.fixed(Instant.parse(message.startsWith("今天")
+                    ? "2026-11-29T14:00:00Z" : "2026-11-30T13:00:00Z"), ZoneOffset.UTC);
+            var updates = new MarathonUpdates(clock, 12, 24, query -> {
+                calls.incrementAndGet();
+                assertThat(query).extracting(Query::kind, Query::subject, Query::from, Query::to, Query::project)
+                        .containsExactly(Kind.ATHLETE_RESULT, "张水华", day, day, null);
+                return new Lookup(List.of(new Source("2026仙游马拉松赛报",
+                        URI.create("https://sport.example/report"), day, quote)),
+                        List.of(new Finding(0, Fact.RANK, "1", "仙游马拉松", day, quote)));
+            });
+            ChatModel router = prompt -> {
+                assertThat(prompt.getUserMessage().getText()).contains(message);
+                assertThat(prompt.getSystemMessage().getText()).contains(LocalDate.now(clock.withZone(CHINA)).toString());
+                return completion("""
+                        {"intent":"ATHLETE_RESULT","athlete":"张水华","dateText":"%s","field":"RANK"}
+                        """.formatted(message.substring(0, 2)));
+            };
+            post(updates, clock, Map.of("message", message), router).expectStatus().isOk().expectBody()
+                    .jsonPath("$.content").value((String reply) -> assertThat(reply)
+                            .contains("2026-11-29", "仙游马拉松", "半马", "冠军", "https://sport.example/report"));
+        }
+        assertThat(calls).hasValue(2);
+        verifyNoInteractions(agent, evidence);
+    }
+
+    @Test
+    void acceptsAnUnlistedRunnerAndUsesRankEvidenceAcrossTheRaceReportLead() {
+        String message = "昨儿林向川拿第一没";
+        LocalDate day = LocalDate.parse("2026-11-27");
+        String quote = "11月27日，2026青溪马拉松举行。林向川以1小时16分46秒的成绩获得男子半程马拉松冠军。";
+        ChatModel router = prompt -> completion("""
+                {"intent":"ATHLETE_RESULT","athlete":"林向川","dateText":"昨儿","field":"RANK"}
+                """);
+        ChatModel extractor = prompt -> {
+            assertThat(prompt.getUserMessage().getText()).contains("林向川", "2026年11月27日", "名次");
+            return completion("""
+                    {"findings":[{"source":0,"fact":"RANK","value":"1","race":"青溪马拉松",
+                    "date":"2026-11-27","quote":"%s"}]}
+                    """.formatted(quote));
+        };
+        var search = WebClient.builder().exchangeFunction(request -> Mono.just(ClientResponse.create(HttpStatus.OK)
+                .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .body("""
+                        {"results":[{"title":"2026青溪马拉松赛报","url":"https://sport.example/runner",
+                        "content":"%s","published_date":"Fri, 27 Nov 2026 10:05:00 GMT"}]}
+                        """.formatted(quote)).build())).build();
+        var remote = new MarathonUpdatesClient("test", extractor, ObservationRegistry.NOOP, search, false);
+        var updates = new MarathonUpdates(CLOCK, 12, 24, remote::lookup);
+        post(updates, CLOCK, Map.of("message", message), router).expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value((String reply) -> assertThat(reply)
+                        .contains("林向川", day.toString(), "半马", "冠军", "https://sport.example/runner"));
+        verifyNoInteractions(agent, evidence);
+    }
+
+    @Test
+    void groundsAShortFollowUpInRecentDialogueAndKeepsTheRequestedTimingType() {
+        LocalDate day = LocalDate.parse("2026-11-27");
+        String quote = "2026年11月27日，林向川在青溪马拉松以枪声成绩1:17:45完成女子半程马拉松，净成绩1:16:46。";
+        for (Fact field : List.of(Fact.GUN_TIME, Fact.NET_TIME)) {
+            String expected = field == Fact.GUN_TIME ? "1:17:45" : "1:16:46";
+            String otherTiming = field == Fact.GUN_TIME ? "1:16:46" : "1:17:45";
+            String message = "她" + field.label + "多少？";
+            var updates = new MarathonUpdates(CLOCK, 12, 24, query -> {
+                assertThat(query).extracting(Query::subject, Query::from, Query::race, Query::requested)
+                        .containsExactly("林向川", day, "青溪马拉松", Set.of(field));
+                return new Lookup(List.of(new Source("2026青溪马拉松", URI.create("https://sport.example/runner"), day, quote)),
+                        List.of(new Finding(0, field, expected, "青溪马拉松", day, quote),
+                                new Finding(0, field, otherTiming, "青溪马拉松", day, quote)));
+            });
+            ChatModel router = prompt -> {
+                assertThat(prompt.getUserMessage().getText()).contains("林向川", message);
+                return completion("""
+                        {"intent":"ATHLETE_RESULT","athlete":"林向川","race":"青溪马拉松","dateText":"2026-11-27",
+                        "field":"%s"}
+                        """.formatted(field));
+            };
+            post(updates, CLOCK, Map.of("message", message, "history", List.of(
+                            Map.of("role", "user", "content", "林向川昨天跑得怎么样？"),
+                            Map.of("role", "assistant", "content", "林向川于 2026-11-27 参加青溪马拉松。"))), router)
+                    .expectStatus().isOk().expectBody().jsonPath("$.content").value((String reply) -> assertThat(reply)
+                            .contains(field.label, expected).doesNotContain(otherTiming));
+        }
+        verifyNoInteractions(agent, evidence);
+    }
+
+    @Test
+    void correctsTheModelDateAndRoutesAScopedRunnerQuestionBeforeTheRaceWidePodium() {
+        when(calendar.series()).thenReturn(List.of(new MarathonData.Series("qingxi", "青溪马拉松", List.of(), List.of(), List.of())));
+        var updates = new MarathonUpdates(CLOCK, 12, 24, query -> {
+            assertThat(query).extracting(Query::subject, Query::from, Query::to, Query::race)
+                    .containsExactly("张水华", LocalDate.parse("2026-11-16"), LocalDate.parse("2026-11-22"), "青溪马拉松");
+            return new Lookup(List.of(), List.of());
+        });
+        ChatModel router = prompt -> {
+            assertThat(prompt.getUserMessage().getText()).doesNotContain("无关的之前问题", "无关的之前回答");
+            return completion("""
+                    {"intent":"ATHLETE_RESULT","athlete":"张水华","race":"青溪马拉松","dateText":"上周",
+                    "from":"2026-05-01","to":"2026-05-02","field":"RANK"}
+                    """);
+        };
+        post(updates, CLOCK, Map.of("message", "上周青溪马拉松张水华的女子组成绩？", "history", List.of(
+                        Map.of("role", "user", "content", "无关的之前问题"),
+                        Map.of("role", "assistant", "content", "无关的之前回答"))), router)
+                .expectStatus().isOk().expectBody().jsonPath("$.content").value((String reply) -> assertThat(reply)
+                        .contains("张水华", "2026-11-16", "2026-11-22", "青溪马拉松"));
+        verify(calendar, never()).podium(any(), any(), any(), any(), anyBoolean(), anyBoolean());
+    }
+
+    @Test
+    void asksOnlyForMissingIdentityAndDoesNotGuessFromAnUngroundedModelResult() {
+        var updates = new MarathonUpdates(CLOCK, 12, 24, query -> {
+            throw new AssertionError("ambiguous query must not search");
+        });
+        ChatModel router = prompt -> completion("""
+                {"intent":"ATHLETE_RESULT","athlete":"林向川","dateText":"昨天","field":"RANK"}
+                """);
+        post(updates, CLOCK, Map.of("message", "她昨天拿第一了吗？"), router).expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value((String reply) -> assertThat(reply).contains("补充姓名"));
+        verifyNoInteractions(agent, evidence);
+    }
+
+    @Test
+    void doesNotInferVictoryFromFinishTimeOrAnotherRunnersResult() {
+        var updates = new MarathonUpdates(CLOCK, 12, 24, query -> {
+            var day = query.from();
+            String quote = "11月27日，林向川在青溪马拉松以1:16:46完赛，周小云获得女子半马冠军。";
+            String attributed = "11月27日，青溪马拉松结束。林向川说周小云拿下女子半马冠军。";
+            String otherEvent = "11月27日，青溪马拉松结束。林向川在临海半程马拉松获得冠军。";
+            String ambiguousEvent = "11月27日，青溪马拉松开赛。11月27日，临海马拉松开赛。林向川夺冠。";
+            String runnerUp = "11月27日，林向川在青溪马拉松获得第2名落后于男子组冠军王小明。";
+            return new Lookup(List.of(new Source("2026青溪马拉松", URI.create("https://sport.example/runner"), day, quote),
+                            new Source("2026青溪马拉松", URI.create("https://sport.example/quote"), day, attributed),
+                            new Source("2026青溪马拉松", URI.create("https://sport.example/other"), day, otherEvent),
+                            new Source("2026赛报", URI.create("https://sport.example/ambiguous"), day, ambiguousEvent),
+                            new Source("2026青溪马拉松", URI.create("https://sport.example/runner-up"), day, runnerUp)),
+                    List.of(new Finding(0, Fact.RESULT, "1:16:46", "青溪马拉松", day, quote),
+                            new Finding(0, Fact.RANK, "1", "青溪马拉松", day, quote),
+                            new Finding(1, Fact.RANK, "1", "青溪马拉松", day, attributed),
+                            new Finding(2, Fact.RANK, "1", "青溪马拉松", day, otherEvent),
+                            new Finding(3, Fact.RANK, "1", "青溪马拉松", day, ambiguousEvent),
+                            new Finding(4, Fact.RANK, "1", "青溪马拉松", day, runnerUp)));
+        });
+        ChatModel router = prompt -> completion("""
+                {"intent":"ATHLETE_RESULT","athlete":"林向川","dateText":"昨天","field":"RANK"}
+                """);
+        post(updates, CLOCK, Map.of("message", "林向川昨天夺冠了吗？"), router).expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value((String reply) -> assertThat(reply).contains("未查到可核验", "名次")
+                        .doesNotContain("冠军", "1:16:46"));
+        verifyNoInteractions(agent, evidence);
+    }
+
+    @Test
+    void retainsTrainingFlowWhenTheClassifierDeclinesOrIsUnavailable() {
+        var updates = new MarathonUpdates(CLOCK, 12, 24, query -> {
+            throw new AssertionError("general training must not trigger a race search");
+        });
+        String training = "张水华那样的配速我能照着练吗？";
+        when(agent.privateChat(training)).thenReturn("按你的当前能力安排训练。");
+        for (ChatModel model : List.<ChatModel>of(
+                prompt -> completion("""
+                        {"intent":"OTHER"}
+                        """),
+                prompt -> { throw new IllegalStateException("unavailable"); })) {
+            post(updates, CLOCK, Map.of("message", training), model).expectStatus().isOk().expectBody()
+                    .jsonPath("$.content").isEqualTo("按你的当前能力安排训练。");
+        }
+    }
+
+    @Test
     void anonymousAthleteQuestionUsesShanghaiDateAndSkipsBooksWeatherAndGeneralModel() {
         var captured = new AtomicReference<Query>();
         var updates = new MarathonUpdates(CLOCK, 12, 24, query -> {
@@ -51,7 +227,9 @@ class MarathonUpdatesHttpTest {
             return new Lookup(List.of(new Source("2026年马拉松赛后报道", URI.create("https://sport.example/runner"), null, quote)),
                     List.of(new Finding(0, Fact.PLAN, null, "仙游半程马拉松", LocalDate.parse("2026-11-29"), quote)));
         });
-        var chat = new MarathonChat(calendar, CLOCK, null, null, updates);
+        var chat = new MarathonChat(calendar, CLOCK, null, null, updates, router(prompt -> {
+            throw new AssertionError("the race rule should answer without classification");
+        }));
         var controller = new PrivateChatController(agent, "a".repeat(48), evidence, true, 10, Optional.of(chat));
         WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
                 .bodyValue(Map.of("message", "张水华，明天准备参加哪场马拉松？", "context", Map.of("city", "深圳")))
@@ -126,10 +304,28 @@ class MarathonUpdatesHttpTest {
     }
 
     private WebTestClient.ResponseSpec post(MarathonUpdates updates, String message) {
-        var chat = new MarathonChat(calendar, CLOCK, null, null, updates);
+        return post(updates, CLOCK, Map.of("message", message));
+    }
+
+    private WebTestClient.ResponseSpec post(MarathonUpdates updates, Clock clock, Map<String, ?> body) {
+        return post(updates, clock, body, null);
+    }
+
+    private WebTestClient.ResponseSpec post(MarathonUpdates updates, Clock clock, Map<String, ?> body, ChatModel model) {
+        var chat = new MarathonChat(calendar, clock, null, null, updates, model == null ? null : router(model));
         var controller = new PrivateChatController(agent, "a".repeat(48), evidence, true, 10, Optional.of(chat));
         return WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
-                .bodyValue(Map.of("message", message)).exchange();
+                .bodyValue(body).exchange();
+    }
+
+    private static AthleteResultRouter router(ChatModel model) {
+        var prompts = new PromptCatalog(new ClassPathResource("prompts/run-agent-system.txt"),
+                new ClassPathResource("prompts/running-intent-system.txt"));
+        return new AthleteResultRouter(model, ObservationRegistry.NOOP, prompts, false);
+    }
+
+    private static ChatResponse completion(String json) {
+        return new ChatResponse(List.of(new Generation(new AssistantMessage(json))));
     }
 
     @Test

@@ -18,6 +18,7 @@ public class PromptCatalog {
 
     private final String chatSystemPrompt;
     private final String siteChatSystemPrompt;
+    private final String athleteResultRoutingPrompt;
     private final String intentSystemPrompt;
     private final String agentSystemPrompt;
     private final String trainingAnalysisWorkflowSystemPrompt;
@@ -52,6 +53,7 @@ public class PromptCatalog {
     public PromptCatalog(Resource chatSystemPrompt, Resource intentSystemPrompt, Resource agentSystemPrompt, Clock clock) {
         this.chatSystemPrompt = read(chatSystemPrompt);
         this.siteChatSystemPrompt = read(new ClassPathResource("prompts/site-chat-system.txt"));
+        this.athleteResultRoutingPrompt = read(new ClassPathResource("prompts/athlete-result-routing-system.txt"));
         this.intentSystemPrompt = read(intentSystemPrompt);
         this.agentSystemPrompt = read(agentSystemPrompt);
         this.trainingAnalysisWorkflowSystemPrompt = read(new ClassPathResource("prompts/training-analysis-workflow-system.txt"));
@@ -79,6 +81,10 @@ public class PromptCatalog {
     }
 
     public String runningBookCitationsPrompt() { return runningBookCitationsPrompt; }
+
+    public String athleteResultRoutingPrompt(LocalDate today) {
+        return athleteResultRoutingPrompt.replace(CURRENT_DATE_TOKEN, today.toString());
+    }
 
     public String runningIntentSystemPrompt() {
         return intentSystemPrompt.replace(CURRENT_DATE_TOKEN, LocalDate.now(clock).toString());

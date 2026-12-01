@@ -7,7 +7,8 @@ import java.util.regex.Pattern;
 public record SiteChatRoute(Intent intent, boolean forecast, boolean books, boolean visitorHistory,
                             boolean siteFeatures, boolean urgentInjury) {
     public enum Intent {
-        OWNER_ACTIVITY, PERSONAL_TRAINING_DECISION, RACE_AND_ATHLETE_INFO, GEAR_AND_METRICS, INJURY_AND_SCIENCE
+        OWNER_ACTIVITY, PERSONAL_TRAINING_DECISION, RACE_AND_ATHLETE_INFO, GEAR_AND_METRICS, INJURY_AND_SCIENCE,
+        UNDETERMINED
     }
 
     private static final Pattern OWNER = Pattern.compile("站主|博主|(?i:\\bWatson\\b)");
@@ -60,12 +61,17 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
         else if (forecast || TRAINING_PLAN.matcher(text).find()) intent = Intent.PERSONAL_TRAINING_DECISION;
         else if (science) intent = Intent.INJURY_AND_SCIENCE;
         else if (GEAR.matcher(text).find()) intent = Intent.GEAR_AND_METRICS;
-        else intent = Intent.PERSONAL_TRAINING_DECISION;
+        else intent = Intent.UNDETERMINED;
         return new SiteChatRoute(intent, forecast && !urgent, !forecast || advice,
                 visitorHistory && intent != Intent.OWNER_ACTIVITY, site && intent == Intent.GEAR_AND_METRICS, urgent);
     }
 
     public String promptKey() {
+        if (intent == Intent.UNDETERMINED) return "personal_training_decision";
         return intent.name().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    public boolean needsAthleteResultResolution() {
+        return !forecast && (intent == Intent.UNDETERMINED || intent == Intent.RACE_AND_ATHLETE_INFO);
     }
 }

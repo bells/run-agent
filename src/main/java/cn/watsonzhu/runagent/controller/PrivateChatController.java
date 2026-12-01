@@ -144,7 +144,9 @@ public class PrivateChatController {
                 return answerOwner(requestId, request, ownerAuthorized);
             }
             if (marathons != null && !route.urgentInjury()) {
-                var race = marathons.query(request.message(), request.context(), ownerAuthorized);
+                var race = route.needsAthleteResultResolution()
+                        ? marathons.query(request.message(), request.context(), ownerAuthorized, request.history(), requestId)
+                        : marathons.query(request.message(), request.context(), ownerAuthorized);
                 if (race.isPresent()) return answerMarathon(requestId, request, race.orElseThrow());
             }
             if (route.intent() == SiteChatRoute.Intent.RACE_AND_ATHLETE_INFO) {

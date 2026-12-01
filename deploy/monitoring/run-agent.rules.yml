@@ -1,0 +1,31 @@
+groups:
+  - name: run-agent
+    rules:
+      - alert: RunAgentScrapeUnavailable
+        expr: up{job="runagent"} == 0 or absent(up{job="runagent"})
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: RunAgent 指标无法抓取
+      - alert: RunAgentJobTelemetryUnavailable
+        expr: up{job="runagent-jobs"} == 0 or absent(up{job="runagent-jobs"})
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: RunAgent 定时任务指标无法抓取
+      - alert: RunAgentScheduledJobFailed
+        expr: runagent_job_last_result{job="runagent-jobs"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'RunAgent 定时任务失败（{{ $labels.task }}）'
+      - alert: RunAgentScheduledJobStale
+        expr: time() - runagent_job_last_success_timestamp_seconds{job="runagent-jobs"} > 93600
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'RunAgent 定时任务超过 26 小时未成功（{{ $labels.task }}）'

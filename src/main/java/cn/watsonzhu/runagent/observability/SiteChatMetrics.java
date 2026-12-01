@@ -1,0 +1,105 @@
+package cn.watsonzhu.runagent.observability;
+
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Bundle;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
+import cn.watsonzhu.runagent.marathon.MarathonChat.EvidenceOutcome;
+import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Metrics;
+import org.springframework.stereotype.Component;
+import reactor.core.publisher.Mono;
+
+@Component
+public final class SiteChatMetrics {
+    private static final SiteChatMetrics DEFAULT = new SiteChatMetrics(Metrics.globalRegistry);
+    private final MeterRegistry meters;
+
+    public SiteChatMetrics(MeterRegistry meters) {
+        this.meters = meters;
+    }
+
+    public static SiteChatMetrics defaultRegistry() {
+        return DEFAULT;
+    }
+
+    public Turn start() {
+        return new Turn();
+    }
+
+    public <T> T stage(Stage stage, Supplier<T> action) {
+        return meters.timer("runagent.chat.stage.duration", "stage", label(stage)).record(action);
+    }
+
+    public <T> Mono<T> asyncStage(Stage stage, Mono<T> action) {
+        return Mono.defer(() -> {
+            long started = System.nanoTime();
+            return action.doFinally(signal -> meters.timer("runagent.chat.stage.duration", "stage", label(stage))
+                    .record(System.nanoTime() - started, TimeUnit.NANOSECONDS));
+        });
+    }
+
+    public void degraded(Stage stage) {
+        meters.counter("runagent.chat.degraded", "stage", label(stage)).increment();
+    }
+
+    private void evidence(Stage stage, Enum<?> outcome) {
+        meters.counter("runagent.chat.evidence", "source", label(stage), "outcome", label(outcome)).increment();
+    }
+
+    public enum Stage { ROUTE, INTENT_MODEL, RACE, RACE_SEARCH, RACE_EXTRACT, OWNER_STATS, BOOKS, WEATHER, MODEL }
+    public enum Outcome { ANSWERED, SOURCED, PARTIAL, NO_EVIDENCE, NEEDS_DETAILS, DEGRADED, RATE_LIMITED, ERROR }
+
+    public final class Turn implements AutoCloseable {
+        private final long started = System.nanoTime();
+        private Intent intent = Intent.UNDETERMINED;
+        private Outcome outcome = Outcome.ERROR;
+
+        public void intent(Intent intent) {
+            this.intent = intent;
+        }
+
+        public void outcome(Outcome outcome) {
+            this.outcome = outcome;
+        }
+
+        public void race(EvidenceOutcome result) {
+            intent = Intent.RACE_AND_ATHLETE_INFO;
+            if (result != EvidenceOutcome.NOT_REQUESTED) evidence(Stage.RACE, result);
+            outcome = switch (result) {
+                case SOURCED -> Outcome.SOURCED;
+                case PARTIAL -> Outcome.PARTIAL;
+                case NO_EVIDENCE -> Outcome.NO_EVIDENCE;
+                case DEGRADED -> Outcome.DEGRADED;
+                case NEEDS_DETAILS -> Outcome.NEEDS_DETAILS;
+                case NOT_REQUESTED -> Outcome.ANSWERED;
+            };
+            if (outcome == Outcome.DEGRADED || outcome == Outcome.PARTIAL) degraded(Stage.RACE);
+        }
+
+        public void bundle(Bundle bundle) {
+            if (bundle == null) return;
+            bookOrWeather(Stage.BOOKS, bundle.evidence().knowledge().status());
+            bookOrWeather(Stage.WEATHER, bundle.evidence().weather().status());
+        }
+
+        private void bookOrWeather(Stage stage, EvidenceStatus status) {
+            if (status == EvidenceStatus.NOT_REQUESTED) return;
+            evidence(stage, status);
+            if (status == EvidenceStatus.UNAVAILABLE) degraded(stage);
+        }
+
+        @Override
+        public void close() {
+            meters.timer("runagent.chat.duration", "intent", label(intent), "outcome", label(outcome))
+                    .record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+        }
+    }
+
+    private static String label(Enum<?> value) {
+        return value.name().toLowerCase(Locale.ROOT);
+    }
+}

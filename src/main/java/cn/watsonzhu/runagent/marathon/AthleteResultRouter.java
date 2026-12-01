@@ -15,6 +15,8 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import cn.watsonzhu.runagent.conversation.ChatHistory;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics.Stage;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
 import io.micrometer.observation.ObservationRegistry;
 import org.slf4j.Logger;
@@ -48,12 +50,19 @@ final class AthleteResultRouter {
     private final ChatClient client;
     private final PromptCatalog prompts;
     private final boolean disableThinking;
+    private final SiteChatMetrics metrics;
     private final Semaphore permits = new Semaphore(2);
 
     AthleteResultRouter(ChatModel model, ObservationRegistry observations, PromptCatalog prompts, boolean disableThinking) {
+        this(model, observations, prompts, disableThinking, SiteChatMetrics.defaultRegistry());
+    }
+
+    AthleteResultRouter(ChatModel model, ObservationRegistry observations, PromptCatalog prompts, boolean disableThinking,
+                        SiteChatMetrics metrics) {
         this.client = ChatClient.builder(model, observations, null, null).build();
         this.prompts = prompts;
         this.disableThinking = disableThinking;
+        this.metrics = metrics;
     }
 
     Optional<Resolution> resolve(String message, List<ChatHistory.Entry> history, LocalDate today, String requestId) {
@@ -62,10 +71,11 @@ final class AthleteResultRouter {
                 ? List.<ChatHistory.Entry>of() : history.subList(Math.max(0, history.size() - 4), history.size());
         long started = System.nanoTime();
         try {
-            var result = Mono.fromCallable(() -> classify(message, recent, today))
+            var result = metrics.stage(Stage.INTENT_MODEL, () -> Mono.fromCallable(() -> classify(message, recent, today))
                     .subscribeOn(Schedulers.boundedElastic())
-                    .block(TIMEOUT);
+                    .block(TIMEOUT));
             if (result == null) {
+                metrics.degraded(Stage.INTENT_MODEL);
                 log(requestId, "UNAVAILABLE", started);
                 return Optional.empty();
             }
@@ -77,6 +87,7 @@ final class AthleteResultRouter {
             log(requestId, resolution.query() == null ? "NEEDS_DETAILS" : "MATCH", started);
             return Optional.of(resolution);
         } catch (RuntimeException failure) {
+            metrics.degraded(Stage.INTENT_MODEL);
             log(requestId, "UNAVAILABLE", started);
             return Optional.empty();
         }

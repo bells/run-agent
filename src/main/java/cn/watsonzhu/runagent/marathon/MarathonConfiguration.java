@@ -4,6 +4,7 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.util.Optional;
 
+import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
 import io.micrometer.observation.ObservationRegistry;
 import org.slf4j.LoggerFactory;
@@ -57,6 +58,7 @@ class MarathonConfiguration {
     @Bean
     @ConditionalOnProperty(prefix = "run-agent.marathon", name = "updates-enabled", havingValue = "true")
     MarathonUpdates marathonUpdates(ChatModel model, ObservationRegistry observations, MarathonFactStore store,
+            SiteChatMetrics metrics,
             @Value("${run-agent.marathon.tavily-api-key:}") String apiKey,
             @Value("${run-agent.marathon.updates-visitor-daily-limit:12}") int visitorLimit,
             @Value("${run-agent.marathon.updates-owner-daily-limit:24}") int ownerLimit,
@@ -64,15 +66,15 @@ class MarathonConfiguration {
         if (apiKey.isBlank()) {
             LoggerFactory.getLogger(MarathonConfiguration.class).warn("marathon_updates status=MISSING_SEARCH_KEY");
         }
-        var client = new MarathonUpdatesClient(apiKey, model, observations, disableThinking);
+        var client = new MarathonUpdatesClient(apiKey, model, observations, disableThinking, metrics);
         return new MarathonUpdates(Clock.systemUTC(), visitorLimit, ownerLimit, client::lookup, store);
     }
 
     @Bean
     @ConditionalOnProperty(prefix = "run-agent.marathon", name = "updates-enabled", havingValue = "true")
-    AthleteResultRouter athleteResultRouter(ChatModel model, ObservationRegistry observations, PromptCatalog prompts,
+    AthleteResultRouter athleteResultRouter(ChatModel model, ObservationRegistry observations, PromptCatalog prompts, SiteChatMetrics metrics,
             @Value("${run-agent.marathon.updates-disable-thinking:false}") boolean disableThinking) {
-        return new AthleteResultRouter(model, observations, prompts, disableThinking);
+        return new AthleteResultRouter(model, observations, prompts, disableThinking, metrics);
     }
 
     @Bean

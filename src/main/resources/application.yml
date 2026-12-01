@@ -198,6 +198,11 @@ logging:
 
 # No authentication is installed: management stays on a separate loopback listener.
 management:
+  metrics:
+    distribution:
+      percentiles-histogram:
+        runagent.chat.duration: true
+        runagent.chat.stage.duration: true
   otlp:
     metrics:
       export:

@@ -27,6 +27,7 @@ import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Weather;
 
 import static cn.watsonzhu.runagent.marathon.MarathonData.*;
+import static cn.watsonzhu.runagent.marathon.MarathonChat.EvidenceOutcome.*;
 
 /** Resolves site chat requests using deterministic rules and a bounded athlete-result fallback. */
 public final class MarathonChat {
@@ -183,15 +184,15 @@ public final class MarathonChat {
                                  List<ChatHistory.Entry> history, String requestId) {
         return query(message, context, owner, () -> athleteResults == null || updates == null ? Optional.empty()
                 : athleteResults.resolve(message, history, LocalDate.now(clock.withZone(CHINA)), requestId)
-                        .map(resolution -> resolution.query() == null ? Reply.facts(resolution.clarification())
-                                : Reply.facts(athleteResult(resolution.query(), owner, requestId))));
+                        .map(resolution -> resolution.query() == null ? Reply.facts(resolution.clarification(), NEEDS_DETAILS)
+                                : athleteResult(resolution.query(), owner, requestId)));
     }
 
     private Optional<Reply> query(String message, AdviceContext context, boolean owner, Supplier<Optional<Reply>> unresolved) {
         String text = Normalizer.normalize(message, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
         if (subThree != null && matches(SUB_THREE, text) && matches(SUB_THREE_STATS, text)) {
             if (matches(SUB_THREE_UNSUPPORTED, text)) {
-                return Optional.of(Reply.facts("当前破三统计覆盖中国大陆田协 A/B 类全程马拉松。"));
+                return Optional.of(Reply.facts("当前破三统计覆盖中国大陆田协 A/B 类全程马拉松。", NEEDS_DETAILS));
             }
             LocalDate current = LocalDate.now(clock.withZone(CHINA));
             Integer requestedYear = year(text, current);
@@ -201,7 +202,7 @@ public final class MarathonChat {
             }
             int rankingYear = requestedYear == null ? current.getYear() : requestedYear;
             boolean leaderboard = matches(SUB_THREE_LIST, text) || matches(SUB_THREE_AREA, text);
-            return Optional.of(Reply.facts(subThree.answer(rankingYear, text, leaderboard)));
+            return Optional.of(subThree.answer(rankingYear, text, leaderboard));
         }
         if (updates != null) {
             var update = update(text, owner);
@@ -223,7 +224,7 @@ public final class MarathonChat {
 
         var names = mentionedRaces(text);
         if (names.size() > 1) {
-            return Optional.of(Reply.facts("请指定一个赛事。候选赛事有：" + String.join("、", names) + "。"));
+            return Optional.of(Reply.facts("请指定一个赛事。候选赛事有：" + String.join("、", names) + "。", NEEDS_DETAILS));
         }
         String race = names.isEmpty() ? null : names.getFirst();
         if (race == null && podium) {
@@ -238,7 +239,7 @@ public final class MarathonChat {
                     var resolved = unresolved.get();
                     if (resolved.isPresent()) return resolved;
                 }
-                return Optional.of(Reply.facts(MarathonAnswerText.athlete(results)));
+                return Optional.of(Reply.facts(MarathonAnswerText.athlete(results), results.isEmpty() ? NO_EVIDENCE : SOURCED));
             }
         }
         if (race == null && !list) {
@@ -246,7 +247,7 @@ public final class MarathonChat {
             if (resolved.isPresent()) return resolved;
             boolean officialSchedule = matches(OFFICIAL_SCHEDULE, text) && (!advice || matches(SCHEDULE_QUESTION, text));
             return matches(RACE_WORD, text) && (officialPodium || officialSchedule)
-                    ? Optional.of(Reply.facts("请补充赛事正式名称或简称，以及要查询的届次或项目。"))
+                    ? Optional.of(Reply.facts("请补充赛事正式名称或简称，以及要查询的届次或项目。", NEEDS_DETAILS))
                     : Optional.empty();
         }
 
@@ -259,12 +260,12 @@ public final class MarathonChat {
         LocalDate today = LocalDate.now(clock.withZone(CHINA));
         Integer year = year(text, today);
         boolean fillOfficialResults = owner || (updates != null && year != null && podium);
-        String podiumText = race != null && podium
-                ? MarathonAnswerText.podium(marathons.podium(race, year, category(text), distance, fillOfficialResults,
-                        owner && text.contains("刷新")))
-                : "";
+        var podiumResult = race != null && podium
+                ? marathons.podium(race, year, category(text), distance, fillOfficialResults, owner && text.contains("刷新")) : null;
+        String podiumText = podiumResult == null ? "" : MarathonAnswerText.podium(podiumResult);
+        var podiumOutcome = podiumResult == null ? NOT_REQUESTED : outcome(podiumResult.status());
         if (!podiumText.isEmpty() && !(advice || weather || schedule)) {
-            return Optional.of(Reply.facts(podiumText));
+            return Optional.of(Reply.facts(podiumText, podiumOutcome));
         }
 
         var providedDate = DATE.matcher(text);
@@ -279,16 +280,22 @@ public final class MarathonChat {
                 .toList();
         String content = podiumText.isEmpty() ? "" : podiumText + "\n\n";
         content += MarathonAnswerText.calendar(calendar, entries, distance);
+        var calendarOutcome = outcome(calendar.status());
+        var outcome = podiumResult == null
+                ? (entries.isEmpty() && calendarOutcome == SOURCED ? NO_EVIDENCE : calendarOutcome) : podiumOutcome;
         if (updates != null && race != null && schedule && !podium) {
-            String fallback = scheduleFallback(text, race, year, distance, entries, owner);
-            if (!fallback.isBlank()) content += "\n\n" + fallback;
+            var fallback = scheduleFallback(text, race, year, distance, entries, owner);
+            if (fallback != null) {
+                content += "\n\n" + fallback.content();
+                outcome = outcome == SOURCED && fallback.outcome() != SOURCED ? PARTIAL : fallback.outcome();
+            }
         }
 
         AdviceContext planned = context.withChatHints(message);
         CalendarEntry raceEntry = race != null && entries.size() == 1 ? entries.getFirst() : null;
         var weatherPlan = weatherPlan(text, weather, distance, planned, raceEntry);
         if (raceEntry == null) {
-            return Optional.of(new Reply(content, "", advice, weatherPlan.context(), weatherPlan.note()));
+            return Optional.of(new Reply(content, "", advice, weatherPlan.context(), weatherPlan.note(), false, outcome));
         }
 
         var event = raceEntry.event();
@@ -302,7 +309,17 @@ public final class MarathonChat {
         String modelContext = "Race edition: " + raceEntry.name() + "; calendar date: " + event.raceDate()
                 + "; schedule status: " + event.status() + "; days until event: " + raceEntry.daysUntilRace()
                 + "; distances: " + event.distances() + ".";
-        return Optional.of(new Reply(content, modelContext, advice, weatherPlan.context(), weatherPlan.note()));
+        return Optional.of(new Reply(content, modelContext, advice, weatherPlan.context(), weatherPlan.note(), false, outcome));
+    }
+
+    private static EvidenceOutcome outcome(Status status) {
+        return switch (status) {
+            case READY -> SOURCED;
+            case PARTIAL -> PARTIAL;
+            case AMBIGUOUS, INVALID -> NEEDS_DETAILS;
+            case UNAVAILABLE -> DEGRADED;
+            default -> NO_EVIDENCE;
+        };
     }
 
     private Optional<Reply> narrative(String text, boolean advice, boolean owner) {
@@ -317,10 +334,10 @@ public final class MarathonChat {
         if (raceEvidence == null) return Optional.empty();
         if (raceIds.isEmpty()) {
             return !advice && matches(RACE_WORD, text)
-                    ? Optional.of(Reply.facts("目前没有匹配这场赛事的已核对公开资料。"))
+                    ? Optional.of(Reply.facts("目前没有匹配这场赛事的已核对公开资料。", NO_EVIDENCE))
                     : Optional.empty();
         }
-        if (raceIds.size() > 1) return Optional.of(Reply.facts("请指定一场赛事查询赛道或采访资料。"));
+        if (raceIds.size() > 1) return Optional.of(Reply.facts("请指定一场赛事查询赛道或采访资料。", NEEDS_DETAILS));
         Integer requestedYear = year(text, LocalDate.now(clock.withZone(CHINA)));
         String raceId = raceIds.iterator().next();
         MarathonEvidenceIndex.Kind kind = matches(INTERVIEW_TOPIC, text)
@@ -342,7 +359,7 @@ public final class MarathonChat {
                 var series = marathons.series().stream().filter(item -> item.seriesId().equals(raceId)).findFirst();
                 if (series.isPresent()) return courseFallback(text, series.orElseThrow(), owner);
             }
-            return Optional.of(Reply.facts("目前没有匹配该届次和主题的已核对公开资料。"));
+            return Optional.of(Reply.facts("目前没有匹配该届次和主题的已核对公开资料。", NO_EVIDENCE));
         }
         String passages = sources.stream().map(match -> {
             var citation = match.citation();
@@ -350,10 +367,10 @@ public final class MarathonChat {
                     + "《" + citation.title() + "》 · " + citation.publishedAt() + " · " + citation.url();
         }).collect(java.util.stream.Collectors.joining("\n\n"));
         return Optional.of(new Reply("已核对的公开赛事资料\n\n" + passages, passages,
-                false, AdviceContext.NONE, "", true));
+                false, AdviceContext.NONE, "", true, SOURCED));
     }
 
-    private String scheduleFallback(String text, String race, Integer year, String distance,
+    private MarathonUpdates.Answer scheduleFallback(String text, String race, Integer year, String distance,
                                     List<CalendarEntry> entries, boolean owner) {
         var fields = EnumSet.noneOf(MarathonUpdates.Fact.class);
         Event event = entries.size() == 1 ? entries.getFirst().event() : null;
@@ -371,13 +388,13 @@ public final class MarathonChat {
         if (event == null && !text.contains("报名") && matches(OFFICIAL_SCHEDULE, text)) {
             fields.add(MarathonUpdates.Fact.RACE_DATE);
         }
-        if (fields.isEmpty()) return "";
+        if (fields.isEmpty()) return null;
         var series = marathons.series().stream().filter(item -> item.name().equals(race)).findFirst().orElse(null);
-        if (series == null || series.officialHosts().isEmpty()) return "";
+        if (series == null || series.officialHosts().isEmpty()) return null;
         int edition = year != null ? year : event != null ? event.year() : LocalDate.now(clock.withZone(CHINA)).getYear();
         var query = new MarathonUpdates.Query(MarathonUpdates.Kind.SCHEDULE, race, edition, null, null,
                 project(text), series.aliases(), series.officialHosts(), fields);
-        return updates.answer(query, owner);
+        return updates.answerWithEvidence(query, owner, null);
     }
 
     private Optional<Reply> courseFallback(String text, Series series, boolean owner) {
@@ -387,7 +404,7 @@ public final class MarathonChat {
         var query = new MarathonUpdates.Query(MarathonUpdates.Kind.COURSE, series.name(),
                 requestedYear == null ? today.getYear() : requestedYear, null, null, project(text),
                 series.aliases(), series.officialHosts(), EnumSet.of(MarathonUpdates.Fact.COURSE_NOTE));
-        return Optional.of(Reply.facts(updates.answer(query, owner)));
+        return Optional.of(Reply.facts(updates.answerWithEvidence(query, owner, null)));
     }
 
     private Optional<Reply> update(String text, boolean owner) {
@@ -399,9 +416,9 @@ public final class MarathonChat {
             String project = project(text);
             var local = marathons.athlete(name).stream().filter(row -> !row.raceDate().isBefore(from))
                     .filter(row -> project == null || project.equals(project(row.distance()))).toList();
-            if (!local.isEmpty()) return Optional.of(Reply.facts(MarathonAnswerText.athlete(local, from + " 至 " + today)));
-            return Optional.of(Reply.facts(updates.answer(new MarathonUpdates.Query(MarathonUpdates.Kind.ATHLETE_RESULT,
-                    name, today.getYear(), from, today, project, List.of(), List.of()), owner)));
+            if (!local.isEmpty()) return Optional.of(Reply.facts(MarathonAnswerText.athlete(local, from + " 至 " + today), SOURCED));
+            return Optional.of(Reply.facts(updates.answerWithEvidence(new MarathonUpdates.Query(MarathonUpdates.Kind.ATHLETE_RESULT,
+                    name, today.getYear(), from, today, project, List.of(), List.of()), owner, null)));
         }
         var athlete = UPCOMING_ATHLETE.matcher(text.strip());
         if (athlete.matches()) {
@@ -414,8 +431,8 @@ public final class MarathonChat {
                 default -> today;
             };
             LocalDate last = when.startsWith("下一") ? first.plusDays(30) : first;
-            return Optional.of(Reply.facts(updates.answer(new MarathonUpdates.Query(MarathonUpdates.Kind.ATHLETE,
-                    name, first.getYear(), first, last, null, List.of(), List.of()), owner)));
+            return Optional.of(Reply.facts(updates.answerWithEvidence(new MarathonUpdates.Query(MarathonUpdates.Kind.ATHLETE,
+                    name, first.getYear(), first, last, null, List.of(), List.of()), owner, null)));
         }
 
         if (matches(WEATHER, text) || matches(ADVICE, text)) return Optional.empty();
@@ -431,13 +448,13 @@ public final class MarathonChat {
 
         var races = mentionedRaces(text);
         if (races.size() > 1) {
-            return Optional.of(Reply.facts("请指定一个赛事。候选赛事有：" + String.join("、", races) + "。"));
+            return Optional.of(Reply.facts("请指定一个赛事。候选赛事有：" + String.join("、", races) + "。", NEEDS_DETAILS));
         }
         var namedEvent = NAMED_EVENT.matcher(text.strip());
         String race = races.isEmpty() ? (namedEvent.find() ? namedEvent.group(1) : null) : races.getFirst();
         if (race == null || races.isEmpty()
                 && race.matches(".*(?:[我你他她它]|这些|哪些|热门|那场|这场|那届|所有|几场|国内|全国|同事|朋友|姓名|查|想了解).*")) {
-            return Optional.of(Reply.facts("请提供要查的马拉松赛事名称和届次。"));
+            return Optional.of(Reply.facts("请提供要查的马拉松赛事名称和届次。", NEEDS_DETAILS));
         }
         var series = races.isEmpty() ? null : marathons.series().stream()
                 .filter(candidate -> candidate.name().equals(race)).findFirst().orElse(null);
@@ -459,10 +476,10 @@ public final class MarathonChat {
         var query = new MarathonUpdates.Query(kind, race, edition == null ? today.getYear() : edition,
                 null, null, project(text), series == null ? List.of() : series.aliases(),
                 series == null ? List.of() : series.officialHosts(), fields);
-        return Optional.of(Reply.facts(updates.answer(query, owner)));
+        return Optional.of(Reply.facts(updates.answerWithEvidence(query, owner, null)));
     }
 
-    private String athleteResult(AthleteResultRouter.Request request, boolean owner, String requestId) {
+    private Reply athleteResult(AthleteResultRouter.Request request, boolean owner, String requestId) {
         var series = request.race() == null ? null : marathons.series().stream()
                 .filter(item -> Stream.concat(Stream.of(item.name()), item.aliases().stream())
                         .anyMatch(name -> raceText(name).equals(raceText(request.race())))).findFirst().orElse(null);
@@ -481,14 +498,14 @@ public final class MarathonChat {
                     .filter(row -> race == null || raceText(race).equals(raceText(row.eventName())))
                     .toList();
             if (!local.isEmpty()) {
-                return MarathonAnswerText.athlete(local, request.from().equals(request.to()) ? request.from().toString()
-                        : request.from() + " 至 " + request.to());
+                return Reply.facts(MarathonAnswerText.athlete(local, request.from().equals(request.to()) ? request.from().toString()
+                        : request.from() + " 至 " + request.to()), SOURCED);
             }
         }
-        return updates.answer(new MarathonUpdates.Query(MarathonUpdates.Kind.ATHLETE_RESULT, request.athlete(),
+        return Reply.facts(updates.answerWithEvidence(new MarathonUpdates.Query(MarathonUpdates.Kind.ATHLETE_RESULT, request.athlete(),
                 request.from().getYear(), request.from(), request.to(), request.project(),
                 series == null ? List.of() : series.aliases(), series == null ? List.of() : series.officialHosts(),
-                fields, race), owner, requestId);
+                fields, race), owner, requestId));
     }
 
     static String project(String text) {
@@ -667,11 +684,13 @@ public final class MarathonChat {
     private record Mention(List<String> names, int start, int end) {}
     private record WeatherPlan(AdviceContext context, String note, boolean training) {}
 
+    public enum EvidenceOutcome { SOURCED, PARTIAL, NO_EVIDENCE, DEGRADED, NEEDS_DETAILS, NOT_REQUESTED }
+
     public record Reply(String content, String modelContext, boolean adviceRequested, AdviceContext weatherContext,
-                        String weatherNote, boolean narrativeRequested) {
+                        String weatherNote, boolean narrativeRequested, EvidenceOutcome evidenceOutcome) {
         public Reply(String content, String modelContext, boolean adviceRequested, AdviceContext weatherContext,
                      String weatherNote) {
-            this(content, modelContext, adviceRequested, weatherContext, weatherNote, false);
+            this(content, modelContext, adviceRequested, weatherContext, weatherNote, false, NOT_REQUESTED);
         }
 
         public boolean allowsAdvice(String advice) {
@@ -684,8 +703,12 @@ public final class MarathonChat {
                     : weatherNote + "\n" + MarathonAnswerText.weather(forecast);
         }
 
-        private static Reply facts(String content) {
-            return new Reply(content, "", false, AdviceContext.NONE, "");
+        static Reply facts(String content, EvidenceOutcome outcome) {
+            return new Reply(content, "", false, AdviceContext.NONE, "", false, outcome);
+        }
+
+        private static Reply facts(MarathonUpdates.Answer answer) {
+            return facts(answer.content(), answer.outcome());
         }
     }
 }

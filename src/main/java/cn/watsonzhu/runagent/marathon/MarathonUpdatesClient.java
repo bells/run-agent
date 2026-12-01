@@ -16,6 +16,8 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import cn.watsonzhu.runagent.observability.SiteChatMetrics;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics.Stage;
 import io.micrometer.observation.ObservationRegistry;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.ChatClientAttributes;
@@ -75,24 +77,32 @@ final class MarathonUpdatesClient {
     private final ChatClient extractor;
     private final WebClient http;
     private final boolean disableThinking;
+    private final SiteChatMetrics metrics;
     private final Semaphore modelPermit = new Semaphore(1);
 
-    MarathonUpdatesClient(String apiKey, ChatModel model, ObservationRegistry observations, boolean disableThinking) {
+    MarathonUpdatesClient(String apiKey, ChatModel model, ObservationRegistry observations, boolean disableThinking,
+                          SiteChatMetrics metrics) {
         this(apiKey, model, observations, WebClient.builder()
-                .codecs(codecs -> codecs.defaultCodecs().maxInMemorySize(128 * 1024)).build(), disableThinking);
+                .codecs(codecs -> codecs.defaultCodecs().maxInMemorySize(128 * 1024)).build(), disableThinking, metrics);
     }
 
     MarathonUpdatesClient(String apiKey, ChatModel model, ObservationRegistry observations, WebClient http,
                           boolean disableThinking) {
+        this(apiKey, model, observations, http, disableThinking, SiteChatMetrics.defaultRegistry());
+    }
+
+    private MarathonUpdatesClient(String apiKey, ChatModel model, ObservationRegistry observations, WebClient http,
+                                  boolean disableThinking, SiteChatMetrics metrics) {
         this.apiKey = apiKey.strip();
         this.extractor = ChatClient.builder(model, observations, null, null).build();
         this.http = http;
         this.disableThinking = disableThinking;
+        this.metrics = metrics;
     }
 
     Lookup lookup(Query query) {
         if (apiKey.isEmpty()) throw new IllegalStateException("Marathon updates search is not configured");
-        List<Source> sources = search(query);
+        List<Source> sources = metrics.stage(Stage.RACE_SEARCH, () -> search(query));
         if (sources.isEmpty()) return new Lookup(sources, List.of());
         String excerpts = IntStream.range(0, sources.size()).mapToObj(index -> {
             var source = sources.get(index);
@@ -101,8 +111,8 @@ final class MarathonUpdatesClient {
         String scope = query.searchText();
         if (query.from() != null && query.to() != null) scope += "\nDate range: " + query.from() + " to " + query.to();
         String input = "Query type: " + query.kind() + "\nScoped query: " + scope + "\n\nSearch excerpts:\n" + excerpts;
-        var extraction = Mono.fromCallable(() -> extract(input)).subscribeOn(Schedulers.boundedElastic())
-                .block(EXTRACT_TIMEOUT);
+        var extraction = metrics.stage(Stage.RACE_EXTRACT, () -> Mono.fromCallable(() -> extract(input))
+                .subscribeOn(Schedulers.boundedElastic()).block(EXTRACT_TIMEOUT));
         if (extraction == null || extraction.findings() == null) {
             throw new IllegalStateException("Marathon updates extraction returned no response");
         }

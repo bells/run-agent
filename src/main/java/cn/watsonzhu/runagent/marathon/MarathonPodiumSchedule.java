@@ -34,6 +34,10 @@ class MarathonPodiumSchedule {
 
     @Scheduled(cron = CRON, zone = ZONE)
     void refreshRecentPodiums() {
-        service.refreshRecentPodiums();
+        try {
+            service.refreshRecentPodiums();
+        } catch (RuntimeException failure) {
+            LoggerFactory.getLogger(MarathonPodiumSchedule.class).warn("marathon_podium_schedule status=FAILED");
+        }
     }
 }

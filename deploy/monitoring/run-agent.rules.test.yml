@@ -1,0 +1,41 @@
+rule_files:
+  - run-agent.rules.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{job="runagent"}'
+        values: '1+0x20'
+      - series: 'up{job="runagent-jobs"}'
+        values: '1+0x20'
+      - series: 'runagent_job_last_result{job="runagent-jobs",task="marathon_podium"}'
+        values: '1 0 0 0 1+0x10'
+      - series: 'runagent_job_last_result{job="runagent-jobs",task="marathon_sub3"}'
+        values: '1+0x20'
+      - series: 'runagent_job_last_success_timestamp_seconds{job="runagent-jobs",task="marathon_sub3"}'
+        values: '-93601+0x20'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: RunAgentScheduledJobFailed
+        exp_alerts:
+          - exp_labels:
+              job: runagent-jobs
+              task: marathon_podium
+              severity: warning
+            exp_annotations:
+              summary: RunAgent 定时任务失败（marathon_podium）
+      - eval_time: 5m
+        alertname: RunAgentScheduledJobFailed
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: RunAgentScheduledJobStale
+        exp_alerts:
+          - exp_labels:
+              job: runagent-jobs
+              task: marathon_sub3
+              severity: warning
+            exp_annotations:
+              summary: RunAgent 定时任务超过 26 小时未成功（marathon_sub3）
+      - eval_time: 12m
+        alertname: RunAgentScrapeUnavailable
+        exp_alerts: []

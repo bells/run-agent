@@ -7,10 +7,13 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 import cn.watsonzhu.runagent.config.RagProperties;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics.Stage;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import cn.watsonzhu.runagent.rag.KnowledgeSearchService;
 import jakarta.annotation.PreDestroy;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
@@ -22,12 +25,20 @@ public class RunningEvidenceService {
     private final KnowledgeSearchService knowledge;
     private final WeatherEvidenceService forecasts;
     private final RagProperties properties;
+    private final SiteChatMetrics metrics;
     private final Scheduler io = Schedulers.newBoundedElastic(4, 8, "running-evidence");
 
     public RunningEvidenceService(KnowledgeSearchService knowledge, WeatherEvidenceService forecasts, RagProperties properties) {
+        this(knowledge, forecasts, properties, SiteChatMetrics.defaultRegistry());
+    }
+
+    @Autowired
+    public RunningEvidenceService(KnowledgeSearchService knowledge, WeatherEvidenceService forecasts, RagProperties properties,
+                                  SiteChatMetrics metrics) {
         this.knowledge = knowledge;
         this.forecasts = forecasts;
         this.properties = properties;
+        this.metrics = metrics;
     }
 
     public Bundle collect(String topic, AdviceContext context) {
@@ -46,6 +57,7 @@ public class RunningEvidenceService {
         var bookEvidence = Mono.fromCallable(() -> retrieve(topic, cite))
                 .subscribeOn(io).timeout(Duration.ofSeconds(3))
                 .onErrorReturn(Books.withStatus(EvidenceStatus.UNAVAILABLE));
+        if (topic != null && !topic.isBlank()) bookEvidence = metrics.asyncStage(Stage.BOOKS, bookEvidence);
         return Mono.zip(bookEvidence, forecast(context), (books, weather) -> {
             String contextText = "Knowledge status: " + books.evidence().status()
                     + "\n" + books.promptContext()
@@ -63,9 +75,9 @@ public class RunningEvidenceService {
         if (context.city() == null) {
             return Mono.just(Weather.status(EvidenceStatus.NOT_REQUESTED));
         }
-        return Mono.fromCallable(() -> forecasts.read(context))
+        return metrics.asyncStage(Stage.WEATHER, Mono.fromCallable(() -> forecasts.read(context))
                 .subscribeOn(io).timeout(Duration.ofSeconds(5))
-                .onErrorReturn(Weather.status(EvidenceStatus.UNAVAILABLE));
+                .onErrorReturn(Weather.status(EvidenceStatus.UNAVAILABLE)));
     }
 
     private Books retrieve(String topic, boolean cite) {

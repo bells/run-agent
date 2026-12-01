@@ -19,6 +19,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
@@ -97,15 +98,17 @@ public final class MarathonService {
 
         int checked = 0;
         int available = 0;
+        var failed = new AtomicInteger();
         for (var target : targets) {
             if (Thread.currentThread().isInterrupted()) break;
             checked++;
             var event = target.event();
-            if (fill(seriesById.get(event.seriesId()), event, event.year(), target.key(), null, FillMode.COMPLETE)
+            if (fill(seriesById.get(event.seriesId()), event, event.year(), target.key(), null, FillMode.COMPLETE,
+                    failed::incrementAndGet)
                     .isPresent()) available++;
         }
-        log.info("marathon_podium_backfill checked={} available={} interrupted={}",
-                checked, available, Thread.currentThread().isInterrupted());
+        log.info("marathon_podium_backfill checked={} available={} interrupted={} failed={}",
+                checked, available, Thread.currentThread().isInterrupted(), failed.get());
     }
 
     private static boolean eligibleForBackfill(Event event, Instant now) {
@@ -211,21 +214,21 @@ public final class MarathonService {
         if (!allowFill) return status(cached == null && event != null && event.status() == EventStatus.COMPLETED
                 ? Status.PENDING : Status.NOT_CACHED, year, series.name());
 
-        var loaded = fill(series, event, year, key, category, refresh ? FillMode.REFRESH : FillMode.ON_MISS)
+        var loaded = fill(series, event, year, key, category, refresh ? FillMode.REFRESH : FillMode.ON_MISS, () -> {})
                 .orElse(cached);
         return hasGroup(loaded, category) || hasWithdrawal(loaded, category) ? project(loaded, category, series.name())
                 : status(Status.UNAVAILABLE, year, series.name());
     }
 
     private Optional<Podium> fill(Series series, Event event, int year, MarathonPodiumStore.Key key, Category category,
-                                  FillMode mode) {
+                                  FillMode mode, Runnable onFailure) {
         long deadline = System.nanoTime() + (lookup.hasImageNotice(event, key.distance())
                 ? IMAGE_LOOKUP_BUDGET : LOOKUP_BUDGET);
         var mine = new CompletableFuture<Optional<Podium>>();
         var existing = inFlight.putIfAbsent(key, mine);
         if (existing != null) return await(existing, deadline);
         try {
-            var loaded = attemptFill(series, event, year, key, category, mode, deadline);
+            var loaded = attemptFill(series, event, year, key, category, mode, deadline, onFailure);
             mine.complete(loaded);
             return loaded;
         } finally {
@@ -235,7 +238,7 @@ public final class MarathonService {
     }
 
     private Optional<Podium> attemptFill(Series series, Event event, int year, MarathonPodiumStore.Key key,
-                                         Category category, FillMode mode, long deadline) {
+                                         Category category, FillMode mode, long deadline, Runnable onFailure) {
         var previous = readCache(key, event, true).orElse(null);
         boolean cacheSatisfiesQuery = switch (mode) {
             case ON_MISS -> hasGroup(previous, category);
@@ -259,6 +262,7 @@ public final class MarathonService {
             failed(key);
             log.info("marathon_podium_lookup status=NO_VERIFIED_EVIDENCE elapsedMs={}", elapsedMillis(started));
         } catch (RuntimeException exception) {
+            onFailure.run();
             failed(key);
             log.warn("marathon_podium_lookup status=UNAVAILABLE elapsedMs={}", elapsedMillis(started));
         } finally {

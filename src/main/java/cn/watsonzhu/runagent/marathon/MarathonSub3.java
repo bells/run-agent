@@ -23,6 +23,8 @@ import tools.jackson.databind.ObjectReader;
 import tools.jackson.databind.PropertyNamingStrategies;
 import tools.jackson.databind.annotation.JsonNaming;
 
+import static cn.watsonzhu.runagent.marathon.MarathonChat.EvidenceOutcome.*;
+
 /** Reads race-level aggregates published by the Python collector. */
 public final class MarathonSub3 {
     private static final Logger log = LoggerFactory.getLogger(MarathonSub3.class);
@@ -50,16 +52,23 @@ public final class MarathonSub3 {
         return selection(read(year), year, race, limit);
     }
 
-    String answer(int year, String message, boolean leaderboard) {
+    MarathonChat.Reply answer(int year, String message, boolean leaderboard) {
         Snapshot snapshot = read(year);
-        if (snapshot == null) return year + " 年的马拉松破三统计暂不可用。";
+        if (snapshot == null) return MarathonChat.Reply.facts(year + " 年的马拉松破三统计暂不可用。", DEGRADED);
         if (!leaderboard) {
             String compact = compact(message);
             var matches = snapshot.events().stream().filter(row -> names(row).stream().anyMatch(compact::contains))
                     .toList();
-            if (matches.isEmpty()) return year + " 年快照中没有匹配赛事的破三数据，请核对赛事全称和届次。";
-            if (matches.size() > 1) return "请指定一场赛事，或查询年度已核验破三榜。";
-            return describe(matches.getFirst(), year);
+            if (matches.isEmpty()) return MarathonChat.Reply.facts(year + " 年快照中没有匹配赛事的破三数据，请核对赛事全称和届次。", NO_EVIDENCE);
+            if (matches.size() > 1) return MarathonChat.Reply.facts("请指定一场赛事，或查询年度已核验破三榜。", NEEDS_DETAILS);
+            var row = matches.getFirst();
+            var outcome = switch (row.status()) {
+                case VERIFIED -> SOURCED;
+                case DISCLOSED -> PARTIAL;
+                case PENDING -> NO_EVIDENCE;
+                case UNAVAILABLE -> DEGRADED;
+            };
+            return MarathonChat.Reply.facts(describe(row, year), outcome);
         }
         Query result = selection(snapshot, year, null, 10);
         StringBuilder answer = new StringBuilder();
@@ -80,7 +89,7 @@ public final class MarathonSub3 {
         }
         if (result.cutoffTie()) answer.append("\n榜尾还有同人数赛事。");
         if (!result.disclosed().isEmpty()) answer.append("\n另有口径待核实的官方披露，可按赛事名称查询。");
-        return answer.toString();
+        return MarathonChat.Reply.facts(answer.toString(), result.entries().isEmpty() ? NO_EVIDENCE : SOURCED);
     }
 
     private static String describe(Event row, int year) {

@@ -25,6 +25,8 @@ import java.util.stream.Stream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import static cn.watsonzhu.runagent.marathon.MarathonChat.EvidenceOutcome.*;
+
 final class MarathonUpdates {
     static final ZoneId CHINA = ZoneId.of("Asia/Shanghai");
     static final String EVENT_NAME = "[\\p{IsHan}·]{2,24}(?:马拉松|半马|全马)";
@@ -100,22 +102,22 @@ final class MarathonUpdates {
     }
 
     String answer(Query query, boolean owner) {
-        return answer(query, owner, null);
+        return answerWithEvidence(query, owner, null).content();
     }
 
-    String answer(Query query, boolean owner, String requestId) {
+    Answer answerWithEvidence(Query query, boolean owner, String requestId) {
         LocalDate today = LocalDate.now(clock.withZone(CHINA));
         List<Supported> local = store == null ? List.of() : select(query, store.read(query), today);
         Set<Fact> missing = query.missing(local);
         if (!local.isEmpty() && missing.isEmpty()) {
             if (requestId != null) LOG.info("marathon_updates kind={} status=STORED requestId={}", query.kind(), requestId);
-            return render(query, local);
+            return new Answer(render(query, local), SOURCED);
         }
 
         Admission admission = admit(query, owner, requestId);
         if (admission != null) {
-            return admission.cached() || local.isEmpty() ? admission.content()
-                    : render(query, local) + "\n\n" + admission.content();
+            return admission.cached() || local.isEmpty() ? admission.answer()
+                    : new Answer(render(query, local) + "\n\n" + admission.answer().content(), PARTIAL);
         }
 
         long started = System.nanoTime();
@@ -126,15 +128,16 @@ final class MarathonUpdates {
             var evidence = Stream.concat(local.stream(), fetched.stream()).distinct()
                     .sorted(Comparator.comparing(Supported::official).reversed()).toList();
             String outcome = evidence.isEmpty() ? "NO_EVIDENCE" : "SOURCED";
-            String answer = evidence.isEmpty() ? noEvidence(query, today)
-                    : render(query, evidence);
+            Answer answer = evidence.isEmpty() ? new Answer(noEvidence(query, today), NO_EVIDENCE)
+                    : new Answer(render(query, evidence), query.missing(evidence).isEmpty() ? SOURCED : PARTIAL);
             remember(query, answer, evidence.isEmpty() ? NEGATIVE_TTL : POSITIVE_TTL);
             logOutcome(query, outcome, requestId, started);
             return answer;
         } catch (RuntimeException failure) {
             logOutcome(query, "UNAVAILABLE", requestId, started);
             String unavailable = "赛事动态查询暂时不可用，请稍后再试。";
-            return local.isEmpty() ? unavailable : render(query, local) + "\n\n" + unavailable;
+            return local.isEmpty() ? new Answer(unavailable, DEGRADED)
+                    : new Answer(render(query, local) + "\n\n" + unavailable, PARTIAL);
         } finally {
             release();
         }
@@ -165,11 +168,11 @@ final class MarathonUpdates {
         }
         if (owner ? ownerRequests >= ownerLimit : visitorRequests >= visitorLimit) {
             LOG.info("marathon_updates kind={} status=QUOTA requestId={}", query.kind(), requestId);
-            return new Admission(owner ? "今天的站主赛事动态查询额度已用完。" : "今天的赛事动态访客查询额度已用完。", false);
+            return new Admission(new Answer(owner ? "今天的站主赛事动态查询额度已用完。" : "今天的赛事动态访客查询额度已用完。", DEGRADED), false);
         }
         if (inFlight) {
             LOG.info("marathon_updates kind={} status=BUSY requestId={}", query.kind(), requestId);
-            return new Admission("赛事动态正在查询，请稍后再试。", false);
+            return new Admission(new Answer("赛事动态正在查询，请稍后再试。", DEGRADED), false);
         }
         if (owner) ownerRequests++;
         else visitorRequests++;
@@ -177,7 +180,7 @@ final class MarathonUpdates {
         return null;
     }
 
-    private synchronized void remember(Query query, String answer, Duration ttl) {
+    private synchronized void remember(Query query, Answer answer, Duration ttl) {
         if (cache.size() >= MAX_CACHE_ENTRIES) cache.remove(cache.keySet().iterator().next());
         cache.put(query, new Cached(answer, clock.instant().plus(ttl)));
     }
@@ -652,8 +655,9 @@ final class MarathonUpdates {
     record Finding(int source, Fact fact, String value, String race, LocalDate date, String quote) {}
     record Lookup(List<Source> sources, List<Finding> findings) {}
     record Supported(Finding finding, Source source, boolean official, String project) {}
-    private record Cached(String answer, Instant expires) {}
-    private record Admission(String content, boolean cached) {}
+    record Answer(String content, MarathonChat.EvidenceOutcome outcome) {}
+    private record Cached(Answer answer, Instant expires) {}
+    private record Admission(Answer answer, boolean cached) {}
 
     private static void logOutcome(Query query, String status, String requestId, long started) {
         LOG.info("marathon_updates kind={} status={} requestId={} elapsedMs={}", query.kind(), status, requestId,

@@ -18,6 +18,8 @@ import cn.watsonzhu.runagent.controller.PrivateChatController;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
+import io.micrometer.core.instrument.Metrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -43,6 +45,33 @@ class MarathonUpdatesHttpTest {
     private final RunAgentService agent = mock(RunAgentService.class);
     private final RunningEvidenceService evidence = mock(RunningEvidenceService.class);
     private final MarathonService calendar = mock(MarathonService.class);
+
+    @Test
+    void recordsSourcedAndMissingRaceAnswersAsDifferentBusinessOutcomes() {
+        var meters = new SimpleMeterRegistry();
+        Metrics.addRegistry(meters);
+        try {
+            for (boolean sourced : List.of(true, false)) {
+                var updates = new MarathonUpdates(CLOCK, 12, 24, query -> {
+                    if (!sourced) return new Lookup(List.of(), List.of());
+                    String quote = "2026年11月27日，林向川在青溪马拉松获得男子半程马拉松冠军。";
+                    return new Lookup(List.of(new Source("2026青溪马拉松", URI.create("https://sport.example/rank"),
+                            query.from(), quote)), List.of(new Finding(0, Fact.RANK, "1", "青溪马拉松", query.from(), quote)));
+                });
+                ChatModel model = prompt -> completion("""
+                        {"intent":"ATHLETE_RESULT","athlete":"林向川","dateText":"昨天","field":"RANK"}
+                        """);
+                post(updates, CLOCK, Map.of("message", "昨天林向川夺冠了吗？"), model).expectStatus().isOk();
+            }
+            assertThat(meters.get("runagent.chat.duration").tags("intent", "race_and_athlete_info", "outcome", "sourced")
+                    .timer().count()).isEqualTo(1);
+            assertThat(meters.get("runagent.chat.duration").tags("intent", "race_and_athlete_info", "outcome", "no_evidence")
+                    .timer().count()).isEqualTo(1);
+        } finally {
+            Metrics.removeRegistry(meters);
+            meters.close();
+        }
+    }
 
     @Test
     void sameDayChampionQuestionsUseRaceEvidenceWithoutRequiringAFinishTime() {

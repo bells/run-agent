@@ -64,6 +64,21 @@ sudo grep -hF -- '<requestId>' /var/log/run-agent/run-agent.log*
 sudo journalctl -u run-agent-logs.service
 ```
 
+## 生产指标与任务告警
+
+生产容器将 `MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE=health,prometheus` 放在服务器环境文件中。Actuator 保持绑定 `127.0.0.1:9091`。`monitoring/scrape.py` 以具备宿主机日志和定时任务 journal 读取权限的部署用户运行，绑定 Prometheus 所在 Docker 内部网桥地址。从该网桥抓取的目标如下，端口默认 `19091`。
+
+| Prometheus job | 抓取路径 | 内容 |
+| --- | --- | --- |
+| `runagent` | `/actuator/prometheus` | Spring、JVM、HTTP 及聊天业务指标 |
+| `runagent-jobs` | `/jobs/metrics` | 成绩补采和破三快照任务的最近成功时间及最后一次结果 |
+
+`runagent_chat_duration_seconds_count` 按 `intent` 和 `outcome` 区分有来源、部分证据、无证据、待补充及降级。HTTP 状态和请求总耗时仍以 `http_server_requests_seconds_*` 为准。`runagent_chat_stage_duration_seconds_*` 提供各阶段耗时，`runagent_chat_evidence_total` 和 `runagent_chat_degraded_total` 记录证据结果和降级。指标使用固定枚举，不包含请求 ID、问题、姓名或正文。聊天业务时长记录应用执行，可能晚于外层 HTTP 超时。
+
+把 `monitoring/run-agent.rules.yml` 的规则组加入现有 Prometheus 配置，保留 Alertmanager 的已有路由。`runagent_job_last_result` 的 `1` 表示成功，`0` 表示失败，`-1` 表示没有观察到历史完成。失败持续两分钟触发告警，最近成功超过 26 小时持续十分钟触发超期告警。候选数为零、快照校验后无需更新都算成功。发布前用 `promtool test rules monitoring/run-agent.rules.test.yml` 验证规则。上线后核对两条目标为 `UP`，并检查每项任务的最近成功时间与告警健康状态。
+
+香港使用已有的 `docker_default` 网桥和 `run-agent-metrics-bridge.service`。更改抓取配置前备份 `/home/docker/prometheus.yml` 和 `/home/docker/alerts.rules`，用现有容器中的 `promtool` 校验后热加载。回退时恢复备份并重新加载 Prometheus。桥接服务依赖宿主机持久日志，两项任务日志应覆盖至少一个完整运行周期。
+
 ## 生产探测
 
 `bash deploy/smoke-public.sh` 检查公开首页、汇总页和两条 API 的匿名拒绝。GitHub Actions 定时运行探测。部署后另用受控令牌和合成快照确认统计结果，并验证通用问答。

@@ -3,6 +3,7 @@ package cn.watsonzhu.runagent.marathon;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -115,6 +116,18 @@ class MarathonUpdatesClientTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void acceptsAProviderResponseThatTakesSixSeconds() {
+        WebClient http = WebClient.builder().exchangeFunction(request -> Mono.delay(Duration.ofSeconds(6))
+                .map(ignored -> ClientResponse.create(HttpStatus.OK)
+                        .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                        .body("{\"results\":[]}").build())).build();
+        ChatModel unexpected = prompt -> { throw new AssertionError("no results to extract"); };
+        var client = new MarathonUpdatesClient("test-key", unexpected, ObservationRegistry.NOOP, http, false);
+
+        assertThat(client.lookup(QUERY).sources()).isEmpty();
     }
 
     @Test

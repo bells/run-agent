@@ -5,7 +5,11 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
+import cn.watsonzhu.runagent.agent.RunAgentService;
+import cn.watsonzhu.runagent.controller.PrivateChatController;
 import cn.watsonzhu.runagent.exception.RunningDataUnavailableException;
 import cn.watsonzhu.runagent.mcp.McpRunningStatistics;
 import cn.watsonzhu.runagent.mcp.McpRunningStatistics.Snapshot;
@@ -13,6 +17,9 @@ import cn.watsonzhu.runagent.model.running.RunningSummary;
 import cn.watsonzhu.runagent.model.running.PublicActivityProfile;
 import cn.watsonzhu.runagent.model.running.RunningActivitySummary;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.test.web.reactive.server.WebTestClient;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
@@ -86,5 +93,26 @@ class SiteTrainingChatTest {
         assertThat(new SiteTrainingChat(statistics, false, CLOCK).answer("站主近7天跑了多少？", false))
                 .hasValue("目前未开放站主跑步统计查询。");
         verifyNoInteractions(statistics);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "站主今年跑了多少次？,2026-12-03T02:00:00Z,2026-01-01,2026-12-03",
+            "本年站主跑步次数是多少？,2026-12-31T16:30:00Z,2027-01-01,2027-01-01",
+            "站主今年跑了多少次？,2024-12-31T02:00:00Z,2024-01-01,2024-12-31"
+    })
+    void answersVisitorYearToDateFromPublicStatistics(String question, Instant now, LocalDate start, LocalDate end) {
+        var summary = new RunningSummary(start, end, 3, 15, 5_400);
+        when(statistics.publicSummary(start, end)).thenReturn(new Snapshot<>(summary, end));
+        var agent = mock(RunAgentService.class);
+        var training = new SiteTrainingChat(statistics, true, Clock.fixed(now, ZoneOffset.UTC));
+        var controller = new PrivateChatController(agent, "a".repeat(48), null, true, 10, Optional.empty(), training);
+
+        WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
+                .bodyValue(Map.of("message", question))
+                .exchange().expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value(String.class, answer -> assertThat(answer)
+                        .contains(start + " 至 " + end, "公开快照", "跑步 3 次"));
+        verifyNoInteractions(agent);
     }
 }

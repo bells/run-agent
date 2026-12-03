@@ -50,7 +50,7 @@ public final class SiteChatMetrics {
         meters.counter("runagent.chat.evidence", "source", label(stage), "outcome", label(outcome)).increment();
     }
 
-    public enum Stage { ROUTE, INTENT_MODEL, RACE, RACE_SEARCH, RACE_EXTRACT, OWNER_STATS, BOOKS, WEATHER, MODEL }
+    public enum Stage { ROUTE, SITE_INTENT_MODEL, INTENT_MODEL, RACE, RACE_SEARCH, RACE_EXTRACT, OWNER_STATS, BOOKS, WEATHER, MODEL }
     public enum Outcome { ANSWERED, SOURCED, PARTIAL, NO_EVIDENCE, NEEDS_DETAILS, DEGRADED, RATE_LIMITED, ERROR }
 
     public final class Turn implements AutoCloseable {

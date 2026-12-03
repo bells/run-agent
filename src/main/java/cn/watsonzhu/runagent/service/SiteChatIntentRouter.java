@@ -1,0 +1,259 @@
+package cn.watsonzhu.runagent.service;
+
+import java.text.Normalizer;
+import java.time.Duration;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.Semaphore;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+import cn.watsonzhu.runagent.conversation.ChatHistory;
+import cn.watsonzhu.runagent.model.running.DistanceType;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics.Stage;
+import cn.watsonzhu.runagent.prompt.PromptCatalog;
+import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
+import io.micrometer.observation.ObservationRegistry;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.ChatClientAttributes;
+import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.converter.BeanOutputConverter;
+import org.springframework.ai.openai.OpenAiChatOptions;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.stereotype.Component;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.json.JsonMapper;
+
+@Component
+@ConditionalOnProperty(name = "run-agent.private-chat.enabled", havingValue = "true")
+public class SiteChatIntentRouter {
+    private static final Duration TIMEOUT = Duration.ofSeconds(3);
+    private static final Pattern FOLLOW_UP = Pattern.compile(
+            "^(?:那|刚才|上次|之前|同样|还有|再查|接着|换成|他|她)"
+                    + "|^(?:今年|去年|本月|上月|这周|上周|跑量|次数|里程|配速|全马|半马)(?:的)?呢[？?。]?$");
+    private static final Pattern SCOPE_REFERENCE = Pattern.compile(
+            "^(?:(?:那么?|还有|同样|再查|接着查|换成|他|她)\\s*)?"
+                    + "(?:(?:今年|本年|去年|上年|本月|上(?:一?个)?月|这周|本周|上周|最近|近期)(?:的)?"
+                    + "(?:跑量|跑步次数|次数|里程|配速|全马|半马|跑了几次)?|跑量|跑步次数|次数|里程|配速|全马|半马|跑了几次)"
+                    + "(?:呢|吗|怎么样|如何)?[？?。]?$");
+    private static final Pattern SELF = Pattern.compile(
+            "(?:^|[，,。？?])\\s*(?:(?:那么?|请问|帮我查(?:一下)?)\\s*)?(?:我(?:的|自己)?|本人)"
+                    + "(?:今年|本年|去年|最近|近[一二三四五六七八九十0-9]|过去|本月|上月|上个月|这周|上周|跑|训练|配速|全马|半马|(?i:PB))");
+    private static final Pattern EXPLICIT_PERIOD = Pattern.compile(
+            "今年|本年|年初|去年|上年|上(?:一?个)?月|本月|这个月|这周|本周|上周|今天|昨天|\\d+月|\\d{4}-"
+                    + "|(?:最近|过去|近|这)\\s*的?\\s*(?:[0-9一二两三四五六七八九十百零]+\\s*天|(?:一|1)?个?(?:月|周|星期))");
+    private static final Pattern VAGUE_PERIOD = Pattern.compile("最近|过去|近期");
+    private static final Pattern DAYS = Pattern.compile("([0-9]+|[零一二两三四五六七八九十百]+)\\s*天");
+    private static final Pattern CALENDAR = Pattern.compile(
+            "今年|本年|年头|年初|开年|去年|上年|上一年|上(?:一?个)?月|本月|这个月|本周|这周|上周");
+    private static final Pattern TEMPORAL_TEXT = Pattern.compile("年|月|周|星期|天|日|近期|最近|过去|这段时间|这阵子|[0-9]{4}-");
+    private static final Pattern DATE = Pattern.compile(
+            "(?<![0-9])([0-9]{4})(?:-([0-9]{1,2})-([0-9]{1,2})|\\s*年\\s*([0-9]{1,2})\\s*月\\s*([0-9]{1,2})\\s*日)(?![0-9])");
+    private static final BeanOutputConverter<Decision> FORMAT = new BeanOutputConverter<>(Decision.class,
+            JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+                    .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                    .build());
+
+    private final ChatClient client;
+    private final PromptCatalog prompts;
+    private final SiteChatMetrics metrics;
+    private final boolean enabled;
+    private final boolean disableThinking;
+    private final Semaphore permits = new Semaphore(2);
+
+    public SiteChatIntentRouter(ChatModel model, ObservationRegistry observations, PromptCatalog prompts,
+                                SiteChatMetrics metrics,
+                                @Value("${run-agent.private-chat.intent-model-enabled:true}") boolean enabled,
+                                @Value("${run-agent.private-chat.intent-model-disable-thinking:false}") boolean disableThinking) {
+        this.client = ChatClient.builder(model, observations, null, null).build();
+        this.prompts = prompts;
+        this.metrics = metrics;
+        this.enabled = enabled;
+        this.disableThinking = disableThinking;
+    }
+
+    public boolean enabled() { return enabled; }
+
+    public Optional<Decision> resolve(String message, List<ChatHistory.Entry> history) {
+        if (!enabled) return Optional.empty();
+        var previous = isFollowUp(message) ? history.stream().filter(entry -> "user".equals(entry.role()))
+                .map(ChatHistory.Entry::content).toList() : List.<String>of();
+        previous = previous.subList(Math.max(0, previous.size() - 2), previous.size());
+        String context = String.join("\n", previous);
+        try {
+            var decision = metrics.stage(Stage.SITE_INTENT_MODEL, () -> Mono.fromCallable(() -> classify(message, context))
+                    .subscribeOn(Schedulers.boundedElastic()).block(TIMEOUT));
+            if (decision != null && valid(decision, message, previous)) {
+                return Optional.of(keepLocationPublic(decision, message, previous));
+            }
+        } catch (RuntimeException failure) {
+            // Keep the rule-based route when the provider or its structured output is unavailable.
+        }
+        metrics.degraded(Stage.SITE_INTENT_MODEL);
+        return Optional.empty();
+    }
+
+    private Decision classify(String message, String context) {
+        if (!permits.tryAcquire()) return null;
+        try {
+            var options = OpenAiChatOptions.builder().maxTokens(480);
+            if (disableThinking) options.extraBody(Map.of("thinking", Map.of("type", "disabled")));
+            var response = client.prompt().system(prompts.siteChatRoutingPrompt() + "\n" + FORMAT.getFormat())
+                    .user("Previous user questions:\n" + context + "\n\nCurrent question:\n" + message)
+                    .advisors(advisor -> advisor.param(ChatClientAttributes.TOOL_CALLING_ADVISOR_AUTO_REGISTER.getKey(), false))
+                    .options(options).call().chatResponse();
+            if (response == null || response.getResult() == null) return null;
+            var output = response.getResult().getOutput();
+            String text = output.getText();
+            return output.hasToolCalls() || text == null || text.isBlank() || text.length() > 3000 ? null : FORMAT.convert(text);
+        } finally {
+            permits.release();
+        }
+    }
+
+    private static boolean valid(Decision decision, String message, List<String> previous) {
+        if (decision.intent() == null) return false;
+        Activity activity = decision.activity();
+        if (decision.intent() != Intent.OWNER_ACTIVITY) return activity == null && !decision.trainingAdvice();
+        String latest = normalize(message);
+        String lastSubject = refersToPrevious(latest) ? previousSubject(previous) : "";
+        boolean explicitOwner = SiteChatRoute.mentionsOwner(latest);
+        boolean self = SELF.matcher(latest).find() || !explicitOwner && SELF.matcher(lastSubject).find();
+        boolean owner = !self && (explicitOwner || SiteChatRoute.mentionsOwner(lastSubject));
+        if (activity == null) return owner && !decision.trainingAdvice();
+        if (activity.subject() == Subject.SELF) return self && !decision.trainingAdvice();
+        if (activity.subject() != Subject.SITE_OWNER || !owner || activity.metric() == null) return false;
+        if (activity.metric() == Metric.PERSONAL_BEST) {
+            return activity.distanceType() != null && activity.period() == null && !SiteTrainingChat.bestClauseHasPeriod(latest)
+                    && mentionsDistance(activity.distanceType(), latest + "\n" + lastSubject);
+        }
+        if (activity.distanceType() != null) return false;
+        if (activity.period() == null) return activity.periodText() == null && activity.days() == null
+                && activity.startDate() == null && activity.endDate() == null;
+        return validPeriod(activity, latest, previous);
+    }
+
+    private static Decision keepLocationPublic(Decision decision, String message, List<String> previous) {
+        Activity activity = decision.activity();
+        if (activity == null || activity.subject() != Subject.SITE_OWNER || activity.period() == null) return decision;
+        String latest = normalize(message);
+        boolean location = SiteTrainingChat.mentionsPlace(latest) || refersToPrevious(latest) && mentionsPeriod(latest)
+                && SiteTrainingChat.mentionsPlace(previousSubject(previous));
+        if (!location) return decision;
+        var locationQuery = new Activity(activity.subject(), Metric.LOCATION, activity.period(), activity.periodText(),
+                activity.days(), activity.startDate(), activity.endDate(), null);
+        return new Decision(decision.intent(), locationQuery, decision.trainingAdvice(), decision.forecast());
+    }
+
+    private static String previousSubject(List<String> previous) {
+        if (previous.isEmpty()) return "";
+        String latest = normalize(previous.getLast());
+        if (previous.size() == 2 && refersToPrevious(latest)
+                && !SiteChatRoute.mentionsOwner(latest) && !SELF.matcher(latest).find()) {
+            return normalize(previous.getFirst());
+        }
+        return latest;
+    }
+
+    private static boolean validPeriod(Activity activity, String latest, List<String> previous) {
+        String phrase = activity.periodText() == null ? "" : normalize(activity.periodText());
+        if (phrase.length() > 100 || !TEMPORAL_TEXT.matcher(phrase).find()) return false;
+        String source = mentionsPeriod(latest) || !refersToPrevious(latest) ? latest : previousPeriod(previous);
+        if (!source.contains(phrase)) return false;
+        Set<LocalDate> dates = absoluteDates(source);
+        if (activity.period() == Period.DATE_RANGE) {
+            if (activity.days() != null || activity.startDate() == null || activity.endDate() == null) return false;
+            LocalDate start = LocalDate.parse(activity.startDate());
+            LocalDate end = LocalDate.parse(activity.endDate());
+            return dates.size() == (start.equals(end) ? 1 : 2) && dates.contains(start) && dates.contains(end)
+                    && absoluteDates(phrase).equals(dates);
+        }
+        if (!dates.isEmpty() || activity.startDate() != null || activity.endDate() != null
+                || !compatibleCalendar(activity.period(), phrase) || !compatibleCalendar(activity.period(), source)) return false;
+        var statedDays = DAYS.matcher(source).results().map(match -> parseDays(match.group(1))).distinct().toList();
+        if (activity.period() != Period.LAST_N_DAYS) return activity.days() == null && statedDays.isEmpty();
+        var daysInPhrase = DAYS.matcher(phrase);
+        return activity.days() != null && activity.days() >= 1 && activity.days() <= 366
+                && statedDays.equals(List.of(activity.days())) && daysInPhrase.find()
+                && parseDays(daysInPhrase.group(1)) == activity.days();
+    }
+
+    private static String previousPeriod(List<String> previous) {
+        if (previous.isEmpty()) return "";
+        String latest = normalize(previous.getLast());
+        return previous.size() == 2 && refersToPrevious(latest) && !mentionsPeriod(latest)
+                ? normalize(previous.getFirst()) : latest;
+    }
+
+    private static boolean compatibleCalendar(Period period, String text) {
+        var named = CALENDAR.matcher(text).results().map(match -> calendarPeriod(match.group())).distinct().toList();
+        return named.isEmpty() || named.contains(period);
+    }
+
+    static Period calendarPeriod(String phrase) {
+        return switch (phrase) {
+            case "今年", "本年", "年头", "年初", "开年" -> Period.YEAR_TO_DATE;
+            case "去年", "上年", "上一年" -> Period.PREVIOUS_YEAR;
+            case "本月", "这个月" -> Period.THIS_MONTH;
+            case "上月", "上个月", "上一个月" -> Period.PREVIOUS_MONTH;
+            case "本周", "这周" -> Period.THIS_WEEK;
+            case "上周" -> Period.PREVIOUS_WEEK;
+            default -> throw new IllegalArgumentException("Unknown calendar period");
+        };
+    }
+
+    private static Set<LocalDate> absoluteDates(String text) {
+        return DATE.matcher(text).results().map(date -> LocalDate.of(Integer.parseInt(date.group(1)),
+                Integer.parseInt(date.group(date.group(2) == null ? 4 : 2)),
+                Integer.parseInt(date.group(date.group(3) == null ? 5 : 3)))).collect(Collectors.toSet());
+    }
+
+    private static int parseDays(String number) {
+        if (number.charAt(0) >= '0' && number.charAt(0) <= '9') return Integer.parseInt(number);
+        int total = 0;
+        int digit = 0;
+        for (char character : number.replace('两', '二').toCharArray()) {
+            if (character == '十' || character == '百') {
+                total += Math.max(1, digit) * (character == '十' ? 10 : 100);
+                digit = 0;
+            } else {
+                digit = "零一二三四五六七八九".indexOf(character);
+            }
+        }
+        return total + digit;
+    }
+
+    private static boolean mentionsDistance(DistanceType distance, String text) {
+        return switch (distance) {
+            case MARATHON -> text.contains("全马") || text.contains("全程马拉松");
+            case HALF_MARATHON -> text.contains("半马") || text.contains("半程马拉松");
+            case FIVE_K -> Pattern.compile("(?i)(?<![0-9])5\\s*(?:k|公里)").matcher(text).find();
+            case TEN_K -> Pattern.compile("(?i)(?<![0-9])10\\s*(?:k|公里)").matcher(text).find();
+        };
+    }
+
+    private static boolean isFollowUp(String message) { return FOLLOW_UP.matcher(normalize(message)).find(); }
+
+    private static boolean refersToPrevious(String message) { return SCOPE_REFERENCE.matcher(message).matches(); }
+
+    static boolean hasExplicitPeriod(String message) { return EXPLICIT_PERIOD.matcher(message).find(); }
+
+    private static boolean mentionsPeriod(String message) { return hasExplicitPeriod(message) || VAGUE_PERIOD.matcher(message).find(); }
+
+    private static String normalize(String text) { return Normalizer.normalize(text, Normalizer.Form.NFKC).strip(); }
+
+    public enum Subject { SITE_OWNER, SELF }
+    public enum Metric { RUN_COUNT, DISTANCE, SUMMARY, TREND, DETAILS, LOCATION, PERSONAL_BEST }
+    public enum Period { YEAR_TO_DATE, PREVIOUS_YEAR, THIS_MONTH, PREVIOUS_MONTH, THIS_WEEK, PREVIOUS_WEEK, LAST_N_DAYS, DATE_RANGE, RECENT }
+    public record Activity(Subject subject, Metric metric, Period period, String periodText, Integer days,
+                           String startDate, String endDate, DistanceType distanceType) {}
+    public record Decision(Intent intent, Activity activity, boolean trainingAdvice, boolean forecast) {}
+}

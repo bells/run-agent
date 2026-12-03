@@ -11,9 +11,10 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
         UNDETERMINED
     }
 
-    private static final Pattern OWNER = Pattern.compile("站主|博主|(?i:\\bWatson\\b)");
+    private static final Pattern OWNER = Pattern.compile(
+            "站主|博主|站长|(?:网站|站点)(?:的)?(?:作者|主人|所有者)|(?i:\\bWatson\\b(?!\\s+Running\\b))");
     private static final Pattern RUN_HISTORY = Pattern.compile(
-            "跑量|跑了|跑过|跑了多少|跑多少|跑几次|跑步记录|训练(?:记录|情况|量)|配速|长距离|最长|路线|城市|明细|跑得(?:怎么样|如何)|个人最佳|最好成绩|(?i:\\bPB\\b)|跑步状态|去哪(?:里|儿).{0,4}跑");
+            "跑量|跑了|跑过|跑了多少|跑多少|跑几次|跑步(?:记录|次数)|训练(?:记录|情况|量)|配速|长距离|最长|路线|城市|明细|跑得(?:怎么样|如何)|个人最佳|最好成绩|(?i:\\bPB\\b)|跑步状态|去哪(?:里|儿).{0,4}跑");
     private static final Pattern MY_HISTORY = Pattern.compile(
             "^(?:请问|帮我查(?:一下)?|查一下)?\\s*(?:我(?:自己|的)?|本人)(?:最近|过去|今年|去年|上个?月|本月|上周|这周|跑步记录|训练记录|全马|半马|个人最佳|(?i:PB))[^，。？！?!]{0,32}$");
     private static final Pattern ADVICE = Pattern.compile(
@@ -27,6 +28,9 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
                     + "|天气(?:怎么样|如何)(?:[啊呢吗，,。？！?!]|\\s*$)");
     private static final Pattern TRAINING_PLAN = Pattern.compile(
             "备赛|训练计划|制定.{0,8}计划|准备.{0,12}(?:半马|全马|马拉松)|(?:半马|全马|马拉松).{0,12}(?:怎么|如何)准备");
+    private static final Pattern TRAINING_ADVICE = Pattern.compile(
+            "训练建议|(?:怎么|怎样|如何)(?:练|训练|安排|调整|提高)|给.{0,6}(?:建议|计划)"
+                    + "|(?:要不要|该不该|需不需要).{0,8}(?:跑量|训练|配速|课表)");
     private static final Pattern SCIENCE = Pattern.compile(
             "疼|膝痛|脚痛|足底痛|刺痛|受伤|伤病|扭伤|拉伤|肿胀|黑指甲|髂胫束|筋膜炎|拉伸|热身|恢复|补给|碳水");
     private static final Pattern URGENT = Pattern.compile(
@@ -55,7 +59,7 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
                 && RUN_HISTORY.matcher(text).find() && !ADVICE.matcher(text).find();
         Intent intent;
         if (urgent) intent = Intent.INJURY_AND_SCIENCE;
-        else if (OWNER.matcher(text).find() && (RUN_HISTORY.matcher(text).find() || SiteTrainingChat.mentionsPlace(text))) intent = Intent.OWNER_ACTIVITY;
+        else if (mentionsOwner(text) && (RUN_HISTORY.matcher(text).find() || SiteTrainingChat.mentionsPlace(text))) intent = Intent.OWNER_ACTIVITY;
         else if (site) intent = Intent.GEAR_AND_METRICS;
         else if (RACE.matcher(text).find()) intent = Intent.RACE_AND_ATHLETE_INFO;
         else if (forecast || TRAINING_PLAN.matcher(text).find()) intent = Intent.PERSONAL_TRAINING_DECISION;
@@ -66,9 +70,22 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
                 visitorHistory && intent != Intent.OWNER_ACTIVITY, site && intent == Intent.GEAR_AND_METRICS, urgent);
     }
 
-    public String promptKey() {
-        if (intent == Intent.UNDETERMINED) return "personal_training_decision";
-        return intent.name().toLowerCase(java.util.Locale.ROOT);
+    public static String promptKey(Intent intent) {
+        return (intent == Intent.UNDETERMINED ? Intent.PERSONAL_TRAINING_DECISION : intent).name()
+                .toLowerCase(java.util.Locale.ROOT);
+    }
+
+    public static boolean asksTrainingAdvice(String message) {
+        return TRAINING_PLAN.matcher(message).find() || TRAINING_ADVICE.matcher(message).find();
+    }
+
+    static boolean mentionsOwner(String message) { return OWNER.matcher(message).find(); }
+
+    public SiteChatRoute withSemanticIntent(String message, Intent resolved, boolean needsForecast) {
+        if (resolved == Intent.UNDETERMINED) return this;
+        boolean weather = forecast || resolved == Intent.PERSONAL_TRAINING_DECISION && needsForecast;
+        return new SiteChatRoute(resolved, weather, !weather || ADVICE.matcher(message).find(),
+                visitorHistory, siteFeatures, urgentInjury);
     }
 
     public boolean needsAthleteResultResolution() {

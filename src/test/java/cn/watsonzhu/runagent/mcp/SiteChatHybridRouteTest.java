@@ -1,0 +1,395 @@
+package cn.watsonzhu.runagent.mcp;
+
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import cn.watsonzhu.runagent.controller.PrivateChatController;
+import cn.watsonzhu.runagent.evidence.AdviceContext;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
+import cn.watsonzhu.runagent.marathon.MarathonChat;
+import cn.watsonzhu.runagent.model.running.RunningSummary;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.model.Generation;
+import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.ai.openai.OpenAiChatOptions;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.ApplicationContext;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.reactive.server.WebTestClient;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
+
+@SpringBootTest(properties = {"spring.ai.openai.api-key=synthetic-key", "run-agent.private-chat.enabled=true",
+        "run-agent.private-training.enabled=true", "run-agent.public-api.enabled=true",
+        "run-agent.legacy-api.enabled=false", "run-agent.private-chat.token=" + PrivateTrainingRouteTest.TOKEN})
+class SiteChatHybridRouteTest {
+    @Autowired ApplicationContext context;
+    @MockitoBean ChatModel model;
+    @MockitoBean McpRunningStatistics statistics;
+    @MockitoBean RunningEvidenceService evidence;
+    @MockitoBean MarathonChat marathons;
+
+    @BeforeEach
+    void modelOptions() {
+        when(model.getOptions()).thenReturn(OpenAiChatOptions.builder().model("synthetic-model").build());
+    }
+
+    @Test
+    void annualStatisticsWithAllParametersBypassTheModel() {
+        var today = today();
+        publicSummary(today.withDayOfYear(1), today);
+
+        chat(Map.of("message", "站主今年跑了多少次？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("跑步 8 次", "公开快照"));
+
+        verify(model, never()).call(any(Prompt.class));
+    }
+
+    @Test
+    void understandsAPhrasingThatTheRulesCannotParse() {
+        var today = today();
+        publicSummary(today.withDayOfYear(1), today);
+        classification("YEAR_TO_DATE", "打年头起", false);
+
+        chat(Map.of("message", "打年头起，这个网站的作者一共出门跑了几回？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("跑步 8 次", "公开快照"));
+
+        verify(statistics).publicSummary(today.withDayOfYear(1), today);
+        verifyNoMoreInteractions(statistics);
+        verify(model).call(any(Prompt.class));
+    }
+
+    @Test
+    void resolvesLastYearUsingOnlyThePreviousUserQuestion() {
+        var start = today().minusYears(1).withDayOfYear(1);
+        var end = today().withDayOfYear(1).minusDays(1);
+        publicSummary(start, end);
+        when(model.call(any(Prompt.class))).thenAnswer(call -> {
+            Prompt prompt = call.getArgument(0);
+            assertThat(prompt.getUserMessage().getText()).contains("站主今年跑了多少次", "那去年呢")
+                    .doesNotContain("PRIVATE_STATISTICS_MARKER");
+            return ownerDecision("PREVIOUS_YEAR", "去年", false);
+        });
+
+        chat(Map.of("message", "那去年呢？", "history", List.of(
+                Map.of("role", "user", "content", "站主今年跑了多少次？"),
+                Map.of("role", "assistant", "content", "PRIVATE_STATISTICS_MARKER"))), false)
+                .jsonPath("$.content").value(String.class, content -> assertThat(content)
+                        .contains(start + " 至 " + end, "跑步 8 次"));
+
+        verify(statistics).publicSummary(start, end);
+        verifyNoMoreInteractions(statistics);
+        verify(model).call(any(Prompt.class));
+    }
+
+    @Test
+    void keepsPrivateStatisticsOutOfTheMixedAdviceModelCall() {
+        String question = "站主最近跑量怎么样，照这个水平怎么备赛？";
+        var today = today();
+        var start = today.minusDays(29);
+        when(statistics.summary(start, today)).thenReturn(new McpRunningStatistics.Snapshot<>(
+                new RunningSummary(start, today, 21, 123.45, 45_000), today));
+        when(evidence.collect(question, AdviceContext.NONE)).thenReturn(RunningEvidenceService.Bundle.empty());
+        when(model.call(any(Prompt.class))).thenReturn(ownerDecision("RECENT", "最近", true)).thenAnswer(call -> {
+            Prompt prompt = call.getArgument(0);
+            assertThat(prompt.getSystemMessage().getText()).contains("Initial intent: personal_training_decision");
+            assertThat(prompt.getInstructions()).allSatisfy(message ->
+                    assertThat(message.getText()).doesNotContain("123.45", "跑步 21 次"));
+            return reply("先稳定周跑量，再安排专项训练。");
+        });
+
+        chat(Map.of("message", question), true).jsonPath("$.content").value(String.class, content -> assertThat(content)
+                .contains("站主快照", "跑步 21 次", "123.45 公里", "先稳定周跑量"));
+
+        verify(statistics).summary(start, today);
+        verifyNoMoreInteractions(statistics);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "如何挑选石板路穿的轻量鞋？,GEAR_AND_METRICS,gear_and_metrics",
+            "跑到后半程身体像断电，可以从饮食调整吗？,INJURY_AND_SCIENCE,injury_and_science",
+            "我该怎么分配一周的有氧课和间歇课？,PERSONAL_TRAINING_DECISION,personal_training_decision"
+    })
+    void usesTheResolvedIntentInTheAnswerPrompt(String question, String intent, String promptIntent) {
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"%s","activity":null,"trainingAdvice":false,"forecast":false}
+                """.formatted(intent))).thenAnswer(call -> {
+            Prompt prompt = call.getArgument(0);
+            assertThat(prompt.getSystemMessage().getText()).contains("Initial intent: " + promptIntent);
+            return reply("这里是基于所选意图的建议。");
+        });
+
+        chat(Map.of("message", question), false).jsonPath("$.content").isEqualTo("这里是基于所选意图的建议。");
+
+        verifyNoInteractions(statistics);
+        verify(model, times(2)).call(any(Prompt.class));
+    }
+
+    @Test
+    void rejectsAFutureDateRangeBeforeCallingStatistics() {
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"OWNER_ACTIVITY","trainingAdvice":false,"forecast":false,"activity":{
+                  "subject":"SITE_OWNER","metric":"RUN_COUNT","period":"DATE_RANGE",
+                  "periodText":"2099-01-01 至 2099-01-10","startDate":"2099-01-01","endDate":"2099-01-10"}}
+                """));
+
+        chat(Map.of("message", "站主 2099-01-01 至 2099-01-10 跑了几次？"), false)
+                .jsonPath("$.content").value(String.class, content -> assertThat(content).contains("截至今天"));
+
+        verifyNoInteractions(statistics);
+    }
+
+    @Test
+    void rejectsModelScopeAndAsksForAValidIntervalOnTheOwnerRoute() {
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"OWNER_ACTIVITY","trainingAdvice":false,"forecast":false,"activity":{
+                  "subject":"SITE_OWNER","metric":"RUN_COUNT","period":"PREVIOUS_YEAR","periodText":"去年","scope":"PRIVATE"}}
+                """));
+
+        chat(Map.of("message", "站主的跑步次数，去年有多少？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("补充要查的跑步统计区间"));
+
+        verifyNoInteractions(statistics);
+    }
+
+    @Test
+    void asksForAnIntervalWhenIntentModelIsUnavailable() {
+        when(model.call(any(Prompt.class))).thenThrow(new IllegalStateException("synthetic provider failure"));
+
+        chat(Map.of("message", "站主跑量怎么样？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("补充要查的跑步统计区间"));
+
+        verifyNoInteractions(statistics);
+        verify(model).call(any(Prompt.class));
+    }
+
+    @Test
+    void aFollowUpAboutTheVisitorDoesNotReuseTheSiteOwnerScope() {
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"OWNER_ACTIVITY","trainingAdvice":false,"forecast":false,"activity":{
+                  "subject":"SELF","metric":"RUN_COUNT","period":"PREVIOUS_YEAR","periodText":"去年"}}
+                """));
+
+        chat(Map.of("message", "那么我去年跑了几次？", "history", List.of(
+                Map.of("role", "user", "content", "站主今年跑了多少次？"),
+                Map.of("role", "assistant", "content", "公开快照记录了 8 次。"))), false)
+                .jsonPath("$.content").value(String.class, content -> assertThat(content).contains("没有你的个人跑步记录"));
+
+        verifyNoInteractions(statistics);
+    }
+
+    @Test
+    void aVisitorCanAddressTheOwnerWithoutAskingForTheOwnersStatistics() {
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"OWNER_ACTIVITY","trainingAdvice":false,"forecast":false,"activity":{
+                  "subject":"SELF","metric":"RUN_COUNT","period":"PREVIOUS_YEAR","periodText":"去年"}}
+                """));
+
+        chat(Map.of("message", "我去年跑了几次，站主能帮我看看吗？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("没有你的个人跑步记录"));
+
+        verifyNoInteractions(statistics);
+    }
+
+    @Test
+    void anExplicitPeriodLaterInTheQuestionTakesPrecedenceOverTheRecentDefault() {
+        var yearStart = today().withDayOfYear(1);
+        var previousYear = yearStart.minusYears(1);
+        publicSummary(today().minusDays(29), today());
+        publicSummary(previousYear, yearStart.minusDays(1));
+        classification("PREVIOUS_YEAR", "去年", false);
+
+        chat(Map.of("message", "站主跑步记录里，去年的跑步次数是多少？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains(previousYear + " 至 " + yearStart.minusDays(1)));
+
+        verify(statistics).publicSummary(previousYear, yearStart.minusDays(1));
+        verifyNoMoreInteractions(statistics);
+    }
+
+    @Test
+    void aTopicChangeBlocksAnOlderOwnerReference() {
+        when(model.call(any(Prompt.class))).thenReturn(ownerDecision("PREVIOUS_YEAR", "去年", false))
+                .thenReturn(reply("请明确要查哪位跑者。"));
+
+        chat(Map.of("message", "那去年呢？", "history", List.of(
+                Map.of("role", "user", "content", "站主今年跑了多少次？"),
+                Map.of("role", "assistant", "content", "站主统计。"),
+                Map.of("role", "user", "content", "还有林晓在苏州比赛拿了第几？"),
+                Map.of("role", "assistant", "content", "林晓的赛果。"))), false)
+                .jsonPath("$.content").isEqualTo("请明确要查哪位跑者。");
+
+        verifyNoInteractions(statistics);
+    }
+
+    @Test
+    void rejectsAnInventedPeriodEvenWhenItsQuotedTextAppearsInTheQuestion() {
+        classification("PREVIOUS_YEAR", "跑了多少次", false);
+        var yearStart = today().withDayOfYear(1);
+        publicSummary(yearStart.minusYears(1), yearStart.minusDays(1));
+
+        chat(Map.of("message", "站主的跑步次数，本月跑了多少次？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("补充要查的跑步统计区间"));
+
+        verifyNoInteractions(statistics);
+    }
+
+    @Test
+    void misplacedModelMetricCannotSwitchALocationQuestionToPrivateStatistics() {
+        classification("PREVIOUS_YEAR", "去年", false);
+        var yearStart = today().withDayOfYear(1);
+        publicSummary(yearStart.minusYears(1), yearStart.minusDays(1));
+
+        chat(Map.of("message", "站主在哪些城市跑步？只看去年。"), true).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("跑步地点", "公开快照"));
+
+        verify(statistics).publicSummary(yearStart.minusYears(1), yearStart.minusDays(1));
+        verifyNoMoreInteractions(statistics);
+    }
+
+    @Test
+    void givesTheDedicatedAthleteResolverPriorityOverARaceWidePodium() {
+        String question = "上周青溪马拉松林晓的女子成绩？";
+        when(marathons.query(question, AdviceContext.NONE, false)).thenReturn(Optional.of(raceFacts("赛事总榜")));
+        when(marathons.query(eq(question), eq(AdviceContext.NONE), eq(false), anyList(), anyString()))
+                .thenReturn(Optional.of(raceFacts("林晓第六名")));
+
+        chat(Map.of("message", question), false).jsonPath("$.content").isEqualTo("林晓第六名");
+
+        verify(model, never()).call(any(Prompt.class));
+    }
+
+    @Test
+    void aSemanticallyRoutedRaceQuestionRequiresVerifiedEvidence() {
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"RACE_AND_ATHLETE_INFO","activity":null,"trainingAdvice":false,"forecast":false}
+                """));
+
+        chat(Map.of("message", "那位选手上回第几个冲线？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("可核验赛事资料"));
+
+        verify(model).call(any(Prompt.class));
+        verifyNoInteractions(statistics, evidence);
+    }
+
+    @Test
+    void returnsTheVerifiedStatisticsWhenMixedAdviceFails() {
+        var today = today();
+        publicSummary(today.withDayOfYear(1), today);
+        when(model.call(any(Prompt.class))).thenReturn(ownerDecision("YEAR_TO_DATE", "今年", true))
+                .thenThrow(new IllegalStateException("synthetic advice failure"));
+
+        chat(Map.of("message", "站主今年跑了多少次？接下来该不该增加跑量？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("跑步 8 次", "训练建议暂不可用"));
+
+        verify(statistics).publicSummary(today.withDayOfYear(1), today);
+        verifyNoMoreInteractions(statistics);
+    }
+
+    @Test
+    void explicitLastYearStatisticsAlsoBypassTheModel() {
+        var yearStart = today().withDayOfYear(1);
+        publicSummary(yearStart.minusYears(1), yearStart.minusDays(1));
+
+        chat(Map.of("message", "站主去年跑了多少次？"), false).jsonPath("$.content").value(String.class,
+                content -> assertThat(content).contains(yearStart.minusYears(1) + " 至 " + yearStart.minusDays(1), "跑步 8 次"));
+
+        verify(model, never()).call(any(Prompt.class));
+    }
+
+    @Test
+    void rejectsARollingRangeThatContradictsTheStatedChineseNumber() {
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"OWNER_ACTIVITY","trainingAdvice":false,"forecast":false,"activity":{
+                  "subject":"SITE_OWNER","metric":"RUN_COUNT","period":"LAST_N_DAYS","periodText":"最近两天","days":365}}
+                """));
+
+        chat(Map.of("message", "站主最近两天跑了几次？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("补充要查的跑步统计区间"));
+
+        verifyNoInteractions(statistics);
+    }
+
+    @Test
+    void aTimeLimitedBestCannotBecomeAnAllTimeBest() {
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"OWNER_ACTIVITY","trainingAdvice":false,"forecast":false,"activity":{
+                  "subject":"SITE_OWNER","metric":"PERSONAL_BEST","distanceType":"HALF_MARATHON"}}
+                """));
+
+        chat(Map.of("message", "站主半马去年最好成绩是多少？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("补充要查的跑步统计区间"));
+
+        verifyNoInteractions(statistics);
+    }
+
+    @Test
+    void aFollowUpCannotReuseAnOlderPeriodAfterTheUserChangedIt() {
+        when(model.call(any(Prompt.class))).thenReturn(ownerDecision("YEAR_TO_DATE", "今年", false))
+                .thenReturn(reply("请明确要查哪个区间。"));
+
+        chat(Map.of("message", "那跑量呢？", "history", List.of(
+                Map.of("role", "user", "content", "站主今年跑了多少次？"),
+                Map.of("role", "assistant", "content", "今年统计。"),
+                Map.of("role", "user", "content", "那去年呢？"),
+                Map.of("role", "assistant", "content", "去年统计。"))), false)
+                .jsonPath("$.content").isEqualTo("请明确要查哪个区间。");
+
+        verifyNoInteractions(statistics);
+    }
+
+    private void classification(String period, String phrase, boolean advice) {
+        when(model.call(any(Prompt.class))).thenReturn(ownerDecision(period, phrase, advice));
+    }
+
+    private static ChatResponse ownerDecision(String period, String phrase, boolean advice) {
+        return reply("""
+                {"intent":"OWNER_ACTIVITY","trainingAdvice":%s,"forecast":false,"activity":{
+                  "subject":"SITE_OWNER","metric":"RUN_COUNT","period":"%s","periodText":"%s"}}
+                """.formatted(advice, period, phrase));
+    }
+
+    private static ChatResponse reply(String text) {
+        return new ChatResponse(List.of(new Generation(new AssistantMessage(text))));
+    }
+
+    private static MarathonChat.Reply raceFacts(String content) {
+        return new MarathonChat.Reply(content, "", false, AdviceContext.NONE, "", false, MarathonChat.EvidenceOutcome.SOURCED);
+    }
+
+    private void publicSummary(LocalDate start, LocalDate end) {
+        when(statistics.publicSummary(start, end)).thenReturn(new McpRunningStatistics.Snapshot<>(
+                new RunningSummary(start, end, 8, 40, 14_400), end));
+    }
+
+    private static LocalDate today() {
+        return LocalDate.now(ZoneId.of("Asia/Shanghai"));
+    }
+
+    private WebTestClient.BodyContentSpec chat(Map<String, ?> body, boolean owner) {
+        var controller = context.getAutowireCapableBeanFactory().createBean(PrivateChatController.class);
+        return WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
+                .headers(headers -> { if (owner) headers.setBearerAuth(PrivateTrainingRouteTest.TOKEN); })
+                .bodyValue(body).exchange().expectStatus().isOk().expectBody();
+    }
+}

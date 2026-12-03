@@ -2,6 +2,7 @@ package cn.watsonzhu.runagent.service;
 
 import java.text.Normalizer;
 import java.time.Clock;
+import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.Comparator;
@@ -18,6 +19,10 @@ import cn.watsonzhu.runagent.model.running.RunningSummary;
 import cn.watsonzhu.runagent.model.running.PublicActivityProfile;
 import cn.watsonzhu.runagent.model.running.RunningActivitySummary;
 import cn.watsonzhu.runagent.model.running.DistanceType;
+import cn.watsonzhu.runagent.service.SiteChatIntentRouter.Activity;
+import cn.watsonzhu.runagent.service.SiteChatIntentRouter.Metric;
+import cn.watsonzhu.runagent.service.SiteChatIntentRouter.Period;
+import cn.watsonzhu.runagent.service.SiteChatIntentRouter.Subject;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -28,7 +33,9 @@ public class SiteTrainingChat {
     private static final Pattern QUESTION_PREFIX = Pattern.compile("^(?:请问|想知道|想了解|帮我查(?:一下)?)\\s*");
     private static final Pattern SUBJECT = Pattern.compile("\\s*(?:[，,]\\s*)?(?:站主|博主|(?i:Watson))(?:的)?\\s*");
     private static final Pattern PERIOD = Pattern.compile(
-            "(?:最近|过去|近|这)\\s*(?:([0-9]+)\\s*天|((?:一|1)?个?月)|(?:一|1)?个?(?:星期|周))");
+            "(?<calendar>今年|本年|去年|上年|本月|上月|上个月|上一个月|本周|上周)"
+                    + "|(?:最近|过去|近|这)\\s*(?:(?<days>[0-9]+)\\s*天|(?<month>(?:一|1)?个?月)|(?:一|1)?个?(?:星期|周))");
+    private static final Pattern CLAUSE_END = Pattern.compile("[，,。？！?!；;]");
     private static final Pattern STATISTICS = Pattern.compile(
             "跑步(?:状态|情况|记录)?|跑量|跑了|跑过|跑多少|跑几次|配速|训练(?:状态|情况|量|记录)|跑得(?:怎么样|如何)"
                     + "|长距离|最长|明细|路线|城市|去哪(?:里|儿).{0,4}跑");
@@ -68,7 +75,9 @@ public class SiteTrainingChat {
         boolean startsWithOwner = subject.lookingAt();
         if (startsWithOwner) {
             var best = BEST.matcher(text).region(subject.end(), text.length());
-            if (best.lookingAt()) return Optional.of(personalBest(best.group(1), ownerAuthorized));
+            if (best.lookingAt() && !bestClauseHasPeriod(text.substring(subject.end()))) {
+                return Optional.of(personalBest(distanceType(best.group(1)), best.group(1), ownerAuthorized));
+            }
         }
         var period = PERIOD.matcher(text);
         if (startsWithOwner) period.region(subject.end(), text.length());
@@ -84,26 +93,92 @@ public class SiteTrainingChat {
         int afterDateAndOwner = explicitPeriod ? Math.max(ownerEnd, period.end()) : ownerEnd;
         if (!STATISTICS.matcher(text).region(afterDateAndOwner, text.length()).find()
                 && !PLACE.matcher(text).region(afterDateAndOwner, text.length()).find()) return Optional.empty();
-        if (!explicitPeriod && !UNSCOPED_DETAIL.matcher(text).region(ownerEnd, text.length()).lookingAt()) return Optional.empty();
+        if (!explicitPeriod && (SiteChatIntentRouter.hasExplicitPeriod(text)
+                || !UNSCOPED_DETAIL.matcher(text).region(ownerEnd, text.length()).lookingAt())) return Optional.empty();
         if (!enabled) return Optional.of("目前未开放站主跑步统计查询。");
 
         LocalDate end = LocalDate.now(clock.withZone(CHINA));
         RunningDateRange range;
         try {
-            int days = !explicitPeriod ? 30 : period.group(1) != null ? Integer.parseInt(period.group(1))
-                    : period.group(2) != null ? 30 : 7;
-            range = new RunningDateRange(end.minusDays(days - 1L), end);
+            if (explicitPeriod && period.group("calendar") != null) {
+                range = resolveCalendarRange(SiteChatIntentRouter.calendarPeriod(period.group("calendar")), end);
+            } else {
+                int days = !explicitPeriod ? 30 : period.group("days") != null ? Integer.parseInt(period.group("days"))
+                        : period.group("month") != null ? 30 : 7;
+                range = new RunningDateRange(end.minusDays(days - 1L), end);
+            }
         } catch (NumberFormatException | InvalidRunningQueryException exception) {
             return Optional.of("请选择 1 至 366 天的统计区间。");
         }
 
-        boolean placeRequested = mentionsPlace(text);
+        return Optional.of(renderSummary(range, mentionsPlace(text), TREND.matcher(text).find(),
+                DETAIL.matcher(text).find(), ownerAuthorized));
+    }
+
+    public Optional<String> answer(Activity activity, boolean ownerAuthorized) {
+        if (activity.subject() != Subject.SITE_OWNER || activity.metric() == null) return Optional.empty();
+        if (activity.metric() == Metric.PERSONAL_BEST) {
+            DistanceType type = activity.distanceType();
+            if (type == null) return Optional.empty();
+            String label = switch (type) {
+                case FIVE_K -> "5 公里";
+                case TEN_K -> "10 公里";
+                case HALF_MARATHON -> "半马";
+                case MARATHON -> "全马";
+            };
+            return Optional.of(personalBest(type, label, ownerAuthorized));
+        }
+        if (activity.period() == null) return Optional.empty();
+        if (!enabled) return Optional.of("目前未开放站主跑步统计查询。");
+        LocalDate today = LocalDate.now(clock.withZone(CHINA));
+        RunningDateRange range;
+        try {
+            range = resolveRange(activity, today);
+            if (range.end().isAfter(today)) return Optional.of("请选择截至今天的跑步统计区间。");
+        } catch (DateTimeException | InvalidRunningQueryException invalid) {
+            return Optional.of("请选择 1 至 366 天的统计区间。");
+        }
+        Metric metric = activity.metric();
+        return Optional.of(renderSummary(range, metric == Metric.LOCATION, metric == Metric.TREND,
+                metric == Metric.DETAILS, ownerAuthorized));
+    }
+
+    private static RunningDateRange resolveRange(Activity activity, LocalDate today) {
+        return switch (activity.period()) {
+            case LAST_N_DAYS -> new RunningDateRange(today.minusDays(activity.days() - 1L), today);
+            case DATE_RANGE -> new RunningDateRange(LocalDate.parse(activity.startDate()), LocalDate.parse(activity.endDate()));
+            default -> resolveCalendarRange(activity.period(), today);
+        };
+    }
+
+    private static RunningDateRange resolveCalendarRange(Period period, LocalDate today) {
+        LocalDate yearStart = today.withDayOfYear(1);
+        LocalDate monthStart = today.withDayOfMonth(1);
+        LocalDate weekStart = today.minusDays(today.getDayOfWeek().getValue() - 1L);
+        return switch (period) {
+            case YEAR_TO_DATE -> new RunningDateRange(yearStart, today);
+            case PREVIOUS_YEAR -> new RunningDateRange(yearStart.minusYears(1), yearStart.minusDays(1));
+            case THIS_MONTH -> new RunningDateRange(monthStart, today);
+            case PREVIOUS_MONTH -> new RunningDateRange(monthStart.minusMonths(1), monthStart.minusDays(1));
+            case THIS_WEEK -> new RunningDateRange(weekStart, today);
+            case PREVIOUS_WEEK -> new RunningDateRange(weekStart.minusWeeks(1), weekStart.minusDays(1));
+            case RECENT -> new RunningDateRange(today.minusDays(29), today);
+            case LAST_N_DAYS, DATE_RANGE -> throw new IllegalArgumentException("Missing range parameters");
+        };
+    }
+
+    static boolean bestClauseHasPeriod(String text) {
+        return SiteChatIntentRouter.hasExplicitPeriod(CLAUSE_END.split(text, 2)[0]);
+    }
+
+    private String renderSummary(RunningDateRange range, boolean placeRequested, boolean trend, boolean detail,
+                                 boolean ownerAuthorized) {
         boolean privateScope = ownerAuthorized && !placeRequested;
         Snapshot<RunningSummary> current;
         try {
             current = summary(range.start(), range.end(), privateScope);
         } catch (RunningDataUnavailableException exception) {
-            return Optional.of("暂时无法读取站主的跑步统计，请稍后再试。");
+            return "暂时无法读取站主的跑步统计，请稍后再试。";
         }
         String scope = privateScope ? "站主快照" : "公开快照";
         var output = new StringBuilder(placeRequested ? "### 站主跑步地点\n\n" : "### 站主跑步统计\n\n")
@@ -116,20 +191,18 @@ public class SiteTrainingChat {
         RunningSummary value = current.value();
         if (placeRequested) {
             appendLocations(output, current.activityProfile(), value.runCount());
-            return Optional.of(output.toString());
+            return output.toString();
         }
         if (value.runCount() == 0) {
             output.append("在这段时间内未查到跑步记录。");
         } else {
-                output.append(String.format(Locale.ROOT, "跑步 %d 次，共 %.2f 公里，移动时长 %s。", value.runCount(),
+            output.append(String.format(Locale.ROOT, "跑步 %d 次，共 %.2f 公里，移动时长 %s。", value.runCount(),
                     value.totalDistanceKm(), movingTime(value.totalDurationSeconds())));
             Long pace = value.averagePaceSecondsPerKm();
             if (pace != null) {
                 output.append("汇总平均配速 ").append(minutesAndSeconds(pace)).append("/公里。");
             }
         }
-        boolean trend = TREND.matcher(text).find();
-        boolean detail = DETAIL.matcher(text).find();
         if (trend) {
             if (value.runCount() > 0) {
                 long days = range.end().toEpochDay() - range.start().toEpochDay() + 1;
@@ -150,7 +223,7 @@ public class SiteTrainingChat {
             else if (privateScope && detail) output.append(recentHighlights(range));
             else if (detail) output.append("\n\n当前公开汇总不含区间距离和配速分布。");
         }
-        return Optional.of(output.toString());
+        return output.toString();
     }
 
     private static void appendProfile(StringBuilder output, PublicActivityProfile profile) {
@@ -199,15 +272,18 @@ public class SiteTrainingChat {
         }
     }
 
-    private String personalBest(String project, boolean ownerAuthorized) {
-        if (!enabled) return "目前未开放站主跑步统计查询。";
+    private static DistanceType distanceType(String project) {
         String name = project.toLowerCase(Locale.ROOT).replaceAll("\\s+", "");
-        var type = switch (name) {
+        return switch (name) {
             case "全马", "全程马拉松" -> DistanceType.MARATHON;
             case "半马", "半程马拉松" -> DistanceType.HALF_MARATHON;
             case "10k", "10公里" -> DistanceType.TEN_K;
             default -> DistanceType.FIVE_K;
         };
+    }
+
+    private String personalBest(DistanceType type, String project, boolean ownerAuthorized) {
+        if (!enabled) return "目前未开放站主跑步统计查询。";
         try {
             var result = ownerAuthorized ? statistics.personalBest(type) : statistics.publicPersonalBest(type);
             var best = result.value();

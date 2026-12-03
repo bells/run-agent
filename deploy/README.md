@@ -64,6 +64,12 @@ sudo grep -hF -- '<requestId>' /var/log/run-agent/run-agent.log*
 sudo journalctl -u run-agent-logs.service
 ```
 
+## 站点聊天意图路由
+
+`RUN_AGENT_SITE_CHAT_INTENT_MODEL_ENABLED` 默认是 `true`，设为 `false` 可恢复纯规则的站点首层路由。分类最多等 3 秒，超时或返回无效结构时继续使用规则结果。`runagent.chat.stage.duration` 和 `runagent.chat.degraded` 的 `site_intent_model` 阶段记录分类的耗时和降级次数。
+
+使用支持 DeepSeek `thinking` 参数的网关时，可将 `RUN_AGENT_SITE_CHAT_INTENT_MODEL_DISABLE_THINKING` 设为 `true`。它只影响站点结构化分类，默认是 `false`。
+
 ## 生产指标与任务告警
 
 生产容器将 `MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE=health,prometheus` 放在服务器环境文件中。Actuator 保持绑定 `127.0.0.1:9091`。`monitoring/scrape.py` 以具备宿主机日志和定时任务 journal 读取权限的部署用户运行，绑定 Prometheus 所在 Docker 内部网桥地址。从该网桥抓取的目标如下，端口默认 `19091`。

@@ -55,7 +55,7 @@ import static cn.watsonzhu.runagent.controller.PrivateApiAccess.error;
 public class PrivateChatController {
     static final String REQUEST_ID_HEADER = "X-Request-Id";
     private static final Logger LOGGER = LoggerFactory.getLogger(PrivateChatController.class);
-    private static final Duration TIMEOUT = Duration.ofSeconds(30);
+    static final Duration TIMEOUT = Duration.ofSeconds(30);
     private static final long INTERVAL_NANOS = Duration.ofSeconds(4).toNanos();
     private static final String BOOK_EXCERPT_REJECTED = "这次回答包含过长的原文。可以换个问法，我可以概括相关训练原则。";
     private static final String RACE_ADVICE_UNAVAILABLE = "训练建议暂不可用。";
@@ -134,30 +134,34 @@ public class PrivateChatController {
         this(agent, token, null, false, 40);
     }
 
-    @PostMapping(value = "/api/v1/chat", consumes = "application/json", produces = "application/json")
+    @PostMapping(value = "/api/v1/chat", consumes = "application/json", produces = {"application/json", "text/event-stream"})
     public Mono<ResponseEntity<?>> chat(
-            @RequestHeader(name = HttpHeaders.AUTHORIZATION, required = false) String authorization,
+            @RequestHeader HttpHeaders headers,
             @RequestBody(required = false) Mono<JsonNode> body) {
         String requestId = UUID.randomUUID().toString();
+        String authorization = headers.getFirst(HttpHeaders.AUTHORIZATION);
         boolean anonymous = publicEnabled && authorization == null;
         if (!anonymous && !access.allows(authorization)) {
             return trackRequest("chat", requestId, Mono.just(PrivateApiAccess.unauthorized(requestId)));
         }
         var response = body.flatMap(node -> {
                     var request = PrivateChatRequest.from(node);
-                    return request == null || (!anonymous && !request.history().isEmpty())
-                            ? Mono.just(invalid(requestId))
-                            : execute(requestId, () -> answer(requestId, request, !anonymous));
+                    if (request == null || (!anonymous && !request.history().isEmpty())) return Mono.just(invalid(requestId));
+                    if (ChatStream.requested(headers)) {
+                        return Mono.just(ChatStream.response(requestId, stream -> trackRequest("chat-stream", requestId,
+                                execute(requestId, () -> answer(requestId, request, !anonymous, stream)))));
+                    }
+                    return execute(requestId, () -> answer(requestId, request, !anonymous, null));
                 })
                 .switchIfEmpty(Mono.fromSupplier(() -> invalid(requestId)))
                 .onErrorResume(ServerWebInputException.class, exception -> Mono.just(invalid(requestId)));
         return trackRequest("chat", requestId, response);
     }
 
-    ResponseEntity<?> answer(String requestId, PrivateChatRequest request, boolean ownerAuthorized) {
+    ResponseEntity<?> answer(String requestId, PrivateChatRequest request, boolean ownerAuthorized, ChatStream stream) {
         try (var turn = metrics.start()) {
             try {
-                return answer(requestId, request, ownerAuthorized, turn);
+                return answer(requestId, request, ownerAuthorized, turn, stream);
             } catch (RuntimeException failure) {
                 turn.outcome(Outcome.ERROR);
                 throw failure;
@@ -166,7 +170,7 @@ public class PrivateChatController {
     }
 
     private ResponseEntity<?> answer(String requestId, PrivateChatRequest request, boolean ownerAuthorized,
-                                    SiteChatMetrics.Turn turn) {
+                                    SiteChatMetrics.Turn turn, ChatStream stream) {
         Admission admission = ownerAuthorized ? owner : visitor;
         if (!admission.tryStart()) {
             turn.outcome(Outcome.RATE_LIMITED);
@@ -240,7 +244,13 @@ public class PrivateChatController {
                 turn.outcome(answer.citations().isEmpty() ? Outcome.ANSWERED : Outcome.SOURCED);
                 return success(requestId, withWeatherGuidance(answer.content(), bundle, route), bundle, answer.citations());
             }
-            String content = modelAnswer(request, bundle == null ? "" : bundle.promptContext(), bundle != null, selectedIntent);
+            String modelEvidence = bundle == null ? "" : bundle.promptContext();
+            // The excerpt check is applied to the full response before any book text can leave the server.
+            boolean canStream = stream != null && (bundle == null || bundle.excerpts().isEmpty());
+            String content = canStream
+                    ? metrics.stage(Stage.MODEL, () -> stream.collect(agent.privateChatStream(request.message(), modelEvidence,
+                            request.history(), selectedIntent == null ? rules.intent() : selectedIntent)))
+                    : modelAnswer(request, modelEvidence, bundle != null, selectedIntent);
             if (bundle != null && content != null && !bundle.allowsAnswer(content)) {
                 metrics.degraded(Stage.MODEL);
                 turn.outcome(Outcome.DEGRADED);

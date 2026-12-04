@@ -1,28 +1,124 @@
 package cn.watsonzhu.runagent.controller;
 
+import java.time.Duration;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.*;
+import cn.watsonzhu.runagent.exception.AiRequestException;
 import cn.watsonzhu.runagent.model.CitedBookAnswer;
 import cn.watsonzhu.runagent.mcp.McpRunningStatistics;
 import cn.watsonzhu.runagent.model.running.DistanceType;
 import cn.watsonzhu.runagent.model.running.PersonalBest;
 import cn.watsonzhu.runagent.service.SiteTrainingChat;
 import org.junit.jupiter.api.Test;
+import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.MediaType;
+import org.springframework.http.codec.ServerSentEvent;
+import org.springframework.test.web.reactive.server.FluxExchangeResult;
 import org.springframework.test.web.reactive.server.WebTestClient;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Sinks;
+import reactor.test.StepVerifier;
+import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
 
 class PrivateChatControllerTest {
     private static final String TOKEN = "a".repeat(48);
+    private static final JsonMapper JSON = new JsonMapper();
     private final RunAgentService agent = mock(RunAgentService.class);
     private final WebTestClient client = WebTestClient.bindToController(new PrivateChatController(agent, TOKEN)).build();
+
+    @Test
+    void streamsTextBeforeTheModelCompletesAndReturnsTheCanonicalAnswer() {
+        var model = Sinks.many().unicast().<String>onBackpressureBuffer();
+        when(agent.privateChatStream(eq("hello"), eq(""), eq(List.of()), any())).thenReturn(model.asFlux());
+        model.tryEmitNext("你好\n");
+        var response = stream("hello");
+        String requestId = response.getResponseHeaders().getFirst("X-Request-Id");
+        assertThat(requestId).isNotBlank();
+        StepVerifier.create(response.getResponseBody().filter(event -> event.event() != null))
+                .assertNext(event -> {
+                    assertThat(event.event()).isEqualTo("delta");
+                    assertThat(JSON.readTree(event.data()).path("text").asString()).isEqualTo("你好\n");
+                    model.tryEmitComplete();
+                })
+                .assertNext(event -> {
+                    assertThat(event.event()).isEqualTo("done");
+                    var data = JSON.readTree(event.data());
+                    assertThat(data.path("content").asString()).isEqualTo("你好\n");
+                    assertThat(data.path("requestId").asString()).isEqualTo(requestId);
+                })
+                .expectComplete().verify(Duration.ofSeconds(5));
+    }
+
+    @Test
+    void providerFailureEndsTheStreamWithASafeError() {
+        when(agent.privateChatStream(eq("hello"), eq(""), eq(List.of()), any()))
+                .thenReturn(Flux.concat(Flux.just("草稿"), Flux.error(
+                        new AiRequestException("private provider detail", new IllegalStateException()))));
+        StepVerifier.create(stream("hello").getResponseBody().filter(event -> event.event() != null))
+                .assertNext(event -> assertThat(event.event()).isEqualTo("delta"))
+                .assertNext(event -> {
+                    assertThat(event.event()).isEqualTo("error");
+                    assertThat(JSON.readTree(event.data()).path("status").asInt()).isEqualTo(502);
+                    assertThat(event.data()).contains("AI_SERVICE_ERROR").doesNotContain("private provider detail");
+                })
+                .expectComplete().verify(Duration.ofSeconds(5));
+    }
+
+    @Test
+    void cancelsTheModelSubscriptionWhenTheClientDisconnects() throws InterruptedException {
+        var cancelled = new CountDownLatch(1);
+        when(agent.privateChatStream(eq("hello"), eq(""), eq(List.of()), any()))
+                .thenReturn(Flux.just("草稿").concatWith(Flux.never()).doOnCancel(cancelled::countDown));
+        StepVerifier.create(stream("hello").getResponseBody().filter(event -> event.event() != null))
+                .assertNext(event -> assertThat(event.event()).isEqualTo("delta"))
+                .thenCancel().verify(Duration.ofSeconds(5));
+        assertThat(cancelled.await(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void excerptGuardRunsBeforeAnyBookAnswerCanBeSent() {
+        var evidence = mock(RunningEvidenceService.class);
+        String question = "跑前热身";
+        String excerpt = "跑前热身训练原则".repeat(20);
+        var bundle = new Bundle(Bundle.empty().evidence(), "book evidence", List.of(excerpt));
+        when(evidence.collect(question, AdviceContext.NONE)).thenReturn(bundle);
+        when(agent.privateChat(question, "book evidence")).thenReturn(excerpt);
+        var publicClient = WebTestClient.bindToController(
+                new PrivateChatController(agent, TOKEN, evidence, true, 10)).build();
+
+        var result = publicClient.post().uri("/api/v1/chat").contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.TEXT_EVENT_STREAM)
+                .bodyValue(Map.of("message", question)).exchange()
+                .expectStatus().isOk().returnResult(new ParameterizedTypeReference<ServerSentEvent<String>>() {});
+        StepVerifier.create(result.getResponseBody().filter(event -> event.event() != null))
+                .assertNext(event -> {
+                    assertThat(event.event()).isEqualTo("done");
+                    assertThat(event.data()).contains("包含过长的原文").doesNotContain(excerpt);
+                })
+                .expectComplete().verify(Duration.ofSeconds(5));
+        verify(agent, never()).privateChatStream(any(), any(), any(), any());
+    }
+
+    private FluxExchangeResult<ServerSentEvent<String>> stream(String question) {
+        return client.post().uri("/api/v1/chat").contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.TEXT_EVENT_STREAM, MediaType.APPLICATION_JSON)
+                .headers(headers -> headers.setBearerAuth(TOKEN))
+                .bodyValue(Map.of("message", question)).exchange()
+                .expectStatus().isOk()
+                .expectHeader().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM)
+                .returnResult(new ParameterizedTypeReference<>() {});
+    }
 
     @Test
     void rejectsMissingOrInvalidCredentialsBeforeCallingProvider() {

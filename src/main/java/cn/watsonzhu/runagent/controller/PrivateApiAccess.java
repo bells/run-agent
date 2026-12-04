@@ -5,6 +5,7 @@ import java.security.MessageDigest;
 
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
 final class PrivateApiAccess {
@@ -26,12 +27,12 @@ final class PrivateApiAccess {
     }
 
     static ResponseEntity<?> error(int status, String requestId, String code, String message) {
-        var response = ResponseEntity.status(status).cacheControl(CacheControl.noStore());
+        var response = ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON).cacheControl(CacheControl.noStore());
         if (status == 401) {
             response.header(HttpHeaders.WWW_AUTHENTICATE, "Bearer");
         }
         return response.body(new ApiError(requestId, code, message));
     }
 
-    private record ApiError(String requestId, String code, String message) {}
+    record ApiError(String requestId, String code, String message) {}
 }

@@ -1,0 +1,88 @@
+package cn.watsonzhu.runagent.controller;
+
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
+
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.codec.ServerSentEvent;
+import reactor.core.Disposables;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.FluxSink;
+import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
+
+import static cn.watsonzhu.runagent.controller.PrivateChatController.REQUEST_ID_HEADER;
+import static cn.watsonzhu.runagent.controller.PrivateChatController.TIMEOUT;
+
+final class ChatStream {
+    private static final MediaType UTF8_EVENTS = new MediaType(MediaType.TEXT_EVENT_STREAM, StandardCharsets.UTF_8);
+    private final FluxSink<ServerSentEvent<Object>> sink;
+    private final Sinks.Empty<Void> stopped = Sinks.empty();
+    private final long started = System.nanoTime();
+
+    private ChatStream(FluxSink<ServerSentEvent<Object>> sink) {
+        this.sink = sink;
+    }
+
+    static boolean requested(HttpHeaders headers) {
+        return headers.getAccept().stream().anyMatch(type -> type.equalsTypeAndSubtype(MediaType.TEXT_EVENT_STREAM)
+                && type.getQualityValue() > 0);
+    }
+
+    static ResponseEntity<?> response(String requestId, Function<ChatStream, Mono<ResponseEntity<?>>> operation) {
+        var events = Flux.<ServerSentEvent<Object>>create(sink -> {
+            var stream = new ChatStream(sink);
+            var subscription = Disposables.swap();
+            sink.onDispose(() -> {
+                stream.stopped.tryEmitEmpty();
+                subscription.dispose();
+            });
+            sink.next(ServerSentEvent.builder().comment("connected").build());
+            if (sink.isCancelled()) return;
+            subscription.update(Mono.defer(() -> operation.apply(stream))
+                    .subscribe(result -> {
+                        if (result.getBody() instanceof PrivateApiAccess.ApiError failure) {
+                            emit(sink, "error", new Failure(result.getStatusCode().value(),
+                                    failure.requestId(), failure.code(), failure.message()));
+                        } else {
+                            emit(sink, "done", result.getBody());
+                        }
+                    }, failure -> {
+                        emit(sink, "error", new Failure(500, requestId, "CHAT_FAILED", "Chat is temporarily unavailable."));
+                        sink.complete();
+                    }, sink::complete));
+        });
+        return ResponseEntity.ok().contentType(UTF8_EVENTS)
+                .header(REQUEST_ID_HEADER, requestId)
+                .varyBy(HttpHeaders.ACCEPT)
+                .cacheControl(CacheControl.noStore()).body(events);
+    }
+
+    String collect(Flux<String> chunks) {
+        // Cancel the model even when disconnect is detected synchronously while emitting a chunk.
+        String content = chunks.takeUntilOther(stopped.asMono())
+                .doOnNext(text -> emit(sink, "delta", new Delta(text)))
+                .collect(StringBuilder::new, StringBuilder::append)
+                .map(StringBuilder::toString)
+                .block();
+        if (sink.isCancelled()) throw new CancellationException();
+        return content;
+    }
+
+    void checkBeforeSave() throws TimeoutException {
+        if (sink.isCancelled() || Thread.currentThread().isInterrupted()) throw new CancellationException();
+        if (System.nanoTime() - started >= TIMEOUT.toNanos()) throw new TimeoutException();
+    }
+
+    private static void emit(FluxSink<ServerSentEvent<Object>> sink, String event, Object payload) {
+        sink.next(ServerSentEvent.builder(payload).event(event).build());
+    }
+
+    private record Delta(String text) {}
+    private record Failure(int status, String requestId, String code, String message) {}
+}

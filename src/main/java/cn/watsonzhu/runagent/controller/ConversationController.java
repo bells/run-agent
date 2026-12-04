@@ -3,6 +3,7 @@ package cn.watsonzhu.runagent.controller;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 import cn.watsonzhu.runagent.controller.PrivateChatController.PrivateChatRequest;
@@ -82,10 +83,10 @@ public class ConversationController {
 
     @PostMapping(path = "/{id}/turns", consumes = "application/json")
     public Mono<ResponseEntity<?>> send(@PathVariable String id,
-            @RequestHeader(name = HttpHeaders.AUTHORIZATION, required = false) String authorization,
+            @RequestHeader HttpHeaders headers,
             @RequestBody(required = false) Mono<JsonNode> body) {
         String requestId = UUID.randomUUID().toString();
-        if (!access.allows(authorization)) {
+        if (!access.allows(headers.getFirst(HttpHeaders.AUTHORIZATION))) {
             return trackRequest("conversation-turn", requestId, Mono.just(PrivateApiAccess.unauthorized(requestId)));
         }
         if (!ID.matcher(id).matches()) {
@@ -93,15 +94,19 @@ public class ConversationController {
         }
         var response = body.flatMap(node -> {
                     var request = TurnRequest.parse(node);
-                    return request == null ? Mono.just(invalid(requestId))
-                            : execute(requestId, () -> saveTurn(requestId, id, request));
+                    if (request == null) return Mono.just(invalid(requestId));
+                    if (ChatStream.requested(headers)) {
+                        return Mono.just(ChatStream.response(requestId, stream -> trackRequest("conversation-turn-stream", requestId,
+                                execute(requestId, () -> saveTurn(requestId, id, request, stream)))));
+                    }
+                    return execute(requestId, () -> saveTurn(requestId, id, request, null));
                 })
                 .switchIfEmpty(Mono.fromSupplier(() -> invalid(requestId)))
                 .onErrorResume(ServerWebInputException.class, failure -> Mono.just(invalid(requestId)));
         return trackRequest("conversation-turn", requestId, response);
     }
 
-    private ResponseEntity<?> saveTurn(String requestId, String id, TurnRequest request) {
+    private ResponseEntity<?> saveTurn(String requestId, String id, TurnRequest request, ChatStream stream) throws TimeoutException {
         var replay = store.findTurn(id, request.turnId());
         if (replay != null) return replay(requestId, replay, request);
         if (!writing.tryAcquire()) return error(409, requestId, "CHAT_BUSY", "A conversation is already being answered.");
@@ -114,8 +119,9 @@ public class ConversationController {
                 return error(409, requestId, "CONVERSATION_EXISTS", "This conversation already exists.");
             }
             var chatRequest = new PrivateChatRequest(request.chat().message(), request.chat().context(), store.recent(id));
-            var reply = chat.answer(requestId, chatRequest, true);
+            var reply = chat.answer(requestId, chatRequest, true, stream);
             if (!(reply.getBody() instanceof PrivateChatResponse answer)) return reply;
+            if (stream != null) stream.checkBeforeSave();
             var saved = new Turn(request.turnId(), chatRequest.message(), answer.content(), answer.evidence(), answer.requestId());
             return store.append(id, request.create(), saved, answer.privateAnswer()) ? success(saved) : missing(requestId);
         } finally {

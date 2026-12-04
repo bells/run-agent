@@ -1,7 +1,9 @@
 package cn.watsonzhu.runagent.controller;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.sql.DriverManager;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
@@ -19,7 +21,12 @@ import cn.watsonzhu.runagent.model.running.RunningSummary;
 import cn.watsonzhu.runagent.service.SiteTrainingChat;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.MediaType;
+import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.test.web.reactive.server.WebTestClient;
+import reactor.core.publisher.Flux;
+import reactor.test.StepVerifier;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -32,6 +39,45 @@ class ConversationControllerTest {
     private static final String ID = UUID.randomUUID().toString();
     private final RunAgentService agent = mock(RunAgentService.class);
     @TempDir Path directory;
+
+    @Test
+    void streamCompletesAfterSavingAndReplaysWithTheOriginalRequestId() throws IOException {
+        var mapper = new JsonMapper();
+        var store = new ConversationStore(directory.toString(), mapper);
+        var client = client(store);
+        String turnId = UUID.randomUUID().toString();
+        String body = request(turnId, "你好", true);
+        when(agent.privateChatStream(eq("你好"), eq(""), eq(List.of()), any())).thenReturn(Flux.just("合成", "回答"));
+
+        var saved = sendStream(client, body).filter(event -> "done".equals(event.event())).single().block(Duration.ofSeconds(5));
+        var answer = mapper.readTree(saved.data());
+        assertThat(answer.path("answer").asString()).isEqualTo("合成回答");
+        var stored = store.findTurn(ID, turnId);
+        assertThat(stored.requestId()).isEqualTo(answer.path("requestId").asString());
+
+        StepVerifier.create(sendStream(client, body).filter(event -> event.event() != null))
+                .assertNext(event -> {
+                    assertThat(event.event()).isEqualTo("done");
+                    assertThat(mapper.readTree(event.data())).isEqualTo(answer);
+                })
+                .expectComplete().verify(Duration.ofSeconds(5));
+        verify(agent, times(1)).privateChatStream(eq("你好"), eq(""), eq(List.of()), any());
+    }
+
+    @Test
+    void cancelledStreamDoesNotSaveAnIncompleteTurn() throws IOException, InterruptedException {
+        var store = new ConversationStore(directory.toString(), new JsonMapper());
+        var cancelled = new CountDownLatch(1);
+        String turnId = UUID.randomUUID().toString();
+        when(agent.privateChatStream(eq("你好"), eq(""), eq(List.of()), any()))
+                .thenReturn(Flux.just("草稿").concatWith(Flux.never()).doOnCancel(cancelled::countDown));
+
+        StepVerifier.create(sendStream(client(store), request(turnId, "你好", true)).filter(event -> event.event() != null))
+                .assertNext(event -> assertThat(event.event()).isEqualTo("delta"))
+                .thenCancel().verify(Duration.ofSeconds(5));
+        assertThat(cancelled.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(store.findTurn(ID, turnId)).isNull();
+    }
 
     @Test
     void privateTrainingTurnReplaysButDoesNotEnterModelHistory() throws Exception {
@@ -199,5 +245,13 @@ class ConversationControllerTest {
     private static WebTestClient.ResponseSpec send(WebTestClient client, String body) {
         return client.post().uri(BASE + "/" + ID + "/turns").header("Content-Type", "application/json")
                 .headers(headers -> headers.setBearerAuth(TOKEN)).bodyValue(body).exchange();
+    }
+
+    private static Flux<ServerSentEvent<String>> sendStream(WebTestClient client, String body) {
+        return client.post().uri(BASE + "/" + ID + "/turns").contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.TEXT_EVENT_STREAM).headers(headers -> headers.setBearerAuth(TOKEN))
+                .bodyValue(body).exchange().expectStatus().isOk()
+                .expectHeader().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM)
+                .returnResult(new ParameterizedTypeReference<ServerSentEvent<String>>() {}).getResponseBody();
     }
 }

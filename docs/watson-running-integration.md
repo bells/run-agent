@@ -16,15 +16,27 @@ RunAgent 对话与分析界面        <----->   AI 分析与服务端安全边�
 
 ## 当前状态
 
-RunAgent v0.2 已提供学习用途的未版本化 API：
+站点使用版本化问答和会话接口，开发环境另有未版本化 API。
 
 | API | 协议 | 当前作用 |
 | --- | --- | --- |
+| `POST /api/v1/chat` | JSON 或 UTF-8 SSE | 访客或站主问答，可返回书籍、天气及赛事依据 |
+| `POST /api/v1/conversations/{id}/turns` | JSON 或 UTF-8 SSE | 站主保存轮次，通过 `clientTurnId` 幂等重试 |
 | `POST /api/chat` | JSON | 普通跑步问答，可调用 Running Tool |
 | `GET /api/chat/stream` | UTF-8 SSE | 流式跑步问答，可调用 Running Tool；事件名为 `token` / `error` |
 | `POST /api/intent` | JSON | 把自然语言映射为 `RunningIntent` |
 
-RunAgent 的 Running Tool 只在服务端配置 `RUNNING_DATA_PATH` 后读取生成后的 `activities.json`，当前仍属本地学习阶段。正式前端接入和部署需要单独设计版本化契约。
+### v1 聊天流式契约
+
+两个 POST 路径沿用现有 JSON 请求、身份校验和限额。客户端发送 `Accept: text/event-stream, application/json` 请求 SSE，并按响应 Content-Type 读取。JSON 客户端可继续发送 `Accept: application/json`。
+
+| SSE 事件 | JSON data |
+| --- | --- |
+| `delta` | `{"text":"…"}`，按顺序追加的临时文本 |
+| `done` | 与原 JSON 成功响应相同。普通聊天返回 `{requestId,content,evidence?}`，站主会话返回已保存的轮次 |
+| `error` | `{status,requestId,code,message}`，安全错误及对应的状态码 |
+
+鉴权和请求校验失败仍返回 HTTP JSON 错误。SSE 首个注释刷新响应头，`X-Request-Id` 可用于排查。站主重放以最终轮次中的原始请求 ID 为准。书籍引用、赛事证据和训练统计等需要完整验证的结果可直接发送 `done`。服务端沿用 30 秒执行时限。浏览器取消时关闭连接，丢弃临时文本。站主轮次以成功写入为准，写入后若连接中断，可用同一 `clientTurnId` 重试读取结果。
 
 ## 职责划分
 

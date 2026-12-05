@@ -22,7 +22,7 @@ public final class BookCitationRenderer {
 
     public static Answer render(CitedBookAnswer draft, List<CitationCandidate> candidates) {
         if (draft == null || draft.paragraphs() == null || draft.paragraphs().size() > MAX_PARAGRAPHS) {
-            return new Answer(INSUFFICIENT, INSUFFICIENT, List.of());
+            return new Answer(INSUFFICIENT, INSUFFICIENT, List.of(), false);
         }
         var allowed = new HashMap<String, CitationCandidate>();
         for (int i = 0; i < candidates.size(); i++) allowed.put("E" + (i + 1), candidates.get(i));
@@ -48,7 +48,7 @@ public final class BookCitationRenderer {
             }
             marked.add(text.toString());
         }
-        if (marked.isEmpty()) return new Answer(INSUFFICIENT, INSUFFICIENT, List.of());
+        if (marked.isEmpty()) return new Answer(INSUFFICIENT, INSUFFICIENT, List.of(), false);
 
         String content = String.join("\n\n", marked);
         if (!used.isEmpty()) {
@@ -67,5 +67,9 @@ public final class BookCitationRenderer {
         return label.replaceAll("\\s+", " ").replaceAll("([\\\\\\[\\]_*`<>])", "\\\\$1");
     }
 
-    public record Answer(String content, String plainText, List<Citation> citations) { }
+    public record Answer(String content, String plainText, List<Citation> citations, boolean usable) {
+        public Answer(String content, String plainText, List<Citation> citations) {
+            this(content, plainText, citations, true);
+        }
+    }
 }

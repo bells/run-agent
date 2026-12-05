@@ -171,6 +171,7 @@ public class PrivateChatController {
 
     private ResponseEntity<?> answer(String requestId, PrivateChatRequest request, boolean ownerAuthorized,
                                     SiteChatMetrics.Turn turn, ChatStream stream) {
+        long answerDeadline = System.nanoTime() + TIMEOUT.minusSeconds(1).toNanos();
         Admission admission = ownerAuthorized ? owner : visitor;
         if (!admission.tryStart()) {
             turn.outcome(Outcome.RATE_LIMITED);
@@ -188,22 +189,41 @@ public class PrivateChatController {
                 return success(requestId, SITE_FEATURES, null);
             }
             boolean ruleOwner = rules.intent() == Intent.OWNER_ACTIVITY;
+            if (training != null && !request.history().isEmpty() && (ruleOwner || rules.intent() == Intent.UNDETERMINED)) {
+                var comparison = metrics.stage(Stage.OWNER_STATS,
+                        () -> training.answerComparison(request.message(), request.history(), ownerAuthorized));
+                if (comparison.isPresent()) {
+                    turn.intent(Intent.OWNER_ACTIVITY);
+                    return answerOwner(requestId, request, ownerAuthorized, turn, comparison, null);
+                }
+            }
             var ruleStats = ruleOwner && training != null ? metrics.stage(Stage.OWNER_STATS,
                     () -> training.answer(request.message(), ownerAuthorized)) : Optional.<String>empty();
             boolean useIntentModel = intentRouter != null && intentRouter.enabled()
-                    && (rules.intent() == Intent.UNDETERMINED || ruleOwner && (ruleStats.isEmpty()
+                    && (rules.intent() == Intent.UNDETERMINED || rules.intent() == Intent.RACE_AND_ATHLETE_INFO || ruleOwner && (ruleStats.isEmpty()
                             || SiteChatRoute.asksTrainingAdvice(request.message())));
-            var raceReply = !ruleOwner && marathons != null && !rules.urgentInjury()
+            var followUp = !ruleOwner && !rules.urgentInjury() && marathons != null && !request.history().isEmpty()
+                    ? marathons.preparationFollowUp(request.message(), request.history()) : Optional.<MarathonChat.Reply>empty();
+            var raceReply = followUp.or(() -> !ruleOwner && marathons != null && !rules.urgentInjury()
                     ? metrics.stage(Stage.RACE, () -> rules.needsAthleteResultResolution()
                             ? marathons.query(request.message(), request.context(), ownerAuthorized, request.history(), requestId)
                             : marathons.query(request.message(), request.context(), ownerAuthorized))
-                    : Optional.<MarathonChat.Reply>empty();
+                    : Optional.empty());
             if (raceReply.isPresent()) {
                 var race = raceReply.orElseThrow();
                 turn.race(race.evidenceOutcome());
-                return answerMarathon(requestId, request, race, turn);
+                return answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline);
             }
             Decision semantic = useIntentModel ? intentRouter.resolve(request.message(), request.history()).orElse(null) : null;
+            if (marathons != null && !ruleOwner && semantic != null && semantic.publicRaceNeed() != null) {
+                var resolved = metrics.stage(Stage.RACE, () -> marathons.resolvePublicRace(
+                        semantic.publicRaceNeed(), request.message(), ownerAuthorized, requestId));
+                if (resolved.isPresent()) {
+                    var race = resolved.orElseThrow();
+                    turn.race(race.evidenceOutcome());
+                    return answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline);
+                }
+            }
             boolean semanticSelf = semantic != null && semantic.activity() != null && semantic.activity().subject() == Subject.SELF;
             if (semanticSelf && !ownerAuthorized && ruleStats.isEmpty()) {
                 turn.intent(Intent.OWNER_ACTIVITY);
@@ -234,7 +254,12 @@ public class PrivateChatController {
                 turn.outcome(Outcome.ANSWERED);
                 return success(requestId, INJURY_GUIDANCE, bundle);
             }
-            if (bookTopic != null && bundle != null && evidence.citationsEnabled()) {
+            if (bookTopic != null && bundle != null && bundle.citationCandidates().isEmpty()
+                    && !weatherRequested && bundle.excerpts().isEmpty() && request.message().matches("(?s).*(?:书里|书中|哪本书|哪一章|书上怎么说).*")) {
+                turn.outcome(Outcome.NO_EVIDENCE);
+                return success(requestId, "这次没有足够的书籍依据来支持回答。", bundle);
+            }
+            if (bookTopic != null && bundle != null && evidence.citationsEnabled() && !bundle.citationCandidates().isEmpty()) {
                 var answer = citedAnswer(request, bundle.promptContext(), bundle, selectedIntent);
                 if (!bundle.allowsAnswer(answer.plainText())) {
                     metrics.degraded(Stage.MODEL);
@@ -304,7 +329,7 @@ public class PrivateChatController {
             var intent = Intent.PERSONAL_TRAINING_DECISION;
             var advice = bundle != null && evidence.citationsEnabled() ? citedAnswer(adviceRequest, modelEvidence, bundle, intent)
                     : uncited(modelAnswer(adviceRequest, modelEvidence, true, intent));
-            if (advice.plainText() != null && !advice.plainText().isBlank()
+            if (advice.usable() && advice.plainText() != null && !advice.plainText().isBlank()
                     && (bundle == null || bundle.allowsAnswer(advice.plainText()))) return advice;
         } catch (AiRequestException failure) {
             // A failed advice call must not discard the independently retrieved statistics.
@@ -367,7 +392,8 @@ public class PrivateChatController {
     }
 
     private ResponseEntity<?> answerMarathon(String requestId, PrivateChatRequest request, MarathonChat.Reply race,
-                                             SiteChatMetrics.Turn turn) {
+                                             SiteChatMetrics.Turn turn, boolean ownerAuthorized, long deadline) {
+        if (race.preparation() != null) return answerRacePreparation(requestId, request, race, ownerAuthorized, turn, deadline);
         if (race.narrativeRequested()) return answerMarathonNarrative(requestId, request, race);
         Bundle bundle = evidence != null && (race.adviceRequested() || race.weatherContext().city() != null)
                 ? collectEvidence(race.adviceRequested() ? request.message() : null, race.weatherContext())
@@ -387,6 +413,52 @@ public class PrivateChatController {
             return success(requestId, content + "\n\n" + advice.content(), bundle, advice.citations());
         }
         return success(requestId, content, bundle);
+    }
+
+    private ResponseEntity<?> answerRacePreparation(String requestId, PrivateChatRequest request, MarathonChat.Reply race,
+                                                     boolean owner, SiteChatMetrics.Turn turn, long deadline) {
+        var plan = race.preparation();
+        var notice = Mono.fromCallable(() -> marathons.preparationNotice(plan, owner, requestId))
+                .subscribeOn(Schedulers.boundedElastic())
+                .timeout(timeLeft(deadline - Duration.ofSeconds(8).toNanos()),
+                        Mono.fromSupplier(() -> new MarathonChat.Reply("本次未及时取得赛事公告，请核对组委会最新通知。",
+                                "", false, AdviceContext.NONE, "", false, MarathonChat.EvidenceOutcome.DEGRADED)));
+        String topic = plan.bookQuery(request.message());
+        var trainingEvidence = Mono.fromCallable(() -> evidence == null ? Bundle.empty()
+                        : collectEvidence(topic, race.weatherContext()))
+                .subscribeOn(Schedulers.boundedElastic());
+        var sources = Mono.zip(notice, trainingEvidence).block();
+        var update = sources.getT1();
+        var bundle = sources.getT2();
+        turn.race(update.evidenceOutcome());
+        turn.bundle(bundle);
+        String facts = race.content() + "\n\n" + update.content() + "\n\n" + race.weatherSummary(bundle.evidence().weather());
+        String context = race.modelContext() + "\nPublic race notice lookup:\n" + update.content()
+                + "\n" + bundle.promptContext() + """
+
+                Use the verified notice and the daily forecast to explain practical implications.
+                Answer the preparation question in two short parts, before the event and on race day.
+                The server displays the source links, times and daily measurements. Do not invent operational details,
+                humidity, warnings, start-hour temperatures, personal history or citations. Give conditional guidance
+                where a source is missing. A book excerpt is optional for general preparation advice.
+                """;
+        // The plan already resolves the race. Prior assistant text may refer to another edition or contain statistics.
+        var scoped = new PrivateChatRequest(request.message(), request.context(), List.of());
+        var advice = Mono.fromCallable(() -> marathonAdvice(scoped, context, bundle, race))
+                .subscribeOn(Schedulers.boundedElastic()).timeout(timeLeft(deadline))
+                .onErrorResume(TimeoutException.class, timeout -> {
+                    metrics.degraded(Stage.MODEL);
+                    return Mono.just(uncited(RACE_ADVICE_UNAVAILABLE));
+                }).block();
+        if (advice.content().equals(RACE_ADVICE_UNAVAILABLE)) {
+            turn.outcome(Outcome.PARTIAL);
+            return success(requestId, facts + "\n\n" + plan.fallbackAdvice(bundle.evidence().weather()), bundle);
+        }
+        return success(requestId, facts + "\n\n" + advice.content(), bundle, advice.citations());
+    }
+
+    private static Duration timeLeft(long deadline) {
+        return Duration.ofNanos(Math.max(1L, deadline - System.nanoTime()));
     }
 
     private ResponseEntity<?> answerMarathonNarrative(String requestId, PrivateChatRequest request,
@@ -415,10 +487,10 @@ public class PrivateChatController {
     private BookCitationRenderer.Answer marathonAdvice(PrivateChatRequest request, String modelEvidence, Bundle bundle,
             MarathonChat.Reply race) {
         try {
-            boolean cited = bundle != null && evidence.citationsEnabled();
+            boolean cited = bundle != null && !bundle.citationCandidates().isEmpty() && evidence.citationsEnabled();
             var answer = cited ? citedAnswer(request, modelEvidence, bundle) : uncited(modelAnswer(request, modelEvidence, true));
             String text = answer.plainText();
-            if (text != null && !text.isBlank() && race.allowsAdvice(text)
+            if (answer.usable() && text != null && !text.isBlank() && race.allowsAdvice(text)
                     && (bundle == null || bundle.allowsAnswer(text))) return answer;
         } catch (AiRequestException exception) {
             // The model outcome does not affect independent race and forecast evidence already collected.

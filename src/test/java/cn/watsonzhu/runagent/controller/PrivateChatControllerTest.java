@@ -268,14 +268,12 @@ class PrivateChatControllerTest {
     }
 
     @Test
-    void validatesReferencesEvenWhenCitationsAreEnabledButThereAreNoSources() {
+    void reportsMissingSourcesWithoutAskingTheModelToSupplyBookClaims() {
         var evidenceService = mock(RunningEvidenceService.class);
         when(evidenceService.citationsEnabled()).thenReturn(true);
         var empty = new Evidence(new Knowledge(EvidenceStatus.NO_MATCH, List.of()), Bundle.empty().evidence().weather());
         when(evidenceService.collectForChat(eq("书里怎么说？"), any()))
                 .thenReturn(new Bundle(empty, "Knowledge status: NO_MATCH"));
-        when(agent.privateChatWithBookCitations(eq("书里怎么说？"), anyString(), anyList()))
-                .thenReturn(new CitedBookAnswer(List.of(new CitedBookAnswer.Paragraph("假引用", List.of("E1")))));
         var citedClient = WebTestClient.bindToController(
                 new PrivateChatController(agent, TOKEN, evidenceService, true, 10)).build();
 
@@ -283,6 +281,7 @@ class PrivateChatControllerTest {
                 .bodyValue("{\"message\":\"书里怎么说？\"}").exchange().expectStatus().isOk().expectBody()
                 .jsonPath("$.content").isEqualTo("这次没有足够的书籍依据来支持回答。")
                 .jsonPath("$.evidence.knowledge.citations").doesNotExist();
+        verifyNoInteractions(agent);
     }
 
     @Test

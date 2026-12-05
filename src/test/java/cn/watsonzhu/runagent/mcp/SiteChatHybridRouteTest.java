@@ -55,6 +55,32 @@ class SiteChatHybridRouteTest {
     }
 
     @Test
+    void comparesFreshPublicSnapshotsBeforeTheModelSeesTheConversation() {
+        var today = today();
+        publicSummary(today.withDayOfYear(1), today);
+        publicSummary(today.minusYears(1).withDayOfYear(1), today.minusYears(1));
+        chat(Map.of("message", "和去年比呢", "history", List.of(
+                Map.of("role", "user", "content", "今年站主已经跑了多少次"),
+                Map.of("role", "assistant", "content", "跑了999次"))), false).jsonPath("$.content")
+                .value(String.class, reply -> assertThat(reply).contains("去年同期", "跑步 8 次").doesNotContain("999"));
+        verifyNoInteractions(marathons);
+        verify(model, never()).call(any(Prompt.class));
+    }
+
+    @Test
+    void semanticLineupRequestsReachThePublicRaceLookup() {
+        String message = "上马这次都有哪些大咖要来？";
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"RACE_AND_ATHLETE_INFO","activity":null,"trainingAdvice":false,"forecast":false,"publicRaceNeed":"LINEUP"}
+                """));
+        when(marathons.resolvePublicRace(eq(cn.watsonzhu.runagent.service.SiteChatIntentRouter.PublicRaceNeed.LINEUP),
+                eq(message), eq(false), anyString())).thenReturn(Optional.of(new MarathonChat.Reply(
+                        "来自本届参赛名单", "", false, AdviceContext.NONE, "", false, MarathonChat.EvidenceOutcome.SOURCED)));
+        chat(Map.of("message", message), false).jsonPath("$.content").isEqualTo("来自本届参赛名单");
+        verifyNoInteractions(statistics, evidence);
+    }
+
+    @Test
     void annualStatisticsWithAllParametersBypassTheModel() {
         var today = today();
         publicSummary(today.withDayOfYear(1), today);

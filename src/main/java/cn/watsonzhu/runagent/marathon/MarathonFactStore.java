@@ -82,7 +82,7 @@ final class MarathonFactStore implements AutoCloseable {
     private void write(Query query, List<Supported> evidence) {
         long now = clock.millis();
         Duration ttl = switch (query.kind()) {
-            case ATHLETE, LINEUP -> Duration.ofHours(6);
+            case BRIEFING, ATHLETE, LINEUP -> Duration.ofHours(6);
             case ATHLETE_RESULT -> Duration.ofDays(2);
             case REGISTRATION, COURSE, SCHEDULE -> Duration.ofDays(7);
         };

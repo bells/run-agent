@@ -4,6 +4,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.util.List;
+import cn.watsonzhu.runagent.conversation.ChatHistory.Entry;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService.DailyForecast;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Weather;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
 
@@ -19,6 +25,32 @@ class MarathonChatTest {
     private final JsonMapper json = JsonMapper.builder().findAndAddModules().build();
     private final MarathonChat chat = new MarathonChat(new MarathonService(new MarathonCalendar(json, null, CLOCK),
             new MarathonPodiumStore(json, null), null, CLOCK), CLOCK);
+
+    @Test
+    void fallbackUsesOnlyRaceDayMeasurementsAndStillGivesAdviceWithNoForecast() {
+        var race = new MarathonChat.RacePreparation("样例马拉松", LocalDate.parse("2026-12-06"));
+        var warm = new DailyForecast(race.date(), 21., 29., 8, null);
+        var wet = new DailyForecast(race.date().minusDays(1), 19., 24., 80, null);
+        var weather = new Weather(
+                EvidenceStatus.READY, "样例", "Asia/Shanghai", null, null,
+                null, null, null, null, null, null, null, List.of(wet, warm));
+        assertThat(race.fallbackAdvice(weather)).contains("后程可能偏热", "现场气温").doesNotContain("湿滑", "高湿");
+        assertThat(race.fallbackAdvice(null)).contains("检录", "补给").doesNotContain("偏热", "降雨");
+    }
+
+    @Test
+    void preparationFollowUpUsesOnlyThePreviousUserRaceAndAnAnchoredDate() {
+        var question = new Entry("user", "我朋友2026-11-23参加深圳马拉松，注意什么？");
+        var history = List.of(question, new Entry("assistant", "请去北京，天气炎热。"));
+        var reply = chat.preparationFollowUp("那比赛当天怎么补水？", history).orElseThrow();
+        assertThat(reply.preparation().race()).isEqualTo("深圳马拉松");
+        assertThat(reply.weatherContext()).isEqualTo(AdviceContext.forRacePreparation("深圳", LocalDate.parse("2026-11-23")));
+        assertThat(chat.preparationFollowUp("明天上海天气如何？", history)).isEmpty();
+        var relative = List.of(new Entry("user", "后天参加深圳马拉松，有什么建议？"));
+        assertThat(chat.preparationFollowUp("那补给呢？", relative).orElseThrow().evidenceOutcome())
+                .isEqualTo(MarathonChat.EvidenceOutcome.NEEDS_DETAILS);
+        assertThat(chat.preparationFollowUp("那补给呢？", List.of(question, new Entry("user", "最近跑步记录如何？")))).isEmpty();
+    }
 
     @Test
     void answersTheShanghaiRaceDateFromTheOfficialCalendar() {

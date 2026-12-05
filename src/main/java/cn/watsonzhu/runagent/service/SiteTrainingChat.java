@@ -6,11 +6,13 @@ import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
+import cn.watsonzhu.runagent.conversation.ChatHistory;
 import cn.watsonzhu.runagent.exception.InvalidRunningQueryException;
 import cn.watsonzhu.runagent.exception.RunningDataUnavailableException;
 import cn.watsonzhu.runagent.mcp.McpRunningStatistics;
@@ -67,6 +69,25 @@ public class SiteTrainingChat {
 
     static boolean mentionsPlace(String message) {
         return PLACE.matcher(message).find();
+    }
+
+    public Optional<String> answerComparison(String message, List<ChatHistory.Entry> history, boolean ownerAuthorized) {
+        return SiteTrainingComparison.match(message, history).map(comparison -> {
+            if (!enabled) return "目前未开放站主跑步统计查询。";
+            var current = resolveCalendarRange(comparison.currentPeriod(), LocalDate.now(clock.withZone(CHINA)));
+            var previous = comparison.previousRange(current);
+            var first = comparisonSnapshot(current, ownerAuthorized);
+            var second = comparisonSnapshot(previous, ownerAuthorized);
+            return comparison.render(current, first, previous, second, ownerAuthorized);
+        });
+    }
+
+    private Optional<Snapshot<RunningSummary>> comparisonSnapshot(RunningDateRange range, boolean owner) {
+        try {
+            return Optional.of(summary(range.start(), range.end(), owner));
+        } catch (RunningDataUnavailableException unavailable) {
+            return Optional.empty();
+        }
     }
 
     public Optional<String> answer(String message, boolean ownerAuthorized) {
@@ -346,7 +367,7 @@ public class SiteTrainingChat {
                 : seconds / 3600 + ":" + String.format(Locale.ROOT, "%02d:%02d", seconds / 60 % 60, seconds % 60);
     }
 
-    private static String minutesAndSeconds(long seconds) {
+    static String minutesAndSeconds(long seconds) {
         return String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60);
     }
 }

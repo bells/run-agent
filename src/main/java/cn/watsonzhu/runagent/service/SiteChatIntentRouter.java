@@ -121,6 +121,7 @@ public class SiteChatIntentRouter {
 
     private static boolean valid(Decision decision, String message, List<String> previous) {
         if (decision.intent() == null) return false;
+        if (decision.publicRaceNeed() != null && decision.intent() != decision.publicRaceNeed().intent) return false;
         Activity activity = decision.activity();
         if (decision.intent() != Intent.OWNER_ACTIVITY) return activity == null && !decision.trainingAdvice();
         String latest = normalize(message);
@@ -150,7 +151,7 @@ public class SiteChatIntentRouter {
         if (!location) return decision;
         var locationQuery = new Activity(activity.subject(), Metric.LOCATION, activity.period(), activity.periodText(),
                 activity.days(), activity.startDate(), activity.endDate(), null);
-        return new Decision(decision.intent(), locationQuery, decision.trainingAdvice(), decision.forecast());
+        return new Decision(decision.intent(), locationQuery, decision.trainingAdvice(), decision.forecast(), null);
     }
 
     private static String previousSubject(List<String> previous) {
@@ -255,5 +256,12 @@ public class SiteChatIntentRouter {
     public enum Period { YEAR_TO_DATE, PREVIOUS_YEAR, THIS_MONTH, PREVIOUS_MONTH, THIS_WEEK, PREVIOUS_WEEK, LAST_N_DAYS, DATE_RANGE, RECENT }
     public record Activity(Subject subject, Metric metric, Period period, String periodText, Integer days,
                            String startDate, String endDate, DistanceType distanceType) {}
-    public record Decision(Intent intent, Activity activity, boolean trainingAdvice, boolean forecast) {}
+    public enum PublicRaceNeed {
+        LINEUP(Intent.RACE_AND_ATHLETE_INFO), RACE_WEEK_PREPARATION(Intent.PERSONAL_TRAINING_DECISION);
+        private final Intent intent;
+        PublicRaceNeed(Intent intent) { this.intent = intent; }
+    }
+
+    public record Decision(Intent intent, Activity activity, boolean trainingAdvice, boolean forecast,
+                           PublicRaceNeed publicRaceNeed) {}
 }

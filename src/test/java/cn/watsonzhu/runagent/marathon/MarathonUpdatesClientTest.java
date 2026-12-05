@@ -3,7 +3,10 @@ package cn.watsonzhu.runagent.marathon;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -34,6 +37,86 @@ import static org.assertj.core.api.Assertions.*;
 class MarathonUpdatesClientTest {
     private static final Query QUERY = new Query(Kind.REGISTRATION, "上海马拉松", 2026,
             null, null, null, List.of(), List.of("race.example.org"));
+
+    @Test
+    void verifiedOrganizerTimeChangeSurvivesExtractionFailureWithoutAcceptingAnotherEdition() {
+        var day = java.time.LocalDate.parse("2026-12-06");
+        var query = new Query(Kind.BRIEFING, "青溪马拉松", 2026, day.minusDays(7), day, null, List.of(), List.of());
+        var http = WebClient.builder().exchangeFunction(request -> Mono.just(ClientResponse.create(HttpStatus.OK)
+                .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .body("""
+                        {"results":[{"title":"2026青溪马拉松公告","url":"https://news.example/current","published_date":"2026-12-04",
+                        "content":"经组委会研究决定，将2026青溪马拉松起跑时间由原定7:20调整至6:40。"},
+                        {"title":"2025青溪马拉松公告","url":"https://news.example/old","published_date":"2025-12-04",
+                        "content":"经组委会研究决定，将2025青溪马拉松起跑时间由原定7:20调整至6:10。"}]}
+                        """).build())).build();
+        ChatModel unavailable = prompt -> { throw new IllegalStateException("unavailable"); };
+        var client = new MarathonUpdatesClient("test-key", unavailable, ObservationRegistry.NOOP, http, false);
+        var clock = Clock.fixed(Instant.parse("2026-12-04T08:00:00Z"), ZoneOffset.UTC);
+        assertThat(new MarathonUpdates(clock, 1, 1, client::lookup).answer(query, false))
+                .contains("媒体转述组委会", "6:40", "https://news.example/current").doesNotContain("6:10", "/old");
+    }
+
+    @Test
+    void retainsDatedOfficialEntryTablesAcrossGroupsWhenModelExtractionFails() {
+        var query = new Query(Kind.LINEUP, "样例马拉松", 2026, null, null, null,
+                List.of("Example Marathon"), List.of("race.example.org"));
+        var http = WebClient.builder().exchangeFunction(request -> Mono.just(ClientResponse.create(HttpStatus.OK)
+                .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .body("""
+                        {"results":[{"title":"Example Marathon race preview","url":"https://race.example.org/2026/preview",
+                        "content":"Leading entries Women Ada North (KEN) 2:19:09 Men Jin Yang (CHN) 2:08:01 News report: Guest Star (USA) 2:12:00"},
+                        {"title":"Example Marathon","url":"https://race.example.org/2025/preview","published_date":"2026-12-03",
+                        "content":"Leading entries Women Lia West (KEN) 2:19:32"}]}
+                        """).build())).build();
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        ChatModel unavailable = prompt -> {
+            attempts.incrementAndGet();
+            throw new IllegalStateException("model unavailable");
+        };
+        var client = new MarathonUpdatesClient("test-key", unavailable, ObservationRegistry.NOOP, http, false);
+        var clock = Clock.fixed(Instant.parse("2026-12-04T08:00:00Z"), ZoneOffset.UTC);
+        assertThat(new MarathonUpdates(clock, 1, 1, client::lookup).answer(query, false))
+                .contains("女子参赛名单", "Ada North", "男子参赛名单", "Jin Yang", "名单成绩 2:08:01")
+                .doesNotContain("Guest Star", "Lia West", "/2025/");
+        assertThat(attempts).hasValue(1);
+    }
+
+    @Test
+    void citesEntrantsFromBilingualPreviewsAndRejectsGuestsOldEditionsAndTruncatedEvidence() {
+        var race = new Query(Kind.LINEUP, "上海马拉松", 2026, null, null, null,
+                List.of("上马", "Shanghai Marathon"), List.of("race.example.org"));
+        var search = WebClient.builder().exchangeFunction(request -> Mono.just(ClientResponse.create(HttpStatus.OK)
+                .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .body("""
+                        {"results":[
+                          {"title":"Shanghai Marathon race preview","url":"https://news.example/preview","published_date":"2026-12-03",
+                           "content":"The elite field includes Nara Vale, Kira Lane and Ada Tarn. Ema Gale will attend as a guest."},
+                          {"title":"2026上海马拉松","url":"https://race.example.org/list",
+                           "content":"本届参赛名单包括林向川、何清远。特邀周北辰担任鸣枪嘉宾。去年宋云川确认参赛。"},
+                          {"title":"2025 Shanghai Marathon","url":"https://news.example/old","published_date":"2026-12-03",
+                           "content":"Tara Snow will compete on Sunday."}
+                        ]}
+                        """).build())).build();
+        ChatModel model = prompt -> new ChatResponse(List.of(new Generation(new AssistantMessage("""
+                {"findings":[
+                  {"source":0,"fact":"REPORTED","value":"Kira Lane","quote":"The elite field includes Nara Vale, Kira Lane and Ada Tarn."},
+                  {"source":0,"fact":"REPORTED","value":"Ema Gale","quote":"Ema Gale will attend as a guest."},
+                  {"source":1,"fact":"CONFIRMED","value":"何清远","quote":"本届参赛名单包括林向川、何清远。"},
+                  {"source":1,"fact":"INVITED","value":"周北辰","quote":"特邀周北辰"},
+                  {"source":1,"fact":"CONFIRMED","value":"宋云川","quote":"宋云川确认参赛"},
+                  {"source":2,"fact":"REPORTED","value":"Tara Snow","quote":"Tara Snow will compete on Sunday."}
+                ]}
+                """))));
+        var client = new MarathonUpdatesClient("test-key", model, ObservationRegistry.NOOP, search, false);
+        var clock = Clock.fixed(Instant.parse("2026-12-04T08:00:00Z"), ZoneOffset.UTC);
+        var updates = new MarathonUpdates(clock, 1, 1, client::lookup);
+
+        assertThat(updates.answer(race, false)).contains("媒体报道** · Kira Lane", "https://news.example/preview",
+                "官方确认** · 何清远", "https://race.example.org/list")
+                .doesNotContain("Ema Gale", "周北辰", "宋云川", "Tara Snow", "/old");
+        assertThat(race.searchText()).contains("上海马拉松", "2026", "Shanghai Marathon", "elite");
+    }
 
     @Test
     void onlySendsBoundedSearchEvidenceToTheExtractorAndRetainsServiceUrls() {

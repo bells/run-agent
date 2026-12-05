@@ -140,6 +140,18 @@ final class MarathonAnswerText {
         if (forecast == null) return "暂未取得所问时段的天气预报。";
         return switch (forecast.status()) {
             case READY -> {
+                if (!forecast.dailyForecasts().isEmpty()) {
+                    var days = new StringBuilder(forecast.city()).append("逐日预报（").append(forecast.timezone()).append("）");
+                    for (var day : forecast.dailyForecasts()) {
+                        days.append("\n- ").append(day.date());
+                        if (!day.hasMeasurements()) days.append(" · 暂无预报数据");
+                        appendWeather(days, "最低气温", day.minTemperatureC(), " °C");
+                        appendWeather(days, "最高气温", day.maxTemperatureC(), " °C");
+                        appendWeather(days, "最高降水概率", day.maxPrecipitationProbability(), "%");
+                        appendWeather(days, "最大风速", day.maxWindKph(), " km/h");
+                    }
+                    yield days.toString();
+                }
                 var answer = new StringBuilder(forecast.city()).append(" ").append(forecast.validAt())
                         .append("（").append(forecast.timezone()).append("）天气预报");
                 appendWeather(answer, "气温", forecast.temperatureC(), " °C");

@@ -57,7 +57,9 @@ final class MarathonUpdatesClient {
             or infer it from any totals. Keep qualifiers such as 约 or 超过. Never substitute capacity for applications.
             LINEUP facts: INVITED for invitations, CONFIRMED for an explicitly confirmed entry or a confirmed
             start list, REPORTED for a sourced report of participation. Use value for the exact name of one
-            athlete per finding. Bare guest appearances, rumors, and withdrawals are not participation.
+            athlete per finding. Read Chinese or English race previews, including lists headed "Leading entries".
+            For a list quote include its field/entry marker and the name. Distinguish both men and women where available.
+            Bare guest appearances, rumors, and withdrawals are not participation.
             ATHLETE facts: use PLAN, the exact race name, and the race date as YYYY-MM-DD. The quote must
             contain the named runner, race, and race date, and describe the runner's participation plan.
             ATHLETE_RESULT facts: use the exact race name, date as YYYY-MM-DD and one fact per requested field.
@@ -67,9 +69,12 @@ final class MarathonUpdatesClient {
             The quote must identify the requested athlete and bind the result to the exact race date and event.
             For RANK, GUN_TIME or NET_TIME the contiguous quote may include a race report's dateline as well
             as the sentence describing the result. Do not confuse predictions or past editions with results.
+            BRIEFING facts: use RACE_NOTICE for actionable official notices or reporting that quotes the organizer.
+            Keep the complete operational change in one exact quote (up to 180 characters), including any old and new
+            time and who issued it. Never treat a press conference, a previous edition or speculation as race-day advice.
             COURSE facts: use COURSE_NOTE with a short excerpt describing the requested race edition's course.
             SCHEDULE facts: use RACE_DATE, START_TIME, REG_OPEN, or REG_DEADLINE.
-            Use YYYY-MM-DD for dates and local HH:MM for the gun time. Return only explicitly published dates or times.
+            Use YYYY-MM-DD for dates and local HH:MM for the gun time. Return only explicitly published dates or times. When a notice changes a start time, use the new time.
             Omit fields that do not apply. Do not generate URLs or a prose answer.
             """;
 
@@ -104,24 +109,42 @@ final class MarathonUpdatesClient {
         if (apiKey.isEmpty()) throw new IllegalStateException("Marathon updates search is not configured");
         List<Source> sources = metrics.stage(Stage.RACE_SEARCH, () -> search(query));
         if (sources.isEmpty()) return new Lookup(sources, List.of());
+        var roster = sources.stream().flatMap(source -> MarathonEntryList.read(query, source).stream())
+                .map(MarathonEntryList.Entry::name).distinct().limit(24).toList();
         String excerpts = IntStream.range(0, sources.size()).mapToObj(index -> {
             var source = sources.get(index);
-            return index + " | " + source.title() + "\n" + source.text();
+            String passage = roster.isEmpty() ? source.text() : clip(source.text(), 800);
+            return index + " | " + source.title() + "\n" + passage;
         }).collect(Collectors.joining("\n\n"));
         String scope = query.searchText();
         if (query.from() != null && query.to() != null) scope += "\nDate range: " + query.from() + " to " + query.to();
+        if (!roster.isEmpty()) scope += "\nAlready verified official entries: " + String.join(", ", roster)
+                + ". Return at most four additional entrants supported by the excerpts. Omit duplicates and translations of listed entries.";
+        if (query.kind() == Kind.BRIEFING) scope += "\nReturn at most four distinct actionable notices. Prefer the organizer's latest"
+                + " change and its effect on the runner. Omit duplicate reports of the same change.";
+        int outputLimit = !roster.isEmpty() || query.kind() == Kind.BRIEFING ? 900 : 2200;
         String input = "Query type: " + query.kind() + "\nScoped query: " + scope + "\n\nSearch excerpts:\n" + excerpts;
-        var extraction = metrics.stage(Stage.RACE_EXTRACT, () -> Mono.fromCallable(() -> extract(input))
-                .subscribeOn(Schedulers.boundedElastic()).block(EXTRACT_TIMEOUT));
-        if (extraction == null || extraction.findings() == null) {
-            throw new IllegalStateException("Marathon updates extraction returned no response");
+        try {
+            var extraction = metrics.stage(Stage.RACE_EXTRACT, () -> Mono.fromCallable(() -> extract(input, outputLimit))
+                    .subscribeOn(Schedulers.boundedElastic()).block(EXTRACT_TIMEOUT));
+            if (extraction == null || extraction.findings() == null) {
+                throw new IllegalStateException("Marathon updates extraction returned no response");
+            }
+            return new Lookup(sources, extraction.findings());
+        } catch (RuntimeException failure) {
+            boolean hasStartChange = query.kind() == Kind.BRIEFING
+                    && sources.stream().anyMatch(source -> !MarathonUpdates.startChanges(source).isEmpty());
+            if (roster.isEmpty() && !hasStartChange) {
+                throw failure;
+            }
+            metrics.degraded(Stage.RACE_EXTRACT);
+            return new Lookup(sources, List.of());
         }
-        return new Lookup(sources, extraction.findings());
     }
 
     private List<Source> search(Query query) {
         var body = Map.of(
-                "query", query.searchText(), "topic", query.kind() == Kind.ATHLETE_RESULT ? "news" : "general",
+                "query", query.searchText(), "topic", query.kind() == Kind.ATHLETE_RESULT || query.kind() == Kind.BRIEFING ? "news" : "general",
                 "search_depth", "advanced",
                 "chunks_per_source", 2, "max_results", MAX_RESULTS, "include_answer", false,
                 "include_raw_content", false);
@@ -147,10 +170,10 @@ final class MarathonUpdatesClient {
         return List.copyOf(sources.values());
     }
 
-    private Extraction extract(String input) {
+    private Extraction extract(String input, int outputLimit) {
         if (!modelPermit.tryAcquire()) throw new IllegalStateException("Marathon updates extractor is busy");
         try {
-            var options = OpenAiChatOptions.builder().maxTokens(2200);
+            var options = OpenAiChatOptions.builder().maxTokens(outputLimit);
             if (disableThinking) options.extraBody(Map.of("thinking", Map.of("type", "disabled")));
             var result = extractor.prompt().messages(new SystemMessage(PROMPT), new UserMessage(input))
                     .advisors(advisors -> advisors.param(ChatClientAttributes.TOOL_CALLING_ADVISOR_AUTO_REGISTER.getKey(), false))

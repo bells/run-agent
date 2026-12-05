@@ -1,6 +1,7 @@
 package cn.watsonzhu.runagent.evidence;
 
 import java.time.Duration;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -142,17 +143,30 @@ public class RunningEvidenceService {
 
     public record CitationCandidate(String chunkId, Source source) { }
 
+    public record DailyForecast(LocalDate date, Double minTemperatureC, Double maxTemperatureC,
+                                Integer maxPrecipitationProbability, Double maxWindKph) {
+        public boolean hasMeasurements() {
+            return minTemperatureC != null || maxTemperatureC != null || maxPrecipitationProbability != null
+                    || maxWindKph != null;
+        }
+    }
+
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Weather(EvidenceStatus status, String city, String timezone, String validAt,
                           String observedAt, Double temperatureC, Double apparentTemperatureC,
                           Integer precipitationProbability, Double windKph, Integer europeanAqi,
                           @com.fasterxml.jackson.annotation.JsonIgnore Double gustKph,
-                          @com.fasterxml.jackson.annotation.JsonIgnore Integer weatherCode) {
+                          @com.fasterxml.jackson.annotation.JsonIgnore Integer weatherCode,
+                          @com.fasterxml.jackson.annotation.JsonIgnore List<DailyForecast> dailyForecasts) {
+        public Weather {
+            dailyForecasts = dailyForecasts == null ? List.of() : List.copyOf(dailyForecasts);
+        }
+
         public Weather(EvidenceStatus status, String city, String timezone, String validAt,
                        String observedAt, Double temperatureC, Double apparentTemperatureC,
                        Integer precipitationProbability, Double windKph, Integer europeanAqi) {
             this(status, city, timezone, validAt, observedAt, temperatureC, apparentTemperatureC,
-                    precipitationProbability, windKph, europeanAqi, null, null);
+                    precipitationProbability, windKph, europeanAqi, null, null, List.of());
         }
 
         public boolean hasAdverseConditions() {
@@ -167,6 +181,10 @@ public class RunningEvidenceService {
         }
 
         private String sessionGuidance() {
+            if (!dailyForecasts.isEmpty()) {
+                return "Daily city forecasts only. Use measurements for their stated local date. A daily range or "
+                        + "maximum is not a race-start measurement. State when a requested day has no measurements.";
+            }
             if (hasAdverseConditions()) {
                 return "Conservative session guidance: recommend rescheduling outdoor running or indoor aerobic work. "
                         + "Explain the applicable measured weather risk and keep the indoor option practical.";

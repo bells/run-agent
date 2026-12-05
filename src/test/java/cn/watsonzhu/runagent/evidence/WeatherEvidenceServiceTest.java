@@ -1,6 +1,7 @@
 package cn.watsonzhu.runagent.evidence;
 
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.Clock;
@@ -55,6 +56,62 @@ class WeatherEvidenceServiceTest {
         verify(forecast).call(argThat(payload -> payload.contains("31.2")
                 && payload.contains("121.5") && payload.contains("Asia/Shanghai")
                 && !payload.contains("上海")), any());
+    }
+
+    @Test
+    void racePreparationUsesOnlyTheTwoLocalDatesWithDailyMeasurements() {
+        var weather = raceForecast("深圳市", """
+                {"daily":[{"time":"2026-12-04","temperature_2m_max":38},
+                {"time":"2026-12-05","temperature_2m_min":17,"temperature_2m_max":25},
+                {"time":"2026-12-06","precipitation_probability_max":70,"wind_speed_10m_max":24}]}
+                """, LocalDate.parse("2026-12-06"));
+        assertThat(weather.status()).isEqualTo(RunningEvidenceService.EvidenceStatus.READY);
+        assertThat(weather.dailyForecasts()).hasSize(2);
+        assertThat(weather.dailyForecasts().getFirst().date()).isEqualTo(LocalDate.parse("2026-12-05"));
+        assertThat(weather.dailyForecasts().getFirst().maxTemperatureC()).isEqualTo(25);
+        assertThat(weather.dailyForecasts().getLast().maxPrecipitationProbability()).isEqualTo(70);
+        assertThat(weather.dailyForecasts().getLast().minTemperatureC()).isNull();
+        assertThat(new JsonMapper().writeValueAsString(weather)).doesNotContain("dailyForecasts", "maxTemperatureC");
+    }
+
+    @Test
+    void racePreparationRetainsTheOneAvailableDayAndFlagsTheMissingDate() {
+        var weather = raceForecast("深圳", """
+                {"daily":{"time":["2026-12-06"],"temperature_2m_max":[24.5]}}
+                """, LocalDate.parse("2026-12-06"));
+        assertThat(weather.status()).isEqualTo(RunningEvidenceService.EvidenceStatus.READY);
+        assertThat(weather.dailyForecasts().getFirst().hasMeasurements()).isFalse();
+        assertThat(weather.dailyForecasts().getLast().maxTemperatureC()).isEqualTo(24.5);
+    }
+
+    @Test
+    void racePreparationRejectsMismatchedCityAndOutOfRangeDates() {
+        String daily = """
+                {"daily":[{"time":"2026-12-06","temperature_2m_max":23}]}
+                """;
+        assertThat(raceForecast("深圳村", daily, LocalDate.parse("2026-12-06")).status())
+                .isEqualTo(RunningEvidenceService.EvidenceStatus.NO_MATCH);
+        assertThat(raceForecast("深圳", daily, LocalDate.parse("2026-12-13")).status())
+                .isEqualTo(RunningEvidenceService.EvidenceStatus.NO_MATCH);
+    }
+
+    private static RunningEvidenceService.Weather raceForecast(String place, String daily, LocalDate date) {
+        @SuppressWarnings("unchecked")
+        ObjectProvider<McpCatalog> beans = mock(ObjectProvider.class);
+        McpCatalog catalog = mock(McpCatalog.class);
+        when(beans.getIfAvailable()).thenReturn(catalog);
+        ToolCallback search = mock(ToolCallback.class);
+        ToolCallback forecast = mock(ToolCallback.class);
+        when(catalog.findTool("weather", "openmeteo_search_locations")).thenReturn(Optional.of(search));
+        when(catalog.findTool("weather", "openmeteo_get_forecast")).thenReturn(Optional.of(forecast));
+        when(search.call(any(), any())).thenReturn("""
+                {"results":[{"name":"%s","latitude":22.5,"longitude":114,"timezone":"Asia/Shanghai"}]}
+                """.formatted(place));
+        when(forecast.call(argThat(payload -> payload.contains("daily_variables") && payload.contains("forecast_days")
+                && !payload.contains("hourly_variables")), any())).thenReturn(daily);
+        return new WeatherEvidenceService(beans, new JsonMapper(),
+                Clock.fixed(Instant.parse("2026-12-03T17:00:00Z"), ZoneOffset.UTC))
+                .read(AdviceContext.forRacePreparation("深圳", date));
     }
 
     @Test

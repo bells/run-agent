@@ -1,5 +1,6 @@
 package cn.watsonzhu.runagent.evidence;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeParseException;
@@ -8,7 +9,8 @@ import java.util.regex.Pattern;
 
 import tools.jackson.databind.JsonNode;
 
-public record AdviceContext(String city, LocalDateTime runningAt, String goal, RelativeTime relativeTime) {
+public record AdviceContext(String city, LocalDateTime runningAt, String goal, RelativeTime relativeTime,
+                            LocalDate raceDate) {
     public static final AdviceContext NONE = new AdviceContext(null, null);
     private static final Set<String> FIELDS = Set.of("city", "runningAt", "goal");
     private static final String DAY = "今天|今晚|今早|明天|明晚|明早|后天|现在|当前";
@@ -35,6 +37,14 @@ public record AdviceContext(String city, LocalDateTime runningAt, String goal, R
 
     public AdviceContext(String city, LocalDateTime runningAt, String goal) {
         this(city, runningAt, goal, null);
+    }
+
+    public AdviceContext(String city, LocalDateTime runningAt, String goal, RelativeTime relativeTime) {
+        this(city, runningAt, goal, relativeTime, null);
+    }
+
+    public static AdviceContext forRacePreparation(String city, LocalDate raceDate) {
+        return new AdviceContext(city, null, null, null, java.util.Objects.requireNonNull(raceDate));
     }
 
     public static AdviceContext parse(JsonNode node) {

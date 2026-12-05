@@ -18,6 +18,7 @@ import cn.watsonzhu.runagent.controller.PrivateChatController;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
+import cn.watsonzhu.runagent.model.CitedBookAnswer;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
@@ -45,6 +46,58 @@ class MarathonUpdatesHttpTest {
     private final RunAgentService agent = mock(RunAgentService.class);
     private final RunningEvidenceService evidence = mock(RunningEvidenceService.class);
     private final MarathonService calendar = mock(MarathonService.class);
+
+    @Test
+    void invalidBookReferencesKeepTheRaceWeekChecklistAndIndependentEvidence() {
+        var clock = Clock.fixed(Instant.parse("2026-12-04T07:00:00Z"), ZoneOffset.UTC);
+        String question = "后天参加深圳马拉松，赛前要注意什么？";
+        var source = new RunningEvidenceService.Source("合成跑步书", "赛前");
+        var candidate = new RunningEvidenceService.CitationCandidate("current-chunk", source);
+        when(evidence.citationsEnabled()).thenReturn(true);
+        when(evidence.collectForChat(anyString(), eq(AdviceContext.forRacePreparation("深圳", LocalDate.parse("2026-12-06")))))
+                .thenReturn(new RunningEvidenceService.Bundle(RunningEvidenceService.Bundle.empty().evidence(),
+                        "[E1] 合成资料", List.of("合成资料"), List.of(candidate)));
+        when(agent.privateChatWithBookCitations(eq(question), anyString(), anyList())).thenReturn(
+                new CitedBookAnswer(List.of(new CitedBookAnswer.Paragraph("伪造的归因", List.of("E9")))));
+        post(null, clock, Map.of("message", question)).expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value(String.class, content -> assertThat(content)
+                        .contains("深圳马拉松", "检录", "比赛日").doesNotContain("书籍依据", "伪造的归因"));
+    }
+
+    @Test
+    void raceWeekAnswerUsesScopedNoticeAndLocalForecastEvenWithoutBookMatches() {
+        var clock = Clock.fixed(Instant.parse("2026-12-04T07:00:00Z"), ZoneOffset.UTC);
+        LocalDate day = LocalDate.parse("2026-12-06");
+        String question = "我朋友后天要参加深圳马拉松，明后天要注意什么";
+        String notice = "组委会公告：运动员检录入口调整至东门。";
+        var updates = new MarathonUpdates(clock, 1, 1, query -> {
+            assertThat(query.kind()).isEqualTo(Kind.BRIEFING);
+            assertThat(query.searchText()).contains("深圳马拉松", "2026年12月6日", "公告").doesNotContain("我朋友");
+            return new Lookup(List.of(new Source("2026深圳马拉松组委会公告", URI.create("https://news.example/notice"),
+                    day.minusDays(2), notice)), List.of(new Finding(0, Fact.RACE_NOTICE, null, null, null, notice)));
+        });
+        var weather = new RunningEvidenceService.Weather(RunningEvidenceService.EvidenceStatus.READY, "深圳", "Asia/Shanghai",
+                null, null, null, null, null, null, null, null, null, List.of(
+                    new RunningEvidenceService.DailyForecast(day.minusDays(1), 18.0, 26.0, 10, null),
+                    new RunningEvidenceService.DailyForecast(day, 20.0, 28.0, null, null)));
+        when(evidence.citationsEnabled()).thenReturn(true);
+        when(evidence.collectForChat(contains("补水"), eq(AdviceContext.forRacePreparation("深圳", day))))
+                .thenReturn(new RunningEvidenceService.Bundle(new RunningEvidenceService.Evidence(
+                        new RunningEvidenceService.Knowledge(RunningEvidenceService.EvidenceStatus.NO_MATCH, List.of()),
+                        weather), "Weather status: READY. Daily maximum 28 C."));
+        when(agent.privateChat(eq(question), anyString())).thenAnswer(invocation -> {
+            String input = invocation.getArgument(1);
+            assertThat(input).contains("检录入口调整至东门", "Daily maximum 28 C", "2026-12-06");
+            return "赛前一天确认路线。比赛日预留到场时间，随体感调整配速。";
+        });
+        post(updates, clock, Map.of("message", question, "history", List.of(
+                Map.of("role", "user", "content", "站主今年跑了多少次？"),
+                Map.of("role", "assistant", "content", "上一轮统计不应用于朋友的备赛建议")))).expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value(String.class, reply -> assertThat(reply)
+                        .contains("https://news.example/notice", "检录入口调整至东门", "2026-12-05", "最高气温 28", "随体感调整配速")
+                        .doesNotContain("书籍依据", "湿度", "null"))
+                .jsonPath("$.evidence.knowledge.status").isEqualTo("NO_MATCH");
+    }
 
     @Test
     void recordsSourcedAndMissingRaceAnswersAsDifferentBusinessOutcomes() {

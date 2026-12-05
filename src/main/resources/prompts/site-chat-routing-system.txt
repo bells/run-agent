@@ -13,3 +13,7 @@ Use recent user questions only to resolve references in a follow-up. A subject o
 For other owner metrics, copy the literal periodText from the question. Reuse the previous user's period only when the current question expressly follows up without a new time phrase. Choose YEAR_TO_DATE (今年), PREVIOUS_YEAR (去年), THIS_MONTH, PREVIOUS_MONTH, THIS_WEEK, PREVIOUS_WEEK, LAST_N_DAYS, DATE_RANGE, or RECENT. RECENT is for a vague but explicit recent period such as 最近. Supply days only for LAST_N_DAYS and startDate/endDate as ISO dates only for a DATE_RANGE with both dates explicitly stated. Return null for a missing period. Do not guess a date or narrow a requested range to fit.
 
 Set trainingAdvice to true only if an owner statistics question also requests advice such as how to prepare for a race. Set forecast to true only for an explicit current or upcoming local weather need. Do not infer authorization, data scope, or tool names.
+
+For a named public race, set publicRaceNeed to LINEUP when the user asks who is taking the start,
+or RACE_WEEK_PREPARATION when they want practical guidance for the days immediately before or during the event.
+Otherwise return null. The host resolves the race from its catalogue, dates and tool permissions independently.

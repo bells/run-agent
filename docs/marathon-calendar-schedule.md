@@ -25,7 +25,7 @@ job="$HOME/.local/share/run-agent/marathon-calendar-sync-job"
 test -f "$job/deploy/marathon-calendar-sync.py" || echo "任务目录尚未安装"
 install -d -m 700 "$HOME/.config/run-agent" "$HOME/.config/systemd/user"
 install -m 600 "$job/deploy/marathon-calendar-sync.env.example" "$HOME/.config/run-agent/marathon-calendar-sync.env"
-# The unit runs the script in Python's isolated mode and writes no bytecode cache, so the checkout stays as exported.
+# The unit runs the script with -I -B: isolated mode, and no bytecode cache, so the checkout stays as exported.
 install -m 644 "$job/deploy/marathon-calendar-sync.service" "$job/deploy/marathon-calendar-sync.timer" \
   "$HOME/.config/systemd/user/"
 ```
@@ -42,9 +42,8 @@ systemd-analyze --user verify "$HOME/.config/systemd/user/marathon-calendar-sync
   "$HOME/.config/systemd/user/marathon-calendar-sync.timer"
 
 systemd-run --user --wait --pipe --collect \
-  --property="Environment=PYTHONDONTWRITEBYTECODE=1" \
   --property="EnvironmentFile=$HOME/.config/run-agent/marathon-calendar-sync.env" \
-  /usr/bin/python3 -I "$job/deploy/marathon-calendar-sync.py" --dry-run
+  /usr/bin/python3 -I -B "$job/deploy/marathon-calendar-sync.py" --dry-run
 systemctl --user start marathon-calendar-sync.service
 journalctl --user -u marathon-calendar-sync.service -n 30 --no-pager
 
@@ -73,9 +72,8 @@ curl -s http://127.0.0.1:9091/actuator/prometheus | grep '^runagent_marathon_cal
 systemctl --user disable --now marathon-calendar-sync.timer
 systemctl --user stop marathon-calendar-sync.service
 systemd-run --user --wait --pipe --collect \
-  --property="Environment=PYTHONDONTWRITEBYTECODE=1" \
   --property="EnvironmentFile=$HOME/.config/run-agent/marathon-calendar-sync.env" \
-  /usr/bin/python3 -I "$job/deploy/marathon-calendar-sync.py" --rollback
+  /usr/bin/python3 -I -B "$job/deploy/marathon-calendar-sync.py" --rollback
 ```
 
 停用后应用继续读取最后一次发布的快照，年龄会重新开始增长。

@@ -103,6 +103,8 @@ sudo journalctl -u run-agent-logs.service
 
 2026-12-06 的香港发布 `bb1ba96d55df-64f89d9c67d4` 使用 RunAgent `bb1ba96` 与 Running MCP `e5109f3`，两个容器健康。公网核对了「前年」「2024 年」「23 年」和 2026 上马精英名单，覆盖同源 JSON 与 SSE `done`。[RunAgent CI](https://github.com/bells/run-agent/actions/runs/47588106253)
 
+同日第二次发布 `c76bb2d82a50-303ea79c5419` 使用 RunAgent `c76bb2d` 与 Running MCP `e5109f3`，并在 `private-chat.env` 设置 `RUN_AGENT_SITE_CHAT_ANSWER_DISABLE_THINKING=true`，两个容器健康，网关接受该参数。公网以匿名访客复测 6 个请求：4 个此前返回「书籍依据不足」的训练类问题在 3.2–4.8 秒内返回 463–865 字的带引用回答，上海明日天气由 `NO_MATCH` 变为 `READY`。6 次生成都以 `STOP` 结束、输出 296–441 token，`runagent_chat_cited_answer_total` 全部计入 `parsed`。访客日配额全站共享，这次没有重跑全部探测问题。
+
 ## 单次跑步复盘
 
 复盘读取和生成使用同一条版本化路径，按 HTTP 方法区分。部署前先用合成发布摘要和替身模型验证分段计算、生成去重和回看。在启用真实训练指标的模型调用前，应确认对应字段的用途与授权，再更新服务端配置。

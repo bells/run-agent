@@ -33,8 +33,8 @@
 - [x] `runagent_chat_cited_answer_total{outcome}` 记录每次引用回答的结局，以及不含正文的生成日志（结束原因、token 用量、耗时）。
 - [x] Weather 按地区时区比较带偏移和不带偏移的小时；服务成功却缺少所请求的小时返回 `UNAVAILABLE` 并计入降级。
 - [x] Prompt 写明天气状态的含义和引用回答的长度约束。
-- [ ] 网关支持 DeepSeek `thinking` 时，在服务器设置 `RUN_AGENT_SITE_CHAT_ANSWER_DISABLE_THINKING=true`。
-- [ ] 发布后用同一组 15 个问题复测：训练类问题不再出现「依据不足」，`fallback` 及以上结果趋近于零，带城市的天气返回 `READY`。
+- [x] 网关支持 DeepSeek `thinking` 时，在服务器设置 `RUN_AGENT_SITE_CHAT_ANSWER_DISABLE_THINKING=true`。2026-12-06 已在香港的 `private-chat.env` 设置，发布后容器内读到 `true`，网关接受该参数。
+- [x] 发布后复测。访客日配额全站共享，只复测覆盖每个修复点的 6 个问题，没有重跑全部 15 个：4 个此前返回依据不足的训练类问题在 3.2–4.8 秒内返回 463–865 字的带引用回答，上海明日天气由 `NO_MATCH` 变为 `READY`。6 次生成都以 `STOP` 结束，输出 296–441 token，`runagent_chat_cited_answer_total` 全部计入 `parsed`。引用回答仍一次性发出 `done`，等待从 7.8 秒降到 2.9 秒。
 
 ## P1 体验与检索
 

@@ -124,7 +124,8 @@ public final class MarathonChat {
                     + "|(?:参赛|抽签|直通|报名|竞赛)(?:总?名额|规模)|(?:赛事|全马|半马)规模"
                     + "|(?:参赛|起跑)(?:总?人数|有?多少人|几人)|(?:多少|几)人(?:参加|参赛|起跑)|中签率|抽签概率");
     private static final Pattern ELITE_LINEUP = Pattern.compile(
-            "精英(?:选手|跑者|名单|阵容)|(?:国内|国际|国外)?名将|特邀(?:选手|名单|阵容)|参赛阵容|(?:哪些|哪几位)(?:精英|高手|选手)|谁(?:会|将)?(?:参赛|出战)");
+            "精英(?:选手|运动员|跑者|名单|阵容)|(?:国内|国际|国外)?名将|特邀(?:选手|运动员|名单|阵容)"
+                    + "|参赛阵容|(?:哪些|哪几位)(?:精英|高手|选手)|谁(?:会|将)?(?:参赛|出战)");
     private static final String QUERY_PREFIX = "(?:(?:请问|帮我查(?:一下)?|查一下|想知道)\\s*)?";
     private static final Pattern NAMED_EVENT = Pattern.compile("^" + QUERY_PREFIX
             + "(?:(?:今年|去年|明年|本届|" + YEAR_TEXT + "年?)\\s*)?(" + MarathonUpdates.EVENT_NAME + ")");
@@ -536,6 +537,9 @@ public final class MarathonChat {
                 .filter(candidate -> candidate.name().equals(race)).findFirst().orElse(null);
         Integer edition = year(text, today);
         String distance = distance(text);
+        if (edition == null && kind == MarathonUpdates.Kind.LINEUP && text.contains("今天")) {
+            edition = today.getYear();
+        }
         if (edition == null && series != null) {
             edition = marathons.calendar(null, null, distance, 1, race, false, false).events().stream()
                     .findFirst().map(entry -> entry.event().year()).orElse(today.getYear());

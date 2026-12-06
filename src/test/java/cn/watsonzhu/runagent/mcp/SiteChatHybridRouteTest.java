@@ -91,6 +91,48 @@ class SiteChatHybridRouteTest {
         verify(model, never()).call(any(Prompt.class));
     }
 
+    @ParameterizedTest
+    @CsvSource({"2024年站主跑了多少公里,2024", "站主2023年跑了多少公里,2023", "2022年站主跑了多少公里,2022",
+            "23年站主跑了多少公里,2023", "站主22年跑了多少公里,2022",
+            "前年站主跑了多少公里,-2"})
+    void queriesTheRequestedHistoricalYearWithoutModelToolSelection(String question, int year) {
+        int requested = year < 0 ? today().getYear() + year : year;
+        var start = LocalDate.of(requested, 1, 1);
+        var end = LocalDate.of(requested, 12, 31);
+        publicSummary(start, end);
+
+        chat(Map.of("message", question), false).jsonPath("$.content").value(String.class,
+                content -> assertThat(content).contains(start + " 至 " + end, "40.00 公里", "公开快照"));
+        verify(statistics).publicSummary(start, end);
+        verifyNoMoreInteractions(statistics);
+        verify(model, never()).call(any(Prompt.class));
+    }
+
+    @Test
+    void checksTheExplicitYearInAFollowUpAgainstTheLatestMessage() {
+        var start = LocalDate.of(2023, 1, 1);
+        var end = LocalDate.of(2023, 12, 31);
+        publicSummary(start, end);
+        classification("CALENDAR_YEAR", "2023年", false);
+
+        chat(Map.of("message", "2023年呢？", "history", List.of(
+                Map.of("role", "user", "content", "2024年站主跑了多少公里"),
+                Map.of("role", "assistant", "content", "跑了 999 公里。"))), false)
+                .jsonPath("$.content").value(String.class, content -> assertThat(content)
+                        .contains(start + " 至 " + end, "40.00 公里").doesNotContain("999"));
+        verify(statistics).publicSummary(start, end);
+        verifyNoMoreInteractions(statistics);
+    }
+
+    @Test
+    void rejectsTheModelMappingTheYearBeforeLastToLastYear() {
+        classification("PREVIOUS_YEAR", "前年", false);
+        chat(Map.of("message", "跑步次数方面，站主前年有几次？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("请补充"));
+        verify(model).call(any(Prompt.class));
+        verifyNoInteractions(statistics);
+    }
+
     @Test
     void understandsAPhrasingThatTheRulesCannotParse() {
         var today = today();

@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.regex.Pattern;
@@ -29,6 +30,7 @@ import static cn.watsonzhu.runagent.marathon.MarathonChat.EvidenceOutcome.*;
 
 final class MarathonUpdates {
     static final ZoneId CHINA = ZoneId.of("Asia/Shanghai");
+    static final String WORLD_ATHLETICS = "worldathletics.org";
     static final String EVENT_NAME = "[\\p{IsHan}·]{2,24}(?:马拉松|半马|全马)";
     private static final int MAX_CACHE_ENTRIES = 256;
     private static final Duration POSITIVE_TTL = Duration.ofMinutes(30);
@@ -593,7 +595,7 @@ final class MarathonUpdates {
                         .distinct().limit(3).collect(Collectors.joining("、")))
                 .collect(Collectors.joining("\n"));
         if (!rosterNames.isEmpty()) {
-            String entries = MarathonEntryList.render(evidence);
+            String entries = "赛前公布的主要参赛名单\n\n" + MarathonEntryList.render(evidence);
             result = result.isEmpty() ? entries : entries + "\n\n其他公开报道\n\n" + result;
         }
         String note = "";
@@ -740,19 +742,34 @@ final class MarathonUpdates {
                         + (requested.contains(Fact.RANK) ? " 夺冠 成绩" : "");
             }
             if (kind == Kind.BRIEFING) dateOrEdition = to.format(DateTimeFormatter.ofPattern("uuuu年M月d日"));
-            if (kind == Kind.LINEUP) {
-                terms += aliases.stream().filter(alias -> alias.matches("[A-Za-z][A-Za-z .'-]+"))
-                        .findFirst().map(alias -> " " + alias + " elite field preview").orElse("");
+            if (kind == Kind.LINEUP && worldAthleticsLineupSearch().isEmpty()) {
+                terms += englishName().map(name -> " " + name + " elite field preview").orElse("");
             }
             return subject + " " + dateOrEdition + (project == null ? "" : " " + project) + " " + terms;
+        }
+
+        Optional<String> worldAthleticsLineupSearch() {
+            if (kind != Kind.LINEUP || project != null || !officialHosts.contains(WORLD_ATHLETICS)) {
+                return Optional.empty();
+            }
+            return englishName().map(name -> year + " " + name + " elite field preview leading entries");
+        }
+
+        private Optional<String> englishName() {
+            return Stream.concat(aliases.stream(), Stream.of(subject))
+                    .filter(name -> name.matches("[A-Za-z][A-Za-z .'-]+")).findFirst();
         }
     }
 
     record Source(String title, URI url, LocalDate publishedAt, String text) {
         boolean official(List<String> officialHosts) {
             String host = url.getHost().toLowerCase(Locale.ROOT);
-            return host.endsWith(".gov.cn") || host.equals("worldathletics.org") || host.equals("www.worldathletics.org")
+            return host.endsWith(".gov.cn") || worldAthletics()
                     || officialHosts.stream().anyMatch(officialHost -> host.equals(officialHost) || host.endsWith("." + officialHost));
+        }
+
+        boolean worldAthletics() {
+            return WORLD_ATHLETICS.equalsIgnoreCase(url.getHost()) || ("www." + WORLD_ATHLETICS).equalsIgnoreCase(url.getHost());
         }
 
         String citation() {

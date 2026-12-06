@@ -10,13 +10,19 @@ import static cn.watsonzhu.runagent.marathon.MarathonUpdates.*;
 /** Leading entries tables in World Athletics previews have a group, a name, a federation and a mark. */
 final class MarathonEntryList {
     private static final Pattern HEADER = Pattern.compile("(?i)\\bleading entries\\b\\s*[:|]?\\s*");
-    private static final Pattern GROUP = Pattern.compile("(Women|Men)\\s+", Pattern.CASE_INSENSITIVE);
+    private static final Pattern GROUP = Pattern.compile("(?:\\*{1,2})?(Women|Men)(?:\\*{1,2})?\\s+",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern ROW = Pattern.compile("([\\p{L}.’'\\-]+(?: [\\p{L}.’'\\-]+){1,6})"
             + " \\(([A-Z]{3})\\) (\\d:[0-5]\\d:[0-5]\\d|debut)\\b");
 
     private MarathonEntryList() {}
 
     record Entry(String group, String name, String federation, String mark, String quote) {}
+
+    static String section(String text) {
+        var heading = HEADER.matcher(text);
+        return heading.find() ? text.substring(heading.start()) : "";
+    }
 
     static String render(List<Supported> evidence) {
         return List.of("女子", "男子").stream().map(group -> {

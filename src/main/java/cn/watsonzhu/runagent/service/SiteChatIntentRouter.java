@@ -36,19 +36,27 @@ import tools.jackson.databind.json.JsonMapper;
 @ConditionalOnProperty(name = "run-agent.private-chat.enabled", havingValue = "true")
 public class SiteChatIntentRouter {
     private static final Duration TIMEOUT = Duration.ofSeconds(3);
+    private static final String YEAR_NUMBER = "(?<![0-9])(?:[1-9][0-9]{3}|[0-9]{2})\\s*年";
+    static final String ANNUAL_PERIOD = "(?:(?<!大)前年|(?<!(?:最近|过去|连续|长达|近|这)\\s{0,3})" + YEAR_NUMBER + ")"
+            + "(?!\\s*(?:[0-9一二三四五六七八九十]+\\s*月|初|底|末|中|前|后|内|以来))度?";
+    private static final Pattern ANNUAL = Pattern.compile(ANNUAL_PERIOD);
     private static final Pattern FOLLOW_UP = Pattern.compile(
             "^(?:那|刚才|上次|之前|同样|还有|再查|接着|换成|他|她)"
-                    + "|^(?:今年|去年|本月|上月|这周|上周|跑量|次数|里程|配速|全马|半马)(?:的)?呢[？?。]?$");
+                    + "|^(?:今年|去年|本月|上月|这周|上周|跑量|次数|里程|配速|全马|半马|"
+                    + ANNUAL_PERIOD + ")(?:的)?呢[？?。]?$");
     private static final Pattern SCOPE_REFERENCE = Pattern.compile(
             "^(?:(?:那么?|还有|同样|再查|接着查|换成|他|她)\\s*)?"
-                    + "(?:(?:今年|本年|去年|上年|本月|上(?:一?个)?月|这周|本周|上周|最近|近期)(?:的)?"
+                    + "(?:(?:今年|本年|去年|上年|本月|上(?:一?个)?月|这周|本周|上周|最近|近期|"
+                    + ANNUAL_PERIOD + ")(?:的)?"
                     + "(?:跑量|跑步次数|次数|里程|配速|全马|半马|跑了几次)?|跑量|跑步次数|次数|里程|配速|全马|半马|跑了几次)"
                     + "(?:呢|吗|怎么样|如何)?[？?。]?$");
     private static final Pattern SELF = Pattern.compile(
             "(?:^|[，,。？?])\\s*(?:(?:那么?|请问|帮我查(?:一下)?)\\s*)?(?:我(?:的|自己)?|本人)"
-                    + "(?:今年|本年|去年|最近|近[一二三四五六七八九十0-9]|过去|本月|上月|上个月|这周|上周|跑|训练|配速|全马|半马|(?i:PB))");
+                    + "(?:今年|本年|去年|最近|近[一二三四五六七八九十0-9]|过去|本月|上月|上个月|这周|上周|跑|训练|配速|全马|半马|(?i:PB)|"
+                    + ANNUAL_PERIOD + ")");
     private static final Pattern EXPLICIT_PERIOD = Pattern.compile(
             "今年|本年|年初|去年|上年|上(?:一?个)?月|本月|这个月|这周|本周|上周|今天|昨天|\\d+月|\\d{4}-"
+                    + "|前年|" + YEAR_NUMBER
                     + "|(?:最近|过去|近|这)\\s*的?\\s*(?:[0-9一二两三四五六七八九十百零]+\\s*天|(?:一|1)?个?(?:月|周|星期))");
     private static final Pattern VAGUE_PERIOD = Pattern.compile("最近|过去|近期");
     private static final Pattern DAYS = Pattern.compile("([0-9]+|[零一二两三四五六七八九十百]+)\\s*天");
@@ -170,6 +178,13 @@ public class SiteChatIntentRouter {
         String source = mentionsPeriod(latest) || !refersToPrevious(latest) ? latest : previousPeriod(previous);
         if (!source.contains(phrase)) return false;
         Set<LocalDate> dates = absoluteDates(source);
+        var annual = ANNUAL.matcher(source).results().map(match -> match.group()).distinct().toList();
+        if (activity.period() == Period.CALENDAR_YEAR) {
+            return dates.isEmpty() && annual.equals(List.of(phrase)) && activity.days() == null
+                    && activity.startDate() == null && activity.endDate() == null
+                    && !hasExplicitPeriod(source.replace(phrase, ""));
+        }
+        if (!annual.isEmpty()) return false;
         if (activity.period() == Period.DATE_RANGE) {
             if (activity.days() != null || activity.startDate() == null || activity.endDate() == null) return false;
             LocalDate start = LocalDate.parse(activity.startDate());
@@ -253,7 +268,7 @@ public class SiteChatIntentRouter {
 
     public enum Subject { SITE_OWNER, SELF }
     public enum Metric { RUN_COUNT, DISTANCE, SUMMARY, TREND, DETAILS, LOCATION, PERSONAL_BEST }
-    public enum Period { YEAR_TO_DATE, PREVIOUS_YEAR, THIS_MONTH, PREVIOUS_MONTH, THIS_WEEK, PREVIOUS_WEEK, LAST_N_DAYS, DATE_RANGE, RECENT }
+    public enum Period { YEAR_TO_DATE, PREVIOUS_YEAR, CALENDAR_YEAR, THIS_MONTH, PREVIOUS_MONTH, THIS_WEEK, PREVIOUS_WEEK, LAST_N_DAYS, DATE_RANGE, RECENT }
     public record Activity(Subject subject, Metric metric, Period period, String periodText, Integer days,
                            String startDate, String endDate, DistanceType distanceType) {}
     public enum PublicRaceNeed {

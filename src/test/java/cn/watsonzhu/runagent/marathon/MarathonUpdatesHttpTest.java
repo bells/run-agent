@@ -48,6 +48,26 @@ class MarathonUpdatesHttpTest {
     private final MarathonService calendar = mock(MarathonService.class);
 
     @Test
+    void routesTodaysEliteAthleteQuestionToTheCurrentEditionRoster() {
+        var clock = Clock.fixed(Instant.parse("2026-12-06T00:00:00Z"), ZoneOffset.UTC);
+        when(calendar.series()).thenReturn(List.of(new MarathonData.Series("sh", "上海马拉松",
+                List.of("上马", "Shanghai Marathon"), List.of(), List.of("worldathletics.org"))));
+        var updates = new MarathonUpdates(clock, 1, 1, query -> {
+            assertThat(query).extracting(Query::subject, Query::kind, Query::year)
+                    .containsExactly("上海马拉松", Kind.LINEUP, 2026);
+            return new Lookup(List.of(new Source("Shanghai Marathon fields",
+                    URI.create("https://worldathletics.org/2026/shanghai-marathon"), LocalDate.of(2026, 12, 4),
+                    "Leading entries Women Ada North (KEN) 2:19:09 Men Jin Yang (CHN) 2:08:01")), List.of());
+        });
+
+        post(updates, clock, Map.of("message", "今天上海马拉松的精英运动员有哪些"))
+                .expectStatus().isOk().expectBody().jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("赛前公布", "女子参赛名单",
+                        "Ada North", "男子参赛名单", "Jin Yang", "worldathletics.org"));
+        verifyNoInteractions(agent, evidence);
+    }
+
+    @Test
     void invalidBookReferencesKeepTheRaceWeekChecklistAndIndependentEvidence() {
         var clock = Clock.fixed(Instant.parse("2026-12-04T07:00:00Z"), ZoneOffset.UTC);
         String question = "后天参加深圳马拉松，赛前要注意什么？";

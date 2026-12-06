@@ -83,6 +83,55 @@ class MarathonUpdatesClientTest {
     }
 
     @Test
+    void searchesWorldAthleticsSeparatelyAndKeepsTheLateEntryList() throws Exception {
+        var query = new Query(Kind.LINEUP, "样例马拉松", 2026, null, null, null,
+                List.of("Example Marathon"), List.of("worldathletics.org"));
+        var mapper = new JsonMapper();
+        var general = new AtomicReference<JsonNode>();
+        var official = new AtomicReference<JsonNode>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/search", exchange -> {
+            var request = mapper.readTree(exchange.getRequestBody().readAllBytes());
+            boolean focused = request.has("include_domains");
+            (focused ? official : general).set(request);
+            String preview = "A preview of the race. ".repeat(125)
+                    + "### Leading entries\n\n**Women**\nAda North (KEN) 2:19:09\n"
+                    + "**Men**\nJin Yang (CHN) 2:08:01\nBen Lane (UGA) debut";
+            var latest = Map.of("title", "Example Marathon fields",
+                    "url", "https://worldathletics.org/preview/2026-example-marathon",
+                    "content", focused ? preview : "A preview of the race.");
+            var old = Map.of("title", "Example Marathon fields",
+                    "url", "https://worldathletics.org/preview/2025-example-marathon",
+                    "content", "Leading entries Women Lia West (KEN) 2:19:32");
+            byte[] response = mapper.writeValueAsBytes(Map.of("results", focused ? List.of(old, latest) : List.of(latest)));
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, response.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(response);
+            }
+        });
+        server.start();
+        try {
+            var endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/search");
+            var http = WebClient.builder().filter((request, next) ->
+                    next.exchange(org.springframework.web.reactive.function.client.ClientRequest.from(request).url(endpoint).build()))
+                    .build();
+            ChatModel unavailable = prompt -> { throw new IllegalStateException("model unavailable"); };
+            var client = new MarathonUpdatesClient("test-key", unavailable, ObservationRegistry.NOOP, http, false);
+            var clock = Clock.fixed(Instant.parse("2026-12-06T00:00:00Z"), ZoneOffset.UTC);
+
+            assertThat(new MarathonUpdates(clock, 1, 1, client::lookup).answer(query, false))
+                    .contains("女子", "Ada North", "男子", "Jin Yang", "Ben Lane", "首马", "/2026-example-marathon")
+                    .doesNotContain("Lia West", "/2025-example-marathon");
+            assertThat(official.get().path("include_domains").get(0).asString()).isEqualTo("worldathletics.org");
+            assertThat(official.get().path("query").asString()).contains("2026 Example Marathon", "leading entries");
+            assertThat(general.get().path("query").asString()).contains("样例马拉松", "精英选手");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void citesEntrantsFromBilingualPreviewsAndRejectsGuestsOldEditionsAndTruncatedEvidence() {
         var race = new Query(Kind.LINEUP, "上海马拉松", 2026, null, null, null,
                 List.of("上马", "Shanghai Marathon"), List.of("race.example.org"));

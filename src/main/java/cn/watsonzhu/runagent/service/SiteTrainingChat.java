@@ -35,7 +35,8 @@ public class SiteTrainingChat {
     private static final Pattern QUESTION_PREFIX = Pattern.compile("^(?:请问|想知道|想了解|帮我查(?:一下)?)\\s*");
     private static final Pattern SUBJECT = Pattern.compile("\\s*(?:[，,]\\s*)?(?:站主|博主|(?i:Watson))(?:的)?\\s*");
     private static final Pattern PERIOD = Pattern.compile(
-            "(?<calendar>今年|本年|去年|上年|本月|上月|上个月|上一个月|本周|上周)"
+            "(?<year>" + SiteChatIntentRouter.ANNUAL_PERIOD + ")"
+                    + "|(?<calendar>今年|本年|去年|上年|本月|上月|上个月|上一个月|本周|上周)"
                     + "|(?:最近|过去|近|这)\\s*(?:(?<days>[0-9]+)\\s*天|(?<month>(?:一|1)?个?月)|(?:一|1)?个?(?:星期|周))");
     private static final Pattern CLAUSE_END = Pattern.compile("[，,。？！?!；;]");
     private static final Pattern STATISTICS = Pattern.compile(
@@ -121,7 +122,11 @@ public class SiteTrainingChat {
         LocalDate end = LocalDate.now(clock.withZone(CHINA));
         RunningDateRange range;
         try {
-            if (explicitPeriod && period.group("calendar") != null) {
+            if (explicitPeriod && period.group("year") != null) {
+                if (SiteChatIntentRouter.hasExplicitPeriod(text.substring(afterDateAndOwner))) return Optional.empty();
+                range = resolveYearRange(period.group("year"), end);
+                if (range.end().isAfter(end)) return Optional.of("请选择截至今天的跑步统计区间。");
+            } else if (explicitPeriod && period.group("calendar") != null) {
                 range = resolveCalendarRange(SiteChatIntentRouter.calendarPeriod(period.group("calendar")), end);
             } else {
                 int days = !explicitPeriod ? 30 : period.group("days") != null ? Integer.parseInt(period.group("days"))
@@ -166,10 +171,20 @@ public class SiteTrainingChat {
 
     private static RunningDateRange resolveRange(Activity activity, LocalDate today) {
         return switch (activity.period()) {
+            case CALENDAR_YEAR -> resolveYearRange(activity.periodText(), today);
             case LAST_N_DAYS -> new RunningDateRange(today.minusDays(activity.days() - 1L), today);
             case DATE_RANGE -> new RunningDateRange(LocalDate.parse(activity.startDate()), LocalDate.parse(activity.endDate()));
             default -> resolveCalendarRange(activity.period(), today);
         };
+    }
+
+    private static RunningDateRange resolveYearRange(String phrase, LocalDate today) {
+        String text = Normalizer.normalize(phrase, Normalizer.Form.NFKC).strip();
+        String number = text.substring(0, text.indexOf('年')).strip();
+        int year = number.equals("前") ? today.getYear() - 2
+                : Integer.parseInt(number) + (number.length() == 2 ? 2000 : 0);
+        LocalDate start = LocalDate.of(year, 1, 1);
+        return new RunningDateRange(start, year == today.getYear() ? today : start.withMonth(12).withDayOfMonth(31));
     }
 
     private static RunningDateRange resolveCalendarRange(Period period, LocalDate today) {
@@ -184,7 +199,7 @@ public class SiteTrainingChat {
             case THIS_WEEK -> new RunningDateRange(weekStart, today);
             case PREVIOUS_WEEK -> new RunningDateRange(weekStart.minusWeeks(1), weekStart.minusDays(1));
             case RECENT -> new RunningDateRange(today.minusDays(29), today);
-            case LAST_N_DAYS, DATE_RANGE -> throw new IllegalArgumentException("Missing range parameters");
+            case CALENDAR_YEAR, LAST_N_DAYS, DATE_RANGE -> throw new IllegalArgumentException("Missing range parameters");
         };
     }
 

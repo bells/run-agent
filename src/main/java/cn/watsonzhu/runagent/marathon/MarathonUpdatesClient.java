@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -143,29 +144,67 @@ final class MarathonUpdatesClient {
     }
 
     private List<Source> search(Query query) {
-        var body = Map.of(
-                "query", query.searchText(), "topic", query.kind() == Kind.ATHLETE_RESULT || query.kind() == Kind.BRIEFING ? "news" : "general",
-                "search_depth", "advanced",
-                "chunks_per_source", 2, "max_results", MAX_RESULTS, "include_answer", false,
-                "include_raw_content", false);
-        var response = http.post().uri(ENDPOINT).headers(headers -> headers.setBearerAuth(apiKey))
+        var general = search(query, query.searchText(), false);
+        var officialSearch = query.worldAthleticsLineupSearch();
+        if (officialSearch.isEmpty()) return general.block();
+        var official = search(query, officialSearch.orElseThrow(), true);
+        return Mono.zip(general.materialize(), official.materialize(), (generalResult, officialResult) -> {
+            var sources = new LinkedHashMap<URI, Source>();
+            if (officialResult.hasValue()) {
+                officialResult.get().stream().filter(Source::worldAthletics).filter(source -> lineupTitleMatches(query, source))
+                        .forEach(source -> sources.putIfAbsent(source.url(), source));
+            }
+            if (generalResult.hasValue()) {
+                generalResult.get().forEach(source -> sources.merge(source.url(), source,
+                        (first, second) -> MarathonEntryList.read(query, first).size()
+                                > MarathonEntryList.read(query, second).size() ? first : second));
+            }
+            if (sources.isEmpty() && (generalResult.isOnError() || officialResult.isOnError())) {
+                throw new IllegalStateException("Marathon lineup search failed");
+            }
+            return sources.values().stream().limit(MAX_RESULTS).toList();
+        }).block();
+    }
+
+    private Mono<List<Source>> search(Query query, String searchText, boolean officialLineup) {
+        var body = new LinkedHashMap<String, Object>();
+        body.put("query", searchText);
+        body.put("topic", query.kind() == Kind.ATHLETE_RESULT || query.kind() == Kind.BRIEFING ? "news" : "general");
+        body.put("search_depth", "advanced");
+        body.put("chunks_per_source", officialLineup ? 3 : 2);
+        body.put("max_results", officialLineup ? 3 : MAX_RESULTS);
+        body.put("include_answer", false);
+        body.put("include_raw_content", false);
+        if (officialLineup) body.put("include_domains", List.of(WORLD_ATHLETICS));
+        return http.post().uri(ENDPOINT).headers(headers -> headers.setBearerAuth(apiKey))
                 .contentType(MediaType.APPLICATION_JSON).accept(MediaType.APPLICATION_JSON).bodyValue(body)
                 .exchangeToMono(result -> result.statusCode().is2xxSuccessful()
                         ? result.bodyToMono(JsonNode.class)
                         : Mono.error(new IllegalStateException("Marathon updates search failed")))
-                .block(SEARCH_TIMEOUT);
-        if (response == null || !response.path("results").isArray()) {
+                .switchIfEmpty(Mono.error(new IllegalStateException("Empty marathon updates search response")))
+                .timeout(SEARCH_TIMEOUT)
+                .onErrorMap(TimeoutException.class,
+                        failure -> new IllegalStateException("Marathon updates search timed out", failure))
+                .map(response -> readSources(query, response));
+    }
+
+    private static List<Source> readSources(Query query, JsonNode response) {
+        if (!response.path("results").isArray()) {
             throw new IllegalStateException("Invalid marathon updates search response");
         }
-
         var sources = new LinkedHashMap<URI, Source>();
         response.path("results").valueStream().limit(MAX_RESULTS).forEach(node -> {
             URI url = sourceUrl(node.path("url").asString(""));
-            String text = clip(node.path("content").asString(""), 1500);
-            if (url != null && !text.isBlank()) {
-                sources.putIfAbsent(url, new Source(clip(node.path("title").asString(""), 180), url,
-                        publicationDate(node.path("published_date").asString(""), text), text));
+            String text = normalize(node.path("content").asString(""));
+            if (url == null || text.isBlank()) return;
+            String excerpt = clip(text, 1500);
+            var source = new Source(clip(node.path("title").asString(""), 180), url,
+                    publicationDate(node.path("published_date").asString(""), excerpt), excerpt);
+            if (query.kind() == Kind.LINEUP && source.official(query.officialHosts()) && lineupTitleMatches(query, source)) {
+                String entries = MarathonEntryList.section(text);
+                if (!entries.isEmpty()) source = new Source(source.title(), url, source.publishedAt(), clip(entries, 1500));
             }
+            sources.putIfAbsent(url, source);
         });
         return List.copyOf(sources.values());
     }

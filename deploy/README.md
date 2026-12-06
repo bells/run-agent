@@ -53,6 +53,8 @@ ssh -N -L 127.0.0.1:18081:127.0.0.1:18080 run-agent-hk
 
 此模式从指定 Running MCP Server 提交构建第二个镜像。两仓均默认使用各自的 `HEAD`。两个进程使用 Linux 主机网络并绑定回环。MCP 在 `127.0.0.1:8090/mcp` 提供工具，独自挂载数据目录。RunAgent API 仍使用 `127.0.0.1:18080`。RunAgent 的启动健康检查需要发现三个 Running MCP 工具。更新 MCP 版本时用同一命令重新发布，以便 RunAgent 在启动时重新发现工具。回滚会按上一次健康发布的配置恢复单服务或双服务。
 
+只发布 RunAgent 业务修复时，仍按生产的双服务模式发布，显式采用当前激活发布目录的 `mcp-revision`。发布后核对激活 ID、两个容器的健康状态和 RunAgent 的 `/actuator/health`。
+
 ## 宿主机持久日志
 
 在有 systemd 和 rsyslog 的 Ubuntu 宿主机，将本仓库的 `deploy/host-logs/` 复制到宿主机，再以 root 执行该目录下的 `install.sh`。它安装专用的 `run-agent-logs.service` 和两份 Compose 日志配置。发布与回滚先用短命容器检查 Docker 到日志 socket 的连通性。恢复中断的发布时，可在收集器故障后临时用原 Docker 日志配置恢复上一版服务。首次切换前可把现存的 `docker logs --timestamps` 保留在相应服务的宿主机文件中，避免容器替换时失去可读历史。
@@ -87,7 +89,11 @@ sudo journalctl -u run-agent-logs.service
 
 ## 生产探测
 
-`bash deploy/smoke-public.sh` 检查公开首页、汇总页和两条 API 的匿名拒绝。GitHub Actions 定时运行探测。部署后另用受控令牌和合成快照确认统计结果，并验证通用问答。
+`bash deploy/smoke-public.sh` 检查首页、汇总页和两条 API 的访问策略。启用 `RUN_AGENT_PUBLIC_API_ENABLED=true` 时验证匿名统计和聊天参数校验，其余配置验证匿名拒绝。GitHub Actions 定时运行探测。
+
+部署后按变更范围补做真实请求。年度统计检查明确年份及相对年份是否指向同一日期区间，数字与公开训练汇总一致。赛事名单检查届次、赛前名单语义和来源链接。版本化聊天分别核对 JSON 和 SSE，确定性答复允许直接发出 `done`。连续测试聊天时，按同一访问范围至少 4 秒的全局起始间隔发请求，遇到 `429` 等待再试。授权站主的会话与私有统计单独验收，记录请求 ID 和结果状态即可。
+
+2026-12-06 的香港发布 `bb1ba96d55df-64f89d9c67d4` 使用 RunAgent `bb1ba96` 与 Running MCP `e5109f3`，两个容器健康。公网核对了「前年」「2024 年」「23 年」和 2026 上马精英名单，覆盖同源 JSON 与 SSE `done`。[RunAgent CI](https://github.com/bells/run-agent/actions/runs/47588106253)
 
 ## 单次跑步复盘
 

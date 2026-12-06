@@ -1,92 +1,49 @@
-# Watson Running Integration Boundary
+# Watson Running 集成边界
 
-## 项目关系
-
-[Watson Running](https://github.com/bells/watson-running) 是 RunAgent 对应的前端和跑步数据展示项目，生产站点为 <https://run.watsonzhu.cn/>。RunAgent 是独立的 Java AI 后端。
+[Watson Running](https://github.com/bells/watson-running) 提供跑步页面和助手。RunAgent 负责站点 API、模型和证据编排。[Running MCP Server](https://github.com/bells/running-mcp-server) 提供只读跑步统计。三个项目各自构建，站点在 Vercel，两个 Java 服务在香港同机运行。
 
 ```text
-watson-running                           run-agent
-React / TypeScript                      Java 21 / Spring Boot
-地图、图表、统计、历史展示       REST    Spring AI / ChatClient
-RunAgent 对话与分析界面        <----->   AI 分析与服务端安全边界
-浏览器流式交互                  SSE     Running Tool / 未来 Memory / RAG / MCP
+浏览器 → Watson Running 同源路由 → Caddy → RunAgent
+                                                  ↓
+                                     Running MCP Server（回环）
+                                                  ↓
+                                          公开与私有快照
 ```
 
-两个项目不是 monorepo，也不共享构建系统或运行时密钥。
+## 当前站点 API
 
-## 当前状态
-
-站点使用版本化问答和会话接口，开发环境另有未版本化 API。
-
-| API | 协议 | 当前作用 |
+| 接口 | 协议 | 用途 |
 | --- | --- | --- |
-| `POST /api/v1/chat` | JSON 或 UTF-8 SSE | 访客或站主问答，可返回书籍、天气及赛事依据 |
-| `POST /api/v1/conversations/{id}/turns` | JSON 或 UTF-8 SSE | 站主保存轮次，通过 `clientTurnId` 幂等重试 |
-| `POST /api/chat` | JSON | 普通跑步问答，可调用 Running Tool |
-| `GET /api/chat/stream` | UTF-8 SSE | 流式跑步问答，可调用 Running Tool；事件名为 `token` / `error` |
-| `POST /api/intent` | JSON | 把自然语言映射为 `RunningIntent` |
+| `POST /api/v1/chat` | JSON 或 UTF-8 SSE | 访客与站主问答。访客可提交有界历史 |
+| `GET /api/v1/conversations`、`GET /api/v1/conversations/{id}`、`DELETE /api/v1/conversations/{id}` | HTTP | 站主列出、回看、删除会话 |
+| `POST /api/v1/conversations/{id}/turns` | JSON 或 UTF-8 SSE | 保存站主轮次。同一轮次重试复用 `clientTurnId` |
+| `POST /api/v1/training/stats` | JSON | 含首尾最多 366 天的日期汇总，或标准距离的近似 PB |
+| `GET /api/v1/runs/{runId}/review`、`POST /api/v1/runs/{runId}/review` | JSON | 读取或生成复盘，按服务端访问范围校验 |
 
-### v1 聊天流式契约
+站主发送 Bearer 令牌。启用公开访问后，访客省略 `Authorization`。站点透过同源路由访问后端。开发用的未版本化端点保持各自的契约，其中 `GET /api/chat/stream` 使用 `token` 和 `error` 事件。
 
-两个 POST 路径沿用现有 JSON 请求、身份校验和限额。客户端发送 `Accept: text/event-stream, application/json` 请求 SSE，并按响应 Content-Type 读取。JSON 客户端可继续发送 `Accept: application/json`。
+## v1 聊天流式契约
+
+两个聊天 POST 路径沿用 JSON 请求、身份校验和限额。客户端发送 `Accept: text/event-stream, application/json`，按响应 Content-Type 选择解析方式。JSON 客户端可发送 `Accept: application/json`。
 
 | SSE 事件 | JSON data |
 | --- | --- |
 | `delta` | `{"text":"…"}`，按顺序追加的临时文本 |
-| `done` | 与原 JSON 成功响应相同。普通聊天返回 `{requestId,content,evidence?}`，站主会话返回已保存的轮次 |
-| `error` | `{status,requestId,code,message}`，安全错误及对应的状态码 |
+| `done` | 与 JSON 成功响应同形。聊天返回 `{requestId,content,evidence?}`，站主会话返回已保存的轮次 |
+| `error` | `{status,requestId,code,message}`，安全错误及对应状态码 |
 
-鉴权和请求校验失败仍返回 HTTP JSON 错误。SSE 首个注释刷新响应头，`X-Request-Id` 可用于排查。站主重放以最终轮次中的原始请求 ID 为准。书籍引用、赛事证据和训练统计等需要完整验证的结果可直接发送 `done`。服务端沿用 30 秒执行时限。浏览器取消时关闭连接，丢弃临时文本。站主轮次以成功写入为准，写入后若连接中断，可用同一 `clientTurnId` 重试读取结果。
+鉴权和参数校验失败以 HTTP JSON 返回。SSE 首个注释可刷新响应头，`X-Request-Id` 用于排查。书籍引用、赛事证据和统计可在核验后直接发出 `done`。服务器执行时限为 30 秒，浏览器等待上限为 60 秒。连接取消或缺少终态时，界面丢弃临时文本。站主轮次以成功写入为准，若写入后连接中断，用相同会话 ID 和 `clientTurnId` 重试可读回原轮次及原请求 ID。详见 [会话历史与模型上下文](memory.md)。
 
-## 职责划分
+## 统计和赛事证据
 
-### Watson Running
+- 「前年」以北京时间请求日计算。「2024 年」「23 年」等明确历史年份查询对应自然年，当年查询截至当天。规则可解析的请求直接向 Running MCP 查询，模型可补全改写或追问，Java 负责校验原文中的日期、对象及访问范围。历史答复数字不会替代本次工具结果。
+- 访客统计使用 `scope=PUBLIC`，站主可按权限查私有快照。回答地点时使用公开聚合。RunAgent 用总移动秒数和总公里数计算汇总配速，`dataThrough` 表示所选快照最新活动日。
+- 明确的赛事问题优先走赛事事实链路。精英阵容以当前届次为范围，可核对中文报道及世界田联赛前名单，并按男女组列出主要选手和来源。赛前名单、参赛确认及实际成绩按来源语义展示。[赛事证据规则](marathon.md)
 
-- React/TypeScript 页面、响应式交互、地图、图表、统计和历史展示。
-- RunAgent 对话入口、流式内容呈现、取消、重连和错误反馈。
-- REST/SSE 对应的 TypeScript 类型与浏览器请求生命周期。
-- 现有 Python 同步、清洗和静态资产生成流程。
+## 仓库职责与隐私
 
-### RunAgent
+- Watson Running 管理 Python 数据同步与公开静态资产，经 React/TypeScript 呈现两套主题、对话与复盘。浏览器负责展示流式草稿、取消、错误状态和访客本地存储。前端提交范围限定为接口约定的正文、有限历史、可选城市及时间或活动 ID。
+- RunAgent 拥有鉴权、查询范围、证据筛选、模型调用和站主持久会话。模型密钥只留在服务端。
+- Running MCP Server 按 Host 明确选择的范围读取隔离的公开和私有导出。轨迹、精确起终点和原始活动数据不进入聊天请求、模型上下文或日志。[快照同步与回滚](../deploy/README.md#活动数据)
 
-- Java 21 / Spring Boot 服务端运行时。
-- Spring AI 模型接入和 System Prompt。
-- 请求校验、服务端错误语义和敏感配置保护。
-- 当前阶段的只读 Tool Calling，以及后续 Agent Loop、Memory、RAG、MCP 和 Evaluation。
-
-模型密钥、平台凭据、Memory 和 Agent 编排只能存在于 RunAgent 服务端，不能打包进前端。
-
-## 正式接入前的契约要求
-
-当前 `/api/*` 接口可以继续用于 v0.2 学习和 smoke test。正式让 Watson Running 调用时，应先定义版本化 `/api/v1/*` 契约，并完成以下事项：
-
-1. Java record 与 TypeScript interface/union 一一对应。
-2. 给 SSE 定义稳定的 event name、typed data、request id 和明确的 complete/error/cancelled 终态。
-3. 明确超时、取消、有限重试、重复事件与断线重连语义。
-4. 使用结构化错误码，前端不得解析异常字符串判断业务状态。
-5. 通过环境变量配置 RunAgent base URL；本地和生产环境不能硬编码为同一个地址。
-6. 按实际部署域名配置受限 CORS；默认不开放 `*`。
-7. 为两仓库维护相同的 JSON/SSE contract fixtures 或契约测试。
-
-在出现经过验证的双向实时需求前，保持 REST + SSE，不提前增加 WebSocket。
-
-## 跑步数据与隐私
-
-Watson Running 的数据生成流程会产生 SQLite、GPX/TCX/FIT、`activities.json` 和 SVG 等相互关联的资产，其中轨迹可能暴露精确位置。
-
-当前及未来 Running Data Tool 应遵循：
-
-- 默认只读；v0.2 使用显式配置的本地生成文件，正式集成再评审 API 或受控导出，不直接修改前端仓库数据库。
-- 只向模型发送完成问题所需的最少字段和最小时间范围。
-- 在进入 RunAgent 或 LLM 前复用/强化 Watson Running 的轨迹隐私过滤。
-- 默认不发送原始 GPX、精确起终点、平台凭据、仓库 Secret 或未脱敏备注。
-- 对里程、配速、时间、PB 和聚合结果增加确定性计算与测试，不能完全依赖模型心算。
-- 所有 Tool 输出都视为不可信输入，进入 Prompt 前进行大小、类型和权限校验。
-
-## 不属于当前接入范围
-
-- 把两个仓库合并成 monorepo。
-- 把 Python 数据同步管道迁移到 Java。
-- 让浏览器或模型直接读取 SQLite/原始轨迹。
-- 从 RunAgent 写入、删除或批量修复活动记录。
-- 在 v0.2 中提前实现更多 Tool、Memory、RAG、MCP 或复杂认证。
+改动跨仓库契约时同时检查 Java record、TypeScript 类型、同源转发、访问范围、错误码和兼容行为。验证优先使用合成数据，生产验收另行记录实际环境和覆盖范围。[前端 JSON 与 SSE 契约](https://github.com/bells/watson-running/blob/main/docs/contracts/runagent-v1/README.md)

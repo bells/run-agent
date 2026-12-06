@@ -1,4 +1,18 @@
-# RunAgent v0.4 Conversation Memory
+# RunAgent 会话历史与模型上下文
+
+## 网站会话（v0.12）
+
+| 路径 | 历史来源 | 生命周期 |
+| --- | --- | --- |
+| 访客 `POST /api/v1/chat` | 浏览器可提交最近最多四个完整轮次，每条最多 750 UTF-8 字节 | 浏览器启用历史时用 IndexedDB 保存已完成轮次，也可开始临时会话 |
+| 站主 `/api/v1/conversations` | RunAgent 从 SQLite 读最近最多四个完整轮次，每条截取最多 750 UTF-8 字节 | 通过 Bearer 令牌列出、回看、续聊或删除。完整轮次和请求 ID 随持久卷保存 |
+| 开发接口 `POST /api/agent` | Spring AI `ChatMemory` 按 `conversationId` 读取 | 使用进程内窗口，重启失效 |
+
+站主私有统计的完整答复仅供获授权的回看和幂等重放，续聊读取的是占位文字。历史可帮助确定「2023 年呢」指谁，跑量以本轮 Running MCP 查询为准。模型分类只在需要时读取最近的用户问题。
+
+站主续聊使用 `clientTurnId` 做幂等，同一轮次失败后可以用原 ID 重试。SSE 的 `delta` 是临时片段，服务端写入成功后发出 `done`。访客也在接收完整答复后才保存，错误或取消时丢弃草稿。[站点契约](watson-running-integration.md) · [会话卷与运维](../deploy/README.md#历史对话)
+
+以下章节记录开发接口 v0.4 的 Spring AI 会话机制。
 
 ## 为什么应用需要 Memory
 

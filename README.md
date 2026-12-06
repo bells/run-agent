@@ -8,11 +8,11 @@ RunAgent 是 Watson Running 的 Java 跑步 AI 后端，也是验证 Tool Callin
 
 | 能力 | 请求与数据来源 |
 | --- | --- |
-| 跑步问答 | `POST /api/v1/chat`。可查询站主近期训练统计、检索跑步书籍和按需查询 Weather MCP 预报，通用回答通过 OpenAI 兼容接口生成。香港部署示例使用 DeepSeek |
+| 跑步问答 | `POST /api/v1/chat` 支持 JSON 与 SSE。可查询站主历史跑量、检索跑步书籍和按需查询 Weather MCP 预报。通用回答通过 OpenAI 兼容接口生成 |
 | 训练统计 | `POST /api/v1/training/stats`。Running MCP 返回日期汇总或近似个人最佳，RunAgent 由总里程与时长计算汇总平均配速。访客查询公开快照，站主令牌可查私有快照 |
-| 赛事日历与成绩 | 复用聊天入口，查询已收录的未来三个月赛事和已核验的官方领奖台。访客读取种子与缓存，站主查证和赛后定时补采按配置启用 |
+| 赛事日历与成绩 | 复用聊天入口，查询未来三个月已收录赛事及已核验的官方领奖台。在线查询启用后可按届次查精英阵容。站主查证和赛后补采分别按配置启用 |
 | 单次跑步复盘 | `GET /api/v1/runs/{runId}/review` 读取状态或已存报告，`POST` 生成。服务端读取站点发布的数值证据，访客只可使用白名单活动 |
-| 继续对话 | 访客历史保存在浏览器，可随请求提交近期对话。启用后，站主用 `/api/v1/conversations` 列表、读取、续聊和删除，完整轮次持久化至 SQLite |
+| 继续对话 | 访客历史保存在浏览器。启用后，站主可通过 `/api/v1/conversations` 管理保存在 SQLite 的会话，续聊支持 JSON 和 SSE。[会话与上下文](docs/memory.md) |
 
 版本化接口和匿名访问均由服务端开关控制。站主使用 Bearer 令牌。访客问答、建议和报告生成各有配额。前端启用功能需要匹配服务端配置。[部署与配置](deploy/README.md)
 
@@ -21,7 +21,7 @@ RunAgent 是 Watson Running 的 Java 跑步 AI 后端，也是验证 Tool Callin
 ```mermaid
 flowchart TB
     subgraph WEB["Watson Running · Vercel"]
-        UI["Classic 跑步助手"]
+        UI["Classic / Dashboard 跑步助手"]
         PROXY["同源 v1 路由转发"]
         EVIDENCE["静态活动资产与复盘证据"]
         UI --> PROXY

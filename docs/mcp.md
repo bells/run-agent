@@ -45,6 +45,8 @@ WebFlux transport 和业务编程模型是两个维度。现有文件读取、�
 
 Server 使用 `@McpTool` 和 `@McpToolParam`，保留 v0.5 的 Run 过滤、距离和时长转换、日期校验、配速与±5% PB容差。原数据、GPS、Polyline、起终点不出现在结果中。
 
+当前生产的汇总与近似 PB 可由 Host 指定 `scope=PUBLIC`，服务端读取 `RUNNING_PUBLIC_DATA_PATH` 并在成功响应回显范围。省略 `scope` 时使用 `RUNNING_DATA_PATH`。最近记录只读私有快照。公开汇总可返回 `activityProfile`，包括单次距离和有效配速范围、识别到的活动数及最多五个省市聚合。RunAgent 校验所选范围后才使用返回值。公开路径不可用时保持快照隔离。[工具契约](https://github.com/bells/running-mcp-server/blob/main/README.md#工具契约) · [同机生产部署](../deploy/README.md#同机-running-mcp-server)
+
 ## 4. 运行两个进程
 
 终端1：

@@ -7,8 +7,9 @@
 - RunAgent 是 Watson 的个人跑步 AI 后端，也是按阶段学习 LLM 应用工程的 Java 项目。
 - 当前仓库：<https://github.com/bells/run-agent>。
 - 前端项目是独立仓库 [Watson Running](https://github.com/bells/watson-running)，本地通常位于相邻目录 `../watson-running`。
+- [Running MCP Server](https://github.com/bells/running-mcp-server) 是独立的只读统计服务，本地通常位于 `../running-mcp-server`。
 - `bells/running_page` 是 Watson Running 独立迁移前的历史仓库，不是 RunAgent 当前应对接的前端目标。
-- 两个项目保持独立仓库、独立构建和独立部署。除非用户明确要求跨仓库修改，否则只修改当前仓库。
+- 三个项目各自维护 Git 历史和构建。香港用 Docker Compose 同机发布 RunAgent 和 Running MCP，Watson Running 通过 Vercel 独立发布。跨仓库修改需要用户授权。
 
 ```text
 watson-running
@@ -18,20 +19,27 @@ React / TypeScript / maps / charts / RunAgent UI
         v
 run-agent
 Java 21 / Spring Boot / Spring AI
+        |
+        | MCP Streamable HTTP（回环）
+        v
+running-mcp-server
+公开与私有只读快照
 ```
 
 ## 当前阶段
 
 当前版本是 v0.12（0.12.0-SNAPSHOT），阶段为 Production Readiness，已经实现：
 
-- v0.12 提供授权后的 `POST /api/v1/chat`，经 Watson Running 同源转发。另有默认关闭的 `POST /api/v1/training/stats`，由 RunAgent 调用 Running MCP 查询统计。个人训练路径不调用模型。部署契约和回滚见 [运维文档](deploy/README.md)。
+- v0.12 站点聊天和站主会话轮次支持 JSON 与 UTF-8 SSE。启用公开访问后，访客经同源路由使用公开快照。站主通过 Bearer 令牌访问私有快照和独立 SQLite 会话。
+- `POST /api/v1/training/stats` 默认关闭。启用后由 RunAgent 调用 Running MCP 查询日期汇总或近似 PB，纯统计由 Java 计算和渲染。站点聊天使用混合路由，明确的统计参数优先走 Java，改写和追问可用结构化模型分类。Java 校验日期、对象和权限后执行查询。
+- 赛事查询复用赛历、经核验的成绩与公开来源。精英名单优先核验赛事和届次，保留赛前名单、组别及来源。单次复盘使用已发布活动的数值证据。[集成契约](docs/watson-running-integration.md) · [运维文档](deploy/README.md)。
 
 - `POST /api/chat`：普通 Chat。
 - `GET /api/chat/stream`：UTF-8 SSE Streaming Chat。
 - `POST /api/intent`：`RunningIntent` Structured Output。
 - `getRunningSummary`：通过配置的本地 `activities.json` 只读统计真实跑步数据；普通与 Streaming Chat 可使用。
 - `POST /api/agent`：基于 Spring AI ToolCallingAdvisor 的多步 Tool Calling；新增 `getRecentRuns`、`getPersonalBest`、调用限制、请求超时和执行 trace。
-- v0.4 为 `/api/agent` 加入基于 `conversationId` 的短期有界 Conversation Memory；其余 API 仍无状态。详情见 `docs/memory.md`。
+- v0.4 为开发接口 `/api/agent` 加入基于 `conversationId` 的进程内有界 Conversation Memory。网站会话使用 v0.12 的独立链路。详情见 `docs/memory.md`。
 
 - v0.5 新增独立、无状态的 `/api/knowledge/ask`，使用本地书籍、Tika / TextReader、TokenTextSplitter、Ollama Embedding、SimpleVectorStore 和 QuestionAnswerAdvisor；仅 local profile 提供 `/api/knowledge/search`。默认关闭，详情见 `docs/rag.md`。
 
@@ -46,7 +54,7 @@ Java 21 / Spring Boot / Spring AI
 - v0.10 新增任务级 Performance/Cost Governance：模型路由、逐轮调用/输出/软Token预算、真实Usage与UNKNOWN成本、独立Benchmark；详见 `docs/performance.md`。
 - v0.11 新增默认关闭的 Failure Classification、单Owner有界Retry、CircuitBreaker、Bulkhead与确定性降级；Workflow独立opt-in官方MemorySaver恢复。详见 `docs/reliability.md`。
 
-当前不实现自定义 Agent Loop、长期 Memory、数据库、Hybrid Search、Reranker、RAG Tool、Agentic RAG、Checkpoint Persistence、Workflow Streaming/并行、Retry Graph、复杂认证或生产 Evaluation/Observability 平台。后续能力必须按版本目标逐步加入。
+站主会话使用独立 SQLite。长期用户 Memory、持久化 Workflow Checkpoint、Workflow Streaming、并行节点及自定义 Agent Loop 仍属后续工作。其他能力按对应模块的当前契约验证。
 
 ## 已验证技术基线
 
@@ -104,19 +112,20 @@ Controller -> RunAgentService -> ChatClient -> LLM
 ## API 与跨仓库契约
 
 - 每个跨仓库 payload 都要在 Java 和 TypeScript 中显式定义并保持对称，禁止以 `Map<String, Object>` 代替稳定契约。
-- 当前 `/api/*` 是学习阶段已有接口。Watson Running 正式接入时应设计版本化 `/api/v1/*` 合约，不要无说明地破坏现有接口。
-- SSE event name、data 结构和终止状态必须稳定并可测试。未来需要重连时增加 request/conversation id 和可判定的 terminal event。
+- 生产前端使用 `/api/v1/*`。未版本化的开发接口保持既有行为，端点变更需核对同源转发与客户端兼容。
+- `POST /api/v1/chat` 和 `POST /api/v1/conversations/{id}/turns` 的 SSE 事件为 `delta`、`done`、`error`。保留 JSON 兼容、`X-Request-Id` 和终态。站主重试同一轮次复用 `clientTurnId`，完整轮次保存后才能发出 `done`。
 - 浏览器跨域策略、服务地址和认证必须显式配置；不要为图方便默认开放任意 Origin。
 - 详细边界见 `docs/watson-running-integration.md`。
 
 ## Watson Running 数据与隐私边界
 
 - `watson-running` 负责 React/TypeScript UI、地图、图表、统计、历史展示及现有静态数据生成流程。
-- RunAgent 负责 AI 模型接入、服务端分析以及未来的 Tool、Memory、RAG、MCP、Evaluation 和服务端授权。
+- RunAgent 负责模型接入、意图路由、证据编排、站主会话、分析与服务端授权。Running MCP Server 按 Host 明确选择的快照返回只读统计。
 - 不要把 Java/Spring AI、模型密钥、Memory 或 Agent 业务逻辑复制到前端仓库。
-- 当前仅在显式配置 `RUNNING_DATA_PATH` 后只读访问生成后的 `activities.json`，不修改它。不要直接共享或修改 SQLite、GPX、TCX、FIT 或 SVG 资产；后续正式集成应评审只读契约或受控导出。
+- 本地数据提供方通过 `RUNNING_DATA_PATH` 读取生成快照。生产 MCP 使用隔离的公开和私有只读导出，访客只查询 `scope=PUBLIC`。保持公开失败时的范围隔离。地点回答使用公开聚合。
+- 模型可用有限历史解释追问，实际数字以当次工具结果为准。站主私有统计在鉴权后可回看，续聊上下文仅使用占位符。
 - 跑步轨迹包含精确位置。原始轨迹、起终点、平台凭据和仓库 Secrets 默认不得发送给浏览器或 LLM。
-- 跨仓库任务先检查两个工作树，并分别报告修改和验证结果；不得顺手改动历史仓库 `running_page`。
+- 跨仓库任务先检查各相关工作树，分别报告修改、验证和部署结果。历史仓库 `running_page` 仅用于溯源。
 
 ## RAG 边界
 

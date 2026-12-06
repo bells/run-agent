@@ -8,11 +8,11 @@ RunAgent is Watson Running's Java AI backend and an engineering project for tool
 
 | Feature | Request and data source |
 | --- | --- |
-| Running Q&A | `POST /api/v1/chat` can combine running-book retrieval and Weather MCP forecasts. General answers use an OpenAI-compatible API. The Hong Kong deployment example uses DeepSeek |
+| Running Q&A | `POST /api/v1/chat` supports JSON and SSE. Visitors can ask about the site owner's historical mileage, search running books, or request Weather MCP forecasts. General answers use an OpenAI-compatible API |
 | Training statistics | `POST /api/v1/training/stats` uses Running MCP for date-range totals or approximate personal bests. RunAgent derives average pace from total distance and duration. Visitors query a public snapshot. The owner token grants access to a separate private snapshot |
-| Race calendar and results | The chat endpoint covers listed races in the next three months and verified official podiums. Visitors read bundled data and cached results. Owner verification and scheduled post-race backfill are configurable |
+| Race calendar and results | The chat endpoint covers listed races in the next three months and verified official podiums. Online lookup can find an edition's elite field. Owner verification and scheduled post-race backfill are configurable |
 | Individual run reviews | `GET /api/v1/runs/{runId}/review` retrieves status or a saved report. `POST` generates a report from published numeric evidence. Visitors can use allowlisted activities |
-| Conversation history | Guest history stays in the browser, which can include recent turns in chat requests. Once enabled, the owner can use `/api/v1/conversations` to list, read, resume, and delete conversations. Complete turns persist in SQLite |
+| Conversation history | Guest history stays in the browser. Once enabled, the owner can use `/api/v1/conversations` to manage conversations stored in SQLite and resume them over JSON or SSE. [History and context](docs/memory.md) |
 
 Server settings control the versioned endpoints and anonymous access. The owner uses a Bearer token. Guest chat, training advice, and review generation have separate quotas. Frontend feature flags require matching server settings. [Deployment and configuration](deploy/README.md)
 
@@ -21,7 +21,7 @@ Server settings control the versioned endpoints and anonymous access. The owner 
 ```mermaid
 flowchart TB
     subgraph WEB["Watson Running · Vercel"]
-        UI["Classic running assistant"]
+        UI["Classic / Dashboard running assistant"]
         PROXY["Same-origin v1 rewrites"]
         EVIDENCE["Static activities and review evidence"]
         UI --> PROXY
@@ -75,6 +75,8 @@ flowchart TB
 ```
 
 - Plain statistics use Running MCP results and deterministic calculations in RunAgent. When the user also requests advice, the model receives the stated goal and book or weather evidence. Queried mileage and pace are returned separately as structured statistics.
+- Explicit historical years use the full calendar year in Asia/Shanghai. An explicit current-year request ends today. Java resolves clear requests directly. A structured model can classify paraphrases and follow-ups, and Java validates the subject and dates before selecting the snapshot.
+- Elite-field queries can search public reports and World Athletics previews. When a verified entry list is available, the answer shows the men's and women's fields, listed marks, and sources. [Race evidence](docs/marathon.md)
 - Java reads race facts from the calendar snapshot and verified results cache first. When online verification is enabled, owner requests and the nightly job at 02:00 Asia/Shanghai can backfill official results. The job selects eligible events one to seven days after race day. Preparation questions can also include model-generated advice. [Race data and refresh rules](docs/marathon.md)
 - Reviews use published numeric evidence for Java analysis and model generation, then save reports by access scope. Conversations, reviews, and verified results have separate storage. [Review and conversation operations](deploy/README.md)
 

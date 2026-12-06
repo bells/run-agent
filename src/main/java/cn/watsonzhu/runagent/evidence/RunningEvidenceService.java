@@ -43,7 +43,7 @@ public class RunningEvidenceService {
     }
 
     public Bundle collect(String topic, AdviceContext context) {
-        return collect(topic, context, false);
+        return collect(topic, context, false, properties.similarityThreshold());
     }
 
     public boolean citationsEnabled() {
@@ -51,11 +51,16 @@ public class RunningEvidenceService {
     }
 
     public Bundle collectForChat(String topic, AdviceContext context) {
-        return collect(topic, context, citationsEnabled());
+        return collect(topic, context, citationsEnabled(), properties.similarityThreshold());
     }
 
-    private Bundle collect(String topic, AdviceContext context, boolean cite) {
-        var bookEvidence = Mono.fromCallable(() -> retrieve(topic, cite))
+    /** For a question neither the rules nor the classifier could place: keep only passages clearly related to it. */
+    public Bundle collectForUndetermined(String topic, AdviceContext context) {
+        return collect(topic, context, citationsEnabled(), properties.undeterminedThreshold());
+    }
+
+    private Bundle collect(String topic, AdviceContext context, boolean cite, double threshold) {
+        var bookEvidence = Mono.fromCallable(() -> retrieve(topic, cite, threshold))
                 .subscribeOn(io).timeout(Duration.ofSeconds(3))
                 .onErrorReturn(Books.withStatus(EvidenceStatus.UNAVAILABLE));
         if (topic != null && !topic.isBlank()) bookEvidence = metrics.asyncStage(Stage.BOOKS, bookEvidence);
@@ -81,14 +86,14 @@ public class RunningEvidenceService {
                 .onErrorReturn(Weather.status(EvidenceStatus.UNAVAILABLE)));
     }
 
-    private Books retrieve(String topic, boolean cite) {
+    private Books retrieve(String topic, boolean cite, double threshold) {
         if (topic == null || topic.isBlank()) {
             return Books.withStatus(EvidenceStatus.NOT_REQUESTED);
         }
         if (!knowledge.isAvailable()) {
             return Books.withStatus(EvidenceStatus.UNAVAILABLE);
         }
-        var matches = knowledge.retrieveBookEvidence(UUID.randomUUID().toString(), topic).selected();
+        var matches = knowledge.retrieveBookEvidence(UUID.randomUUID().toString(), topic, threshold).selected();
         List<Source> sources = new ArrayList<>();
         List<CitationCandidate> citationCandidates = new ArrayList<>();
         StringBuilder promptContext = new StringBuilder();
@@ -102,7 +107,7 @@ public class RunningEvidenceService {
             var source = new Source(truncate(title, 160),
                     rawChapter instanceof String chapter ? truncate(chapter, 160) : null);
             if (!sources.contains(source)) sources.add(source);
-            String excerpt = KnowledgeSearchService.bookExcerpt(text);
+            String excerpt = KnowledgeSearchService.bookEvidence(text);
             excerpts.add(excerpt);
             if (cite) {
                 citationCandidates.add(new CitationCandidate(match.getId(), source));

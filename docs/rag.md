@@ -139,7 +139,9 @@ export RAG_REINDEX=true
 
 看到 `phase=INDEXED` 后，以 `RAG_REINDEX=false` 重启并确认 `phase=LOADED`。回滚索引时配对使用 `RAG_CHUNK_MODE=FLAT` 和原路径。每次添加或修改书籍后显式重建。
 
-`RAG_RERANK_ENABLED=true` 对书籍证据的向量候选做进程内重排。初始候选深度为 12，最多取 3 个片段供站点建议使用。`RAG_CITATIONS_ENABLED=true` 在 v1 聊天和站主续聊返回正文编号与 `evidence.knowledge.citations`。旧客户端可直接读正文末尾的参考章节。两个开关默认关闭，可独立验证。书籍正文留在请求内，引用只记录定位信息。 [本机检索评估](evaluation.md#本机书籍人工-golden)
+`RAG_RERANK_ENABLED=true` 对书籍证据的向量候选做进程内重排。初始候选深度为 12，最多取 3 个片段供站点建议使用。重排只在每个片段的前 650 字里做词项匹配，送给模型的片段是最多 1200 字的完整开头，不再截到 650 字。
+
+站点聊天的检索 query 在问题承接上一句时（例如「那碳板呢？」）带上上一条用户问题，单独一问没有足够信息可匹配。规则和分类器都无法归类的非跑步问题不检索书籍，只按需查天气；分类器不可用时改用更严格的阈值，由 `RAG_UNDETERMINED_SIMILARITY_THRESHOLD` 配置，默认 0.6，不低于 `RAG_SIMILARITY_THRESHOLD`。这些判断由 Java 做出，不增加模型调用。`RAG_CITATIONS_ENABLED=true` 在 v1 聊天和站主续聊返回正文编号与 `evidence.knowledge.citations`。旧客户端可直接读正文末尾的参考章节。两个开关默认关闭，可独立验证。书籍正文留在请求内，引用只记录定位信息。 [本机检索评估](evaluation.md#本机书籍人工-golden)
 
 ### 传统索引与旧版问答
 

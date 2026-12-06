@@ -4,7 +4,10 @@ import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.model.ChatModel;
+import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
 import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationContext;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -25,6 +28,7 @@ import static org.mockito.Mockito.verify;
 })
 class MarathonChatHttpTest {
     @LocalServerPort int port;
+    @Autowired ApplicationContext context;
     @MockitoBean ChatModel model;
 
     @Test
@@ -39,5 +43,16 @@ class MarathonChatHttpTest {
                 .jsonPath("$.content").value((String content) -> assertThat(content).contains(
                         "2025", "刘君慧", "01:13:37", "叶瑞", "01:19:47", "方可馨", "www.cqbn.gov.cn"));
         verify(model, never()).call(any(Prompt.class));
+    }
+
+    @Test
+    void exposesHowOldTheServedCalendarIsAndWhereItCameFrom() {
+        var lines = context.getBean(PrometheusMeterRegistry.class).scrape().lines()
+                .filter(line -> line.startsWith("runagent_marathon_calendar")).toList();
+
+        assertThat(lines).anySatisfy(line -> assertThat(line).matches("runagent_marathon_calendar_snapshot_age_seconds[ {].+"))
+                .anySatisfy(line -> assertThat(line).matches("runagent_marathon_calendar_snapshot_file_loaded[ {]0(\\.0)?"));
+        // Neither gauge carries a question, a place or an identifier.
+        assertThat(String.join("\n", lines)).doesNotContain("message=", "city=", "requestId=");
     }
 }

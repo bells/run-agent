@@ -1,6 +1,14 @@
 package cn.watsonzhu.runagent.marathon;
 
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.format.TextStyle;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.stream.Collectors;
 
@@ -13,48 +21,89 @@ import static cn.watsonzhu.runagent.marathon.MarathonService.PodiumResult;
 final class MarathonAnswerText {
     private MarathonAnswerText() {}
 
-    static String calendar(CalendarResult calendar, List<CalendarEntry> events, String project) {
+    private static final ZoneId BEIJING = ZoneId.of("Asia/Shanghai");
+    // The calendar is synced once a day. Three days without a new snapshot is no longer a fresh calendar.
+    private static final long STALE_AFTER_DAYS = 3;
+
+    static String calendar(CalendarResult calendar, List<CalendarEntry> events, String project, Instant now) {
+        // A rejected or unavailable request says nothing about the calendar, so it gets no coverage or age notes.
+        if (calendar.status() == Status.INVALID) return "赛事查询条件有误。请使用有效的月份、地点及全马或半马项目。";
+        if (calendar.status() == Status.UNAVAILABLE) return "赛事日历暂不可用。";
         StringBuilder answer = new StringBuilder();
-        switch (calendar.status()) {
-            case INVALID -> answer.append("赛事查询条件有误。请使用有效的月份、地点及全马或半马项目。");
-            case UNAVAILABLE -> answer.append("赛事日历暂不可用。");
-            case AMBIGUOUS -> answer.append("请指定一个赛事。候选赛事有：")
+        if (calendar.status() == Status.AMBIGUOUS) {
+            answer.append("请指定一个赛事。候选赛事有：")
                     .append(events.stream().map(CalendarEntry::name).distinct().collect(Collectors.joining("、")))
                     .append("。");
-            default -> {
-                if (events.isEmpty()) answer.append("在现有赛历和未来三个月的查询范围内没有匹配的赛事。");
-                for (var entry : events) appendEvent(answer, entry, project);
-                if (calendar.status() == Status.PARTIAL) {
-                    answer.append("\n赛历只覆盖部分查询时段，后续可能还有赛事。");
-                }
+        } else {
+            if (events.isEmpty()) answer.append("在现有赛历和未来三个月的查询范围内没有匹配的赛事。");
+            if (events.size() > 1) answer.append("共 ").append(events.size()).append(" 场赛事，按比赛日期排列。\n");
+            for (var entry : events) appendEvent(answer, entry, project);
+        }
+        var notes = new ArrayList<String>();
+        if (calendar.status() == Status.PARTIAL) {
+            notes.add(calendar.coverageThrough() == null ? "赛历只覆盖部分查询时段，后续可能还有赛事。"
+                    : "赛历目前覆盖至 " + calendar.coverageThrough() + "，之后时段的赛事可能尚未收录。");
+        } else if (calendar.coverageThrough() != null) {
+            notes.add("赛历覆盖至 " + calendar.coverageThrough() + "。");
+        }
+        if (calendar.updatedAt() != null) {
+            LocalDate published = LocalDate.ofInstant(calendar.updatedAt(), BEIJING);
+            long age = ChronoUnit.DAYS.between(published, LocalDate.ofInstant(now, BEIJING));
+            notes.add("数据更新于 " + published + "。");
+            if (age >= STALE_AFTER_DAYS) {
+                notes.add("赛历已 " + age + " 天未更新，比赛日期和报名信息请以赛事官网为准。");
             }
         }
-        if (calendar.coverageThrough() != null) answer.append("\n赛历覆盖至 ").append(calendar.coverageThrough()).append("。");
-        if (calendar.updatedAt() != null) answer.append(" 数据更新于 ").append(calendar.updatedAt()).append("。");
+        // In Markdown a paragraph that follows a list without a blank line belongs to the last item.
+        if (!notes.isEmpty()) answer.append("\n\n").append(String.join("", notes));
         return answer.toString().strip();
     }
 
     private static void appendEvent(StringBuilder answer, CalendarEntry entry, String project) {
         Event event = entry.event();
-        answer.append("\n- ").append(event.year()).append(" 届 ").append(entry.name()).append(" · ")
-                .append(event.city()).append(" · ").append(event.raceDate())
-                .append(event.status() == EventStatus.PLANNED ? "（计划）" : "（已确认）")
-                .append(" · ").append(entry.daysUntilRace() == 0 ? "比赛日为今天" : "还有 " + entry.daysUntilRace() + " 天")
-                .append("（").append(event.timezone()).append("）");
+        ZoneId zone = ZoneId.of(event.timezone());
+        answer.append("\n- **").append(event.year()).append(' ').append(entry.name()).append("**");
+        // 千岛湖马拉松 is held in 杭州, so the city is named only when the race name does not carry it.
+        if (!plain(entry.name()).contains(plain(event.city()))) answer.append("（").append(event.city()).append("）");
+        answer.append("：").append(entry.daysUntilRace() == 0 ? "比赛日就是今天" : "还有 " + entry.daysUntilRace() + " 天")
+                .append("，").append(event.raceDate()).append("（")
+                .append(event.raceDate().getDayOfWeek().getDisplayName(TextStyle.SHORT, Locale.CHINA)).append("）")
+                .append(" · ").append(event.status() == EventStatus.PLANNED ? "待官方确认" : "已确认");
+        var schedule = new ArrayList<String>();
         for (var distance : event.distances()) {
             if (project != null && !distance.name().equals(project)) continue;
             var start = event.startTimes().get(distance);
-            answer.append(" · ").append(distanceName(distance)).append(start == null ? " 开跑时间待公布" : " " + start + " 开跑");
+            // Start times are local to the race. That needs saying only where the clock differs from Beijing.
+            boolean abroad = zone.getRules().getOffset(event.raceDate().atTime(12, 0).toInstant(ZoneOffset.UTC))
+                    != BEIJING.getRules().getOffset(event.raceDate().atTime(12, 0).toInstant(ZoneOffset.UTC));
+            schedule.add(distanceName(distance) + (start == null ? " 开跑时间待公布"
+                    : " " + start + " 开跑" + (abroad ? "（当地时间）" : "")));
         }
-        answer.append(" · 报名截止");
-        if (event.regDeadline() == null) {
-            answer.append("时间未核验");
-        } else {
-            long days = entry.daysUntilRegistrationDeadline();
-            answer.append(" ").append(event.regDeadline())
-                    .append(days < 0 ? "（已过截止）" : days == 0 ? "（今天截止）" : "（还有 " + days + " 天）");
-        }
-        cite(answer, event.source());
+        schedule.add(registration(entry));
+        answer.append("\n  - ").append(String.join(" · ", schedule));
+        answer.append("\n  - 来源：[").append(linkText(event.source().organization())).append("](")
+                .append(linkTarget(event.source().url())).append(")，")
+                .append(LocalDate.ofInstant(event.source().verifiedAt(), BEIJING)).append(" 核验");
+    }
+
+    private static String registration(CalendarEntry entry) {
+        var deadline = entry.event().regDeadline();
+        if (deadline == null) return "报名截止时间未核验";
+        long days = entry.daysUntilRegistrationDeadline();
+        return days < 0 ? "报名已于 " + deadline + " 截止" : days == 0 ? "报名今天截止"
+                : "报名 " + deadline + " 截止（还有 " + days + " 天）";
+    }
+
+    private static String plain(String text) {
+        return java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
+    }
+
+    private static String linkText(String text) {
+        return text.replace("[", "\\[").replace("]", "\\]");
+    }
+
+    private static String linkTarget(String url) {
+        return url.replace("(", "%28").replace(")", "%29").replace(" ", "%20");
     }
 
     static String podium(PodiumResult result) {

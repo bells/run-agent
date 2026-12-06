@@ -1,0 +1,3 @@
+- injury_and_science: Explain practical warm-up, fueling, strength, load reduction and recovery when supported.
+  Do not diagnose. For persistent pain or suspected acute injury, say to stop running and promptly seek care.
+  State that AI advice does not replace sports-medicine or medical diagnosis.

@@ -16,9 +16,13 @@ class EvaluationRunnerTest {
         assertThat(report.metrics()).containsEntry("toolSelectionAccuracy", 1.0).containsEntry("toolArgumentAccuracy", 1.0)
             .containsEntry("workflowRouteAccuracy", 1.0).containsEntry("recallAtK", 1.0).containsEntry("mrr", 1.0);
         assertThat(report.metrics().get("precisionAtK")).isCloseTo(5.0 / 6, within(1e-9));
-        assertThat(report.datasets()).hasSize(8);
+        assertThat(report.datasets()).hasSize(9);
+        // Every site chat case yields one rule result and one scripted result.
+        assertThat(report.caseCounts()).containsEntry("SITE_CHAT", 214);
+        assertThat(report.metrics()).containsEntry("siteChatRuleAccuracy", 1.0).containsEntry("siteChatContractAccuracy", 1.0);
         assertThat(report.metrics()).containsEntry("multiAgentDelegationAccuracy", 1.0).containsEntry("multiAgentCapabilityIsolationAccuracy", 1.0).containsEntry("multiAgentCompletionAccuracy", 1.0);
-        assertThat(Files.readString(directory.resolve("report.md"))).contains("SCRIPTED_MODEL_CONTRACT", "FAKE_EMBEDDING", "DETERMINISTIC_GRAPH", "SCRIPTED_MULTI_AGENT_CONTRACT");
+        assertThat(Files.readString(directory.resolve("report.md"))).contains("SCRIPTED_MODEL_CONTRACT", "FAKE_EMBEDDING", "DETERMINISTIC_GRAPH", "SCRIPTED_MULTI_AGENT_CONTRACT",
+            "DETERMINISTIC_RULES", "SCRIPTED_SITE_CHAT_CONTRACT");
     }
     @Test void retrievalAndCalculationExceptionsBecomeSafeFailedCases() throws Exception {
         var item = new EvaluationModels.RagCase("rag-fault", "synthetic", java.util.Set.of("a"), 2, false, 1, 1);

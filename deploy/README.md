@@ -72,13 +72,23 @@ sudo journalctl -u run-agent-logs.service
 
 使用支持 DeepSeek `thinking` 参数的网关时，可将 `RUN_AGENT_SITE_CHAT_INTENT_MODEL_DISABLE_THINKING` 设为 `true`。它只影响站点结构化分类，默认是 `false`。
 
+分类结果经 Java 校验后才采用，校验接受模型的几种等价写法，避免把正确的意图丢掉：非站主意图下字段全为空的 `activity` 对象和多余的 `trainingAdvice` 都按「无」处理；访客询问自己的记录并附带要建议时照常采纳，主机先回答没有个人数据；英文问句里的裸年份（如 `in 2025`）按该年的站主统计查询；赛事需求与意图矛盾时（例如既问赛道又问赛前补给）按需求对齐。2026-12-06 用线上同款模型复测，这些校验让与标签一致的分类调用从 66% 升到 93% 以上。
+
+承接上一句的追问（例如「为什么要练这么慢？」）不按非跑步问题处理：即使规则和分类器都无法归类，也用上一条问题加本句检索书籍。「那去年比呢」这类同比追问在分类之前就由统计快照回答。
+
+规则无法归类的请求在做结构化分类的同时并行读取书籍证据，省去分类之后再检索的一次等待，本机实测一次检索约 50 毫秒。分类结果改判为赛事、非跑步问题或需要天气预报时，预取结果不被采用，按最终路由重新取证据。未被采用而仍在进行的检索不中断，由证据收集自带的 3 秒超时约束：中断会让嵌入调用以失败收场，被记成一次检索失败并留下一条没有接收者的错误日志。请求本身失败或超时时才中断。预取只包含书籍检索，不发起天气查询。
+
+系统提示由三部分组成：核心规则、按需加入的天气规则，以及已校验意图自己的规则（`prompts/site-chat/`）。修改某个意图的回答要求时改对应的文件，不要把多个意图的规则写回核心文件。追问只在缺少会改变答案的事实时提出，且最多一个。
+
+书籍检索的三条规则由 Java 执行。承接上一句的追问（例如「那碳板呢？」）在检索时带上上一条用户问题；送给模型的片段是最多 1200 字的完整开头，重排仍只看每个片段的前 650 字；规则和分类器都无法归类的非跑步问题不检索书籍。分类器不可用或超时，而规则也无法归类时，改用更严格的阈值 `RAG_UNDETERMINED_SIMILARITY_THRESHOLD`（默认 `0.6`，不低于 `RAG_SIMILARITY_THRESHOLD`）。
 ## 引用回答的长度与降级
 
 启用 `RAG_CITATIONS_ENABLED=true` 后，书籍类回答由模型输出带引用的段落，输出上限为 3000 token，普通回答为 1500。输出被截断时，服务保留其中完整的段落并在回答末尾说明；没有一个可用段落时，剩余请求时间不少于 10 秒才会再生成一次不带编号引用的普通回答，否则返回 `502 AI_SERVICE_ERROR`。只有模型主动返回空段落才显示「书籍依据不足」。伪造的引用编号和模型自写的引用标记仍整段丢弃，降级后的回答同样要先通过原文校验。
 
 使用支持 DeepSeek `thinking` 参数的网关时，可将 `RUN_AGENT_SITE_CHAT_ANSWER_DISABLE_THINKING` 设为 `true`，在回答生成时关闭推理，避免推理占用输出预算。默认是 `false`，不影响分类和赛事抽取各自的开关。
 
-`runagent_chat_cited_answer_total` 按 `outcome` 区分 `parsed`、`salvaged`、`declined`、`rejected`、`fallback` 和 `fallback_failed`，除 `parsed` 外都同时计入 `runagent_chat_degraded_total` 的 `model` 阶段。应用日志对每次非流式回答生成记录一行 `Site chat answer`，只含结束原因、token 用量和耗时。2026-12-06 的线上探测中，需要长答案的训练类问题都返回了依据不足；发布后用同类问题确认 `fallback` 及以上结果趋近于零。
+以 SSE 发起的请求，带引用的回答按段落流出：每个段落通过引用校验和原文校验后立即作为 `delta` 发出，有不利天气提示时提示先发出，`done` 里的 `content` 仍是完整回答。被判定为照搬原文的段落不会发出，其后的段落也不再生成，此时返回固定说明并计入 `excerpt_blocked`。首个 `delta` 的耗时见 `runagent_chat_stream_first_delta_seconds`。
+`runagent_chat_cited_answer_total` 按 `outcome` 区分 `parsed`、`salvaged`、`declined`、`rejected`、`fallback` 和 `fallback_failed`，除 `parsed` 外都同时计入 `runagent_chat_degraded_total` 的 `model` 阶段。应用日志对每次引用回答生成记录一行 `Site chat answer`，流式和非流式都有，只含结束原因、token 用量和耗时。流式回答在最后一段之后短暂等待供应商的收尾帧，以取得真实的结束原因和用量；供应商没有上报用量时记 `unknown`，不记 0。2026-12-06 的线上探测中，需要长答案的训练类问题都返回了依据不足；发布后用同类问题确认 `fallback` 及以上结果趋近于零。
 
 ## 生产指标与任务告警
 
@@ -87,19 +97,34 @@ sudo journalctl -u run-agent-logs.service
 | Prometheus job | 抓取路径 | 内容 |
 | --- | --- | --- |
 | `runagent` | `/actuator/prometheus` | Spring、JVM、HTTP 及聊天业务指标 |
-| `runagent-jobs` | `/jobs/metrics` | 成绩补采和破三快照任务的最近成功时间及最后一次结果 |
+| `runagent-jobs` | `/jobs/metrics` | 成绩补采、破三快照和赛历快照任务的最近成功时间及最后一次结果 |
 
 `runagent_chat_duration_seconds_count` 按 `intent` 和 `outcome` 区分有来源、部分证据、无证据、待补充及降级。HTTP 状态和请求总耗时仍以 `http_server_requests_seconds_*` 为准。`runagent_chat_stage_duration_seconds_*` 提供各阶段耗时，`runagent_chat_evidence_total` 和 `runagent_chat_degraded_total` 记录证据结果和降级。指标使用固定枚举，不包含请求 ID、问题、姓名或正文。聊天业务时长记录应用执行，可能晚于外层 HTTP 超时。
 
-把 `monitoring/run-agent.rules.yml` 的规则组加入现有 Prometheus 配置，保留 Alertmanager 的已有路由。`runagent_job_last_result` 的 `1` 表示成功，`0` 表示失败，`-1` 表示没有观察到历史完成。失败持续两分钟触发告警，最近成功超过 26 小时持续十分钟触发超期告警。候选数为零、快照校验后无需更新都算成功。发布前用 `promtool test rules monitoring/run-agent.rules.test.yml` 验证规则。上线后核对两条目标为 `UP`，并检查每项任务的最近成功时间与告警健康状态。
+站点聊天的流式回答用 `runagent_chat_stream_first_delta_seconds` 记录从请求开始到第一个 `delta` 的耗时，按 `intent` 区分，直方图桶为 1、2、3、5 秒；目标是在 2 秒内发出第一段文字。
 
-香港使用已有的 `docker_default` 网桥和 `run-agent-metrics-bridge.service`。更改抓取配置前备份 `/home/docker/prometheus.yml` 和 `/home/docker/alerts.rules`，用现有容器中的 `promtool` 校验后热加载。回退时恢复备份并重新加载 Prometheus。桥接服务依赖宿主机持久日志，两项任务日志应覆盖至少一个完整运行周期。
+启用赛事模块后，`runagent_marathon_calendar_snapshot_age_seconds` 是应用当前使用的赛历快照的年龄，`runagent_marathon_calendar_snapshot_file_loaded` 为 `1` 表示读到的是同步文件而不是随 JAR 发布的内置赛历。两项都没有标签。安装与排查见 [赛历快照定时同步](../docs/marathon-calendar-schedule.md)。
+
+把 `monitoring/run-agent.rules.yml` 的规则组加入现有 Prometheus 配置，保留 Alertmanager 的已有路由。`runagent_job_last_result` 的 `1` 表示成功，`0` 表示失败，`-1` 表示没有观察到历史完成。失败持续两分钟触发告警，最近成功超过 26 小时持续十分钟触发超期告警。候选数为零、快照校验后无需更新都算成功。`RunAgentMarathonCalendarStale` 在赛历快照年龄超过 26 小时持续十分钟后触发，它由应用上报，不依赖任务是否安装。发布前用 `promtool test rules monitoring/run-agent.rules.test.yml` 验证规则。上线后核对两条目标为 `UP`，并检查每项任务的最近成功时间与告警健康状态。
+
+香港使用已有的 `docker_default` 网桥和 `run-agent-metrics-bridge.service`。更改抓取配置前备份 `/home/docker/prometheus.yml` 和 `/home/docker/alerts.rules`，用现有容器中的 `promtool` 校验后热加载。回退时恢复备份并重新加载 Prometheus。桥接服务依赖宿主机持久日志和任务 journal，各任务记录应覆盖至少一个完整运行周期。更新桥接脚本后重启 `run-agent-metrics-bridge.service`。
 
 ## 生产探测
 
 `bash deploy/smoke-public.sh` 检查首页、汇总页和两条 API 的访问策略。启用 `RUN_AGENT_PUBLIC_API_ENABLED=true` 时验证匿名统计和聊天参数校验，其余配置验证匿名拒绝。GitHub Actions 定时运行探测。
 
 部署后按变更范围补做真实请求。年度统计检查明确年份及相对年份是否指向同一日期区间，数字与公开训练汇总一致。赛事名单检查届次、赛前名单语义和来源链接。版本化聊天分别核对 JSON 和 SSE，确定性答复允许直接发出 `done`。连续测试聊天时，按同一访问范围至少 4 秒的全局起始间隔发请求，遇到 `429` 等待再试。授权站主的会话与私有统计单独验收，记录请求 ID 和结果状态即可。
+
+用评测集做整批复测，下面三个任务都以匿名访客身份请求，只出报告，不修改任何配置。
+
+```bash
+SITE_CHAT_PROBE_BASE_URL=https://run.watsonzhu.cn ./gradlew siteChatProbe
+SITE_CHAT_PROBE_BASE_URL=https://run.watsonzhu.cn SITE_CHAT_PROBE_ID_PREFIX=training- ./gradlew siteChatProbe
+```
+
+探测器与真实访客共用当日配额，每条用例间隔 4.2 秒；连续三次被限流后，余下用例记为 `RATE_LIMITED`，不继续等待。全部 107 条需要十几分钟，访客日配额默认 40，所以整批复测要先临时提高 `RUN_AGENT_PUBLIC_CHAT_DAILY_LIMIT`，或用前缀分批。报告在 `build/reports/run-agent-evaluation/site-chat/probe/`，控制台列出未达标用例漏掉的期望名称。
+
+2026-12-06 改动前的基线以匿名访客身份对 `https://run.watsonzhu.cn` 探测：107 条中 21 条通过，17 条行为不符（集中在训练类和站主类），其余 69 条在日配额用尽后被限流，没有拿到回答。结果见 [站点聊天评测集](../docs/evaluation.md#站点聊天评测集)。
 
 2026-12-06 的香港发布 `bb1ba96d55df-64f89d9c67d4` 使用 RunAgent `bb1ba96` 与 Running MCP `e5109f3`，两个容器健康。公网核对了「前年」「2024 年」「23 年」和 2026 上马精英名单，覆盖同源 JSON 与 SSE `done`。[RunAgent CI](https://github.com/bells/run-agent/actions/runs/47588106253)
 

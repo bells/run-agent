@@ -38,7 +38,8 @@ import static cn.watsonzhu.runagent.evaluation.EvaluationModels.*;
 public final class EvaluationFixtures implements AutoCloseable {
     static final JsonMapper JSON = new JsonMapper();
     static final List<String> FILES = List.of("tool-cases.json", "rag-cases.json", "workflow-cases.json",
-        "synthetic-knowledge.json", "synthetic-activities.json", "model-scripts.json", "multi-agent-cases.json", "multi-agent-model-scripts.json");
+        "synthetic-knowledge.json", "synthetic-activities.json", "model-scripts.json", "multi-agent-cases.json", "multi-agent-model-scripts.json",
+        "site-chat-cases.json");
     private final Map<String, JsonNode> datasets = new TreeMap<>();
     private final Map<String, DatasetIdentity> identities = new TreeMap<>();
     private final Path activities;

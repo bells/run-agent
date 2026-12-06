@@ -317,7 +317,7 @@ public final class MarathonChat {
                 .filter(entry -> race == null || year == null || hasDate || podium || entry.event().year() == year)
                 .toList();
         String content = podiumText.isEmpty() ? "" : podiumText + "\n\n";
-        content += MarathonAnswerText.calendar(calendar, entries, distance);
+        content += MarathonAnswerText.calendar(calendar, entries, distance, clock.instant());
         var calendarOutcome = outcome(calendar.status());
         var outcome = podiumResult == null
                 ? (entries.isEmpty() && calendarOutcome == SOURCED ? NO_EVIDENCE : calendarOutcome) : podiumOutcome;
@@ -477,7 +477,7 @@ public final class MarathonChat {
         var stated = DATE.matcher(text);
         if (stated.find() && !event.raceDate().equals(parseDate(stated, event.year()))) return Optional.empty();
         return Optional.of(new RacePreparation(name, event.raceDate())
-                .reply(MarathonAnswerText.calendar(calendar, entries, distance), event.city()));
+                .reply(MarathonAnswerText.calendar(calendar, entries, distance, clock.instant()), event.city()));
     }
 
     private Optional<Reply> update(String text, boolean owner, String requestId) {

@@ -1,0 +1,2 @@
+- undetermined: The question could not be placed in a running category. Answer a running question with conservative,
+  practical advice. For any other topic, say briefly that this assistant covers running, and do not answer it.

@@ -41,7 +41,7 @@ public class SiteChatIntentRouter {
             + "(?!\\s*(?:[0-9一二三四五六七八九十]+\\s*月|初|底|末|中|前|后|内|以来))度?";
     private static final Pattern ANNUAL = Pattern.compile(ANNUAL_PERIOD);
     private static final Pattern FOLLOW_UP = Pattern.compile(
-            "^(?:那|刚才|上次|之前|同样|还有|再查|接着|换成|他|她)"
+            "^(?:那|刚才|上次|之前|同样|还有|再查|接着|换成|他|她|为什么)"
                     + "|^(?:今年|去年|本月|上月|这周|上周|跑量|次数|里程|配速|全马|半马|"
                     + ANNUAL_PERIOD + ")(?:的)?呢[？?。]?$");
     private static final Pattern SCOPE_REFERENCE = Pattern.compile(
@@ -60,6 +60,7 @@ public class SiteChatIntentRouter {
                     + "|(?:最近|过去|近|这)\\s*的?\\s*(?:[0-9一二两三四五六七八九十百零]+\\s*天|(?:一|1)?个?(?:月|周|星期))");
     private static final Pattern VAGUE_PERIOD = Pattern.compile("最近|过去|近期");
     private static final Pattern DAYS = Pattern.compile("([0-9]+|[零一二两三四五六七八九十百]+)\\s*天");
+    private static final Pattern BARE_YEAR = Pattern.compile("(?<![0-9])[0-9]{4}(?![0-9])");
     private static final Pattern CALENDAR = Pattern.compile(
             "今年|本年|年头|年初|开年|去年|上年|上一年|上(?:一?个)?月|本月|这个月|本周|这周|上周");
     private static final Pattern TEMPORAL_TEXT = Pattern.compile("年|月|周|星期|天|日|近期|最近|过去|这段时间|这阵子|[0-9]{4}-");
@@ -97,8 +98,8 @@ public class SiteChatIntentRouter {
         previous = previous.subList(Math.max(0, previous.size() - 2), previous.size());
         String context = String.join("\n", previous);
         try {
-            var decision = metrics.stage(Stage.SITE_INTENT_MODEL, () -> Mono.fromCallable(() -> classify(message, context))
-                    .subscribeOn(Schedulers.boundedElastic()).block(TIMEOUT));
+            Decision decision = aligned(normalized(metrics.stage(Stage.SITE_INTENT_MODEL,
+                    () -> Mono.fromCallable(() -> classify(message, context)).subscribeOn(Schedulers.boundedElastic()).block(TIMEOUT))));
             if (decision != null && valid(decision, message, previous)) {
                 return Optional.of(keepLocationPublic(decision, message, previous));
             }
@@ -127,6 +128,35 @@ public class SiteChatIntentRouter {
         }
     }
 
+    /**
+     * Only the owner's statistics route reads the activity and the advice flag. For any other intent the model is told
+     * to leave both out, but it sometimes fills them, which must not cost it a correct intent.
+     */
+    private static Decision normalized(Decision decision) {
+        if (decision == null) return null;
+        Activity activity = decision.activity();
+        boolean empty = activity != null && activity.subject() == null && activity.metric() == null && activity.period() == null
+                && activity.periodText() == null && activity.days() == null && activity.startDate() == null
+                && activity.endDate() == null && activity.distanceType() == null;
+        boolean otherIntent = decision.intent() != Intent.OWNER_ACTIVITY;
+        if (!(otherIntent ? activity != null || decision.trainingAdvice() : empty)) return decision;
+        return new Decision(decision.intent(), null, false, decision.forecast(), decision.publicRaceNeed());
+    }
+
+    /**
+     * A public race need already says which of the two race-related intents it serves. A question about a named race
+     * that also asks about preparation may get the other one, and the need is the more specific reading.
+     */
+    private static Decision aligned(Decision decision) {
+        // No permit or no usable output leaves nothing to align, and the rules keep the route.
+        if (decision == null) return null;
+        var need = decision.publicRaceNeed();
+        Intent intent = decision.intent();
+        if (need == null || intent != Intent.RACE_AND_ATHLETE_INFO && intent != Intent.PERSONAL_TRAINING_DECISION
+                || intent == need.intent()) return decision;
+        return new Decision(need.intent(), decision.activity(), decision.trainingAdvice(), decision.forecast(), need);
+    }
+
     private static boolean valid(Decision decision, String message, List<String> previous) {
         if (decision.intent() == null) return false;
         if (decision.publicRaceNeed() != null && decision.intent() != decision.publicRaceNeed().intent) return false;
@@ -138,7 +168,8 @@ public class SiteChatIntentRouter {
         boolean self = SELF.matcher(latest).find() || !explicitOwner && SELF.matcher(lastSubject).find();
         boolean owner = !self && (explicitOwner || SiteChatRoute.mentionsOwner(lastSubject));
         if (activity == null) return owner && !decision.trainingAdvice();
-        if (activity.subject() == Subject.SELF) return self && !decision.trainingAdvice();
+        // The host answers a visitor's own records before any advice, so advice does not make the subject invalid.
+        if (activity.subject() == Subject.SELF) return self;
         if (activity.subject() != Subject.SITE_OWNER || !owner || activity.metric() == null) return false;
         if (activity.metric() == Metric.PERSONAL_BEST) {
             return activity.distanceType() != null && activity.period() == null && !SiteTrainingChat.bestClauseHasPeriod(latest)
@@ -174,13 +205,18 @@ public class SiteChatIntentRouter {
 
     private static boolean validPeriod(Activity activity, String latest, List<String> previous) {
         String phrase = activity.periodText() == null ? "" : normalize(activity.periodText());
-        if (phrase.length() > 100 || !TEMPORAL_TEXT.matcher(phrase).find()) return false;
+        // An English question names a bare year ("in 2025"), and the model copies it without 年.
+        boolean bareYear = activity.period() == Period.CALENDAR_YEAR && phrase.matches("[0-9]{4}");
+        if (phrase.length() > 100 || !bareYear && !TEMPORAL_TEXT.matcher(phrase).find()) return false;
         String source = mentionsPeriod(latest) || !refersToPrevious(latest) ? latest : previousPeriod(previous);
         if (!source.contains(phrase)) return false;
         Set<LocalDate> dates = absoluteDates(source);
         var annual = ANNUAL.matcher(source).results().map(match -> match.group()).distinct().toList();
         if (activity.period() == Period.CALENDAR_YEAR) {
-            return dates.isEmpty() && annual.equals(List.of(phrase)) && activity.days() == null
+            // An English question has no 年 to anchor on, so the year is looked for as a number of its own.
+            boolean sameYear = bareYear ? BARE_YEAR.matcher(source).results().map(match -> match.group()).distinct().toList()
+                    .equals(List.of(phrase)) : annual.equals(List.of(phrase));
+            return dates.isEmpty() && sameYear && activity.days() == null
                     && activity.startDate() == null && activity.endDate() == null
                     && !hasExplicitPeriod(source.replace(phrase, ""));
         }
@@ -275,6 +311,7 @@ public class SiteChatIntentRouter {
         LINEUP(Intent.RACE_AND_ATHLETE_INFO), RACE_WEEK_PREPARATION(Intent.PERSONAL_TRAINING_DECISION);
         private final Intent intent;
         PublicRaceNeed(Intent intent) { this.intent = intent; }
+        Intent intent() { return intent; }
     }
 
     public record Decision(Intent intent, Activity activity, boolean trainingAdvice, boolean forecast,

@@ -68,7 +68,9 @@ class MarathonChatControllerTest {
         String question = "我12月28日参加重庆半马，比赛当天天气怎么样？赛前怎么训练？";
         when(evidence.collect(eq(question), eq(new AdviceContext("重庆", LocalDateTime.parse("2026-12-27T08:30")))))
                 .thenReturn(RunningEvidenceService.Bundle.empty());
-        when(agent.privateChat(eq(question), contains("2026-12-27"))).thenReturn("赛前可以逐步降低训练量。");
+        // The race city and start time make this a forecast question, so the answer prompt carries the weather rules.
+        when(agent.privateChat(eq(question), contains("2026-12-27"), eq(List.of()), isNull(), eq(true)))
+                .thenReturn("赛前可以逐步降低训练量。");
 
         post(question, TOKEN).expectStatus().isOk().expectBody()
                 .jsonPath("$.content").value(String.class, content -> assertThat(content)

@@ -5,6 +5,9 @@ import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import cn.watsonzhu.runagent.controller.PrivateChatController;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
@@ -76,8 +79,196 @@ class SiteChatHybridRouteTest {
         when(marathons.resolvePublicRace(eq(cn.watsonzhu.runagent.service.SiteChatIntentRouter.PublicRaceNeed.LINEUP),
                 eq(message), eq(false), anyString())).thenReturn(Optional.of(new MarathonChat.Reply(
                         "来自本届参赛名单", "", false, AdviceContext.NONE, "", false, MarathonChat.EvidenceOutcome.SOURCED)));
-        chat(Map.of("message", message), false).jsonPath("$.content").isEqualTo("来自本届参赛名单");
-        verifyNoInteractions(statistics, evidence);
+        chat(Map.of("message", message), false).jsonPath("$.content").isEqualTo("来自本届参赛名单")
+                .jsonPath("$.evidence").doesNotExist();
+        verifyNoInteractions(statistics);
+    }
+
+    @Test
+    void bookEvidenceIsCollectedWhileTheClassifierRuns() throws InterruptedException {
+        var retrievalStarted = new CountDownLatch(1);
+        when(evidence.collect(anyString(), eq(AdviceContext.NONE))).thenAnswer(call -> {
+            retrievalStarted.countDown();
+            return RunningEvidenceService.Bundle.empty();
+        });
+        when(model.call(any(Prompt.class))).thenAnswer(call -> {
+            // The classifier answers only once retrieval has started, which it can only do if they run side by side.
+            assertThat(retrievalStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            return reply("""
+                    {"intent":"INJURY_AND_SCIENCE","activity":null,"trainingAdvice":false,"forecast":false}
+                    """);
+        }).thenReturn(reply("放松跑有助于恢复。"));
+
+        chat(Map.of("message", "跑完步第二天腿特别沉，正常吗？"), false).jsonPath("$.content")
+                .isEqualTo("放松跑有助于恢复。");
+
+        verify(evidence).collect("跑完步第二天腿特别沉，正常吗？", AdviceContext.NONE);
+        verify(evidence, never()).collectForUndetermined(anyString(), any());
+    }
+
+    @Test
+    void aPrefetchTheRouteLeavesUnusedFinishesOnItsOwn() throws InterruptedException {
+        var retrievalStarted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var retrievalFinished = new CountDownLatch(1);
+        var interrupted = new AtomicBoolean();
+        when(evidence.collect(anyString(), eq(AdviceContext.NONE))).thenAnswer(call -> {
+            retrievalStarted.countDown();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException cancelled) {
+                interrupted.set(true);
+            } finally {
+                retrievalFinished.countDown();
+            }
+            return RunningEvidenceService.Bundle.empty();
+        });
+        // A visitor asking about their own state is answered without the books while that retrieval is still running.
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"OWNER_ACTIVITY","activity":{"subject":"SELF","metric":"SUMMARY","period":"RECENT","periodText":"最近"},
+                 "trainingAdvice":true,"forecast":false}
+                """));
+
+        chat(Map.of("message", "我最近跑步状态怎么样，该怎么调整？"), false);
+
+        assertThat(retrievalStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        release.countDown();
+        assertThat(retrievalFinished.await(5, TimeUnit.SECONDS)).isTrue();
+        // Interrupted, the embedding call would fail and be logged as a retrieval failure nobody is waiting for.
+        assertThat(interrupted).isFalse();
+    }
+
+    @Test
+    void aRequestThatFailsStopsThePrefetchItStarted() throws InterruptedException {
+        var retrievalFinished = new CountDownLatch(1);
+        var interrupted = new AtomicBoolean();
+        when(evidence.collect(anyString(), eq(AdviceContext.NONE))).thenAnswer(call -> {
+            try {
+                new CountDownLatch(1).await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException cancelled) {
+                interrupted.set(true);
+            } finally {
+                retrievalFinished.countDown();
+            }
+            return RunningEvidenceService.Bundle.empty();
+        });
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"UNDETERMINED","activity":null,"trainingAdvice":false,"forecast":false}
+                """));
+        when(evidence.collectForUndetermined(null, AdviceContext.NONE)).thenThrow(new IllegalStateException("retrieval failed"));
+
+        var controller = context.getAutowireCapableBeanFactory().createBean(PrivateChatController.class);
+        WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
+                .bodyValue(Map.of("message", "把 running 翻译成中文")).exchange().expectStatus().is5xxServerError();
+
+        assertThat(retrievalFinished.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(interrupted).isTrue();
+    }
+
+    @Test
+    void aRaceWeekNeedAlignsAContradictingRaceIntent() {
+        String message = "上马的赛道难不难，比赛日补给注意什么？";
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"RACE_AND_ATHLETE_INFO","activity":null,"trainingAdvice":false,"forecast":false,
+                 "publicRaceNeed":"RACE_WEEK_PREPARATION"}
+                """));
+        when(marathons.resolvePublicRace(eq(cn.watsonzhu.runagent.service.SiteChatIntentRouter.PublicRaceNeed.RACE_WEEK_PREPARATION),
+                eq(message), eq(false), anyString())).thenReturn(Optional.of(new MarathonChat.Reply("来自本届赛事公告", "", false,
+                        AdviceContext.NONE, "", false, MarathonChat.EvidenceOutcome.SOURCED)));
+
+        chat(Map.of("message", message), false).jsonPath("$.content").isEqualTo("来自本届赛事公告");
+    }
+
+    @Test
+    void aFollowUpTheClassifierCannotPlaceStillSearchesThePreviousTopic() {
+        String question = "为什么要练这么慢？";
+        String combined = "轻松跑应该跑多快？\n" + question;
+        when(evidence.collect(combined, AdviceContext.NONE)).thenReturn(new RunningEvidenceService.Bundle(
+                RunningEvidenceService.Bundle.empty().evidence(), "PREVIOUS_TOPIC_BOOKS", List.of()));
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"UNDETERMINED","activity":null,"trainingAdvice":false,"forecast":false}
+                """)).thenAnswer(call -> {
+            Prompt prompt = call.getArgument(0);
+            assertThat(prompt.getInstructions()).anySatisfy(message ->
+                    assertThat(message.getText()).contains("PREVIOUS_TOPIC_BOOKS"));
+            return reply("轻松跑的速度让你能说完整的句子。");
+        });
+
+        chat(Map.of("message", question, "history", List.of(
+                Map.of("role", "user", "content", "轻松跑应该跑多快？"),
+                Map.of("role", "assistant", "content", "放松跑。"))), false).jsonPath("$.content")
+                .isEqualTo("轻松跑的速度让你能说完整的句子。");
+
+        verify(evidence).collect(combined, AdviceContext.NONE);
+        verify(evidence, never()).collectForUndetermined(any(), any());
+    }
+
+    @Test
+    void anActivityWhoseFieldsAreAllNullDoesNotCostTheClassifierItsDecision() {
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"GEAR_AND_METRICS","activity":{"subject":null,"metric":null,"period":null,"periodText":null,
+                 "days":null,"startDate":null,"endDate":null,"distanceType":null},"trainingAdvice":false,"forecast":false}
+                """)).thenAnswer(call -> {
+            Prompt prompt = call.getArgument(0);
+            assertThat(prompt.getSystemMessage().getText()).contains("Initial intent: gear_and_metrics");
+            return reply("轻量鞋适合平坦路面。");
+        });
+
+        chat(Map.of("message", "如何挑选石板路穿的轻量鞋？"), false).jsonPath("$.content").isEqualTo("轻量鞋适合平坦路面。");
+
+        verify(model, times(2)).call(any(Prompt.class));
+    }
+
+    @Test
+    void aVisitorAskingAboutOwnRecordsWithAdviceIsToldThereIsNoPersonalData() {
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"OWNER_ACTIVITY","activity":{"subject":"SELF","metric":"SUMMARY","period":"RECENT","periodText":"最近"},
+                 "trainingAdvice":true,"forecast":false}
+                """));
+
+        chat(Map.of("message", "我最近跑步状态怎么样，该怎么调整？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("没有你的个人跑步记录"));
+
+        verify(model).call(any(Prompt.class));
+        verifyNoInteractions(statistics);
+    }
+
+    @Test
+    void anEnglishQuestionAboutAYearIsAnsweredWithThatYearsStatistics() {
+        var start = LocalDate.of(2025, 1, 1);
+        var end = LocalDate.of(2025, 12, 31);
+        publicSummary(start, end);
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"OWNER_ACTIVITY","activity":{"subject":"SITE_OWNER","metric":"DISTANCE","period":"CALENDAR_YEAR",
+                 "periodText":"2025"},"trainingAdvice":false,"forecast":false}
+                """));
+
+        chat(Map.of("message", "How many kilometres did Watson run in 2025?"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("2025-01-01 至 2025-12-31", "40.00 公里"));
+
+        verify(statistics).publicSummary(start, end);
+        verify(model).call(any(Prompt.class));
+    }
+
+    @Test
+    void anUnrelatedQuestionIsAnsweredWithoutTheBooksReadBeforeClassification() {
+        String question = "把 running 翻译成中文";
+        when(evidence.collect(question, AdviceContext.NONE)).thenReturn(new RunningEvidenceService.Bundle(
+                RunningEvidenceService.Bundle.empty().evidence(), "PREFETCHED_BOOKS", List.of()));
+        when(evidence.collectForUndetermined(null, AdviceContext.NONE)).thenReturn(RunningEvidenceService.Bundle.empty());
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"UNDETERMINED","activity":null,"trainingAdvice":false,"forecast":false}
+                """)).thenAnswer(call -> {
+            Prompt prompt = call.getArgument(0);
+            assertThat(prompt.getInstructions()).allSatisfy(message ->
+                    assertThat(message.getText()).doesNotContain("PREFETCHED_BOOKS"));
+            return reply("这个助手只覆盖跑步相关的话题。");
+        });
+
+        chat(Map.of("message", question), false).jsonPath("$.content").isEqualTo("这个助手只覆盖跑步相关的话题。");
+
+        verify(evidence).collect(question, AdviceContext.NONE);
+        verify(evidence).collectForUndetermined(null, AdviceContext.NONE);
     }
 
     @Test
@@ -253,6 +444,18 @@ class SiteChatHybridRouteTest {
     }
 
     @Test
+    void aBlankClassifierAnswerKeepsTheRuleRoute() {
+        // A provider that answers with nothing is handled like a failed call: the rules keep the route.
+        when(model.call(any(Prompt.class))).thenReturn(reply(""));
+
+        chat(Map.of("message", "站主跑量怎么样？"), false).jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("补充要查的跑步统计区间"));
+
+        verify(model).call(any(Prompt.class));
+        verifyNoInteractions(statistics);
+    }
+
+    @Test
     void aFollowUpAboutTheVisitorDoesNotReuseTheSiteOwnerScope() {
         when(model.call(any(Prompt.class))).thenReturn(reply("""
                 {"intent":"OWNER_ACTIVITY","trainingAdvice":false,"forecast":false,"activity":{
@@ -353,11 +556,13 @@ class SiteChatHybridRouteTest {
                 {"intent":"RACE_AND_ATHLETE_INFO","activity":null,"trainingAdvice":false,"forecast":false}
                 """));
 
+        // Books may already have been read before the classifier placed the question, but a race answer carries none.
         chat(Map.of("message", "那位选手上回第几个冲线？"), false).jsonPath("$.content")
-                .value(String.class, content -> assertThat(content).contains("可核验赛事资料"));
+                .value(String.class, content -> assertThat(content).contains("可核验赛事资料"))
+                .jsonPath("$.evidence").doesNotExist();
 
         verify(model).call(any(Prompt.class));
-        verifyNoInteractions(statistics, evidence);
+        verifyNoInteractions(statistics);
     }
 
     @Test

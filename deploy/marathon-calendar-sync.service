@@ -1,0 +1,15 @@
+[Unit]
+Description=Refresh the RunAgent marathon calendar snapshot
+
+[Service]
+Type=oneshot
+Environment=TZ=Asia/Shanghai
+# No bytecode cache beside the scripts, so the checkout stays identical to the committed files.
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=%h/.config/run-agent/marathon-calendar-sync.env
+# The calendar job has its own reviewed checkout, so updating or removing another job cannot break it.
+ExecStart=/usr/bin/python3 -I %h/.local/share/run-agent/marathon-calendar-sync-job/deploy/marathon-calendar-sync.py
+TimeoutStartSec=5min
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=true

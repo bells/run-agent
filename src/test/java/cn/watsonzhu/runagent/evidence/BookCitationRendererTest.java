@@ -49,4 +49,26 @@ class BookCitationRendererTest {
         assertThat(rejected.usable()).isFalse();
         assertThat(BookCitationRenderer.render(null, CANDIDATES).usable()).isFalse();
     }
+
+    @Test
+    void withholdsACopiedPassageAndEverythingAfterIt() {
+        var render = new BookCitationRenderer.Stream(CANDIDATES, text -> !text.contains("整段照抄"));
+
+        assertThat(render.accept(new CitedBookAnswer.Paragraph("第一段。", List.of("E1")))).isEqualTo("第一段。 [1]");
+        assertThat(render.accept(new CitedBookAnswer.Paragraph("这一段整段照抄了书。", List.of("E1")))).isNull();
+        assertThat(render.accept(new CitedBookAnswer.Paragraph("第三段。", List.of()))).isNull();
+
+        var answer = render.finish(false);
+        assertThat(render.blocked()).isTrue();
+        assertThat(answer.usable()).isTrue();
+        assertThat(answer.content()).isEqualTo("第一段。 [1]\n\n参考章节\n\n[1] 《合成训练指南》 · 训练节奏");
+    }
+
+    @Test
+    void aCopiedFirstParagraphLeavesNothingToRender() {
+        var answer = BookCitationRenderer.render(new CitedBookAnswer(List.of(
+                new CitedBookAnswer.Paragraph("整段照抄。", List.of("E1")))), CANDIDATES, text -> false);
+
+        assertThat(answer.usable()).isFalse();
+    }
 }

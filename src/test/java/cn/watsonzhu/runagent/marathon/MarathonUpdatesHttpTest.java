@@ -78,7 +78,7 @@ class MarathonUpdatesHttpTest {
         when(evidence.collectForChat(anyString(), eq(AdviceContext.forRacePreparation("深圳", LocalDate.parse("2026-12-06")))))
                 .thenReturn(new RunningEvidenceService.Bundle(RunningEvidenceService.Bundle.empty().evidence(),
                         "[E1] 合成资料", List.of("合成资料"), List.of(candidate)));
-        when(agent.privateChatWithBookCitations(eq(question), anyString(), anyList())).thenReturn(
+        when(agent.privateChatWithBookCitations(eq(question), anyString(), anyList(), any(), eq(true))).thenReturn(
                 new CitedGeneration(new CitedBookAnswer(List.of(new CitedBookAnswer.Paragraph("伪造的归因", List.of("E9")))),
                         CitedGeneration.Outcome.PARSED));
         post(null, clock, Map.of("message", question)).expectStatus().isOk().expectBody()
@@ -107,7 +107,7 @@ class MarathonUpdatesHttpTest {
                 .thenReturn(new RunningEvidenceService.Bundle(new RunningEvidenceService.Evidence(
                         new RunningEvidenceService.Knowledge(RunningEvidenceService.EvidenceStatus.NO_MATCH, List.of()),
                         weather), "Weather status: READY. Daily maximum 28 C."));
-        when(agent.privateChat(eq(question), anyString())).thenAnswer(invocation -> {
+        when(agent.privateChat(eq(question), anyString(), eq(List.of()), isNull(), eq(true))).thenAnswer(invocation -> {
             String input = invocation.getArgument(1);
             assertThat(input).contains("检录入口调整至东门", "Daily maximum 28 C", "2026-12-06");
             return "赛前一天确认路线。比赛日预留到场时间，随体感调整配速。";

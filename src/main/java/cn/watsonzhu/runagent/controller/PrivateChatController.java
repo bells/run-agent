@@ -7,8 +7,11 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.conversation.ChatHistory;
@@ -20,6 +23,7 @@ import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Citation;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Evidence;
 import cn.watsonzhu.runagent.exception.AiRequestException;
 import cn.watsonzhu.runagent.marathon.MarathonChat;
+import cn.watsonzhu.runagent.model.CitedBookAnswer;
 import cn.watsonzhu.runagent.model.CitedGeneration;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics.CitedOutcome;
@@ -163,10 +167,15 @@ public class PrivateChatController {
         return trackRequest("chat", requestId, response);
     }
 
-    ResponseEntity<?> answer(String requestId, PrivateChatRequest request, boolean ownerAuthorized, ChatStream stream) {
+    ResponseEntity<?> answer(String requestId, PrivateChatRequest request, boolean ownerAuthorized, ChatStream stream)
+            throws TimeoutException {
         try (var turn = metrics.start()) {
             try {
-                return answer(requestId, request, ownerAuthorized, turn, stream);
+                ResponseEntity<?> response = answer(requestId, request, ownerAuthorized, turn, stream);
+                if (stream != null) {
+                    stream.firstDeltaNanos().ifPresent(nanos -> metrics.firstDelta(turn.routeIntent(), nanos));
+                }
+                return response;
             } catch (RuntimeException failure) {
                 turn.outcome(Outcome.ERROR);
                 throw failure;
@@ -175,7 +184,7 @@ public class PrivateChatController {
     }
 
     private ResponseEntity<?> answer(String requestId, PrivateChatRequest request, boolean ownerAuthorized,
-                                    SiteChatMetrics.Turn turn, ChatStream stream) {
+                                    SiteChatMetrics.Turn turn, ChatStream stream) throws TimeoutException {
         long answerDeadline = System.nanoTime() + TIMEOUT.minusSeconds(1).toNanos();
         Admission admission = ownerAuthorized ? owner : visitor;
         if (!admission.tryStart()) {
@@ -219,95 +228,121 @@ public class PrivateChatController {
                 turn.race(race.evidenceOutcome());
                 return answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline);
             }
-            Decision semantic = useIntentModel ? intentRouter.resolve(request.message(), request.history()).orElse(null) : null;
-            if (marathons != null && !ruleOwner && semantic != null && semantic.publicRaceNeed() != null) {
-                var resolved = metrics.stage(Stage.RACE, () -> marathons.resolvePublicRace(
-                        semantic.publicRaceNeed(), request.message(), ownerAuthorized, requestId));
-                if (resolved.isPresent()) {
-                    var race = resolved.orElseThrow();
-                    turn.race(race.evidenceOutcome());
-                    return answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline);
+            // The classifier takes up to three seconds. For a question the rules left unplaced, book retrieval starts
+            // beside it and is kept only when the route the classifier finds asks for the same book query.
+            boolean prefetching = useIntentModel && !ruleOwner && rules.intent() == Intent.UNDETERMINED && evidence != null
+                    && (publicEnabled || evidence.citationsEnabled() || !request.context().equals(AdviceContext.NONE));
+            var prefetch = prefetching ? new EvidencePrefetch(SiteChatRoute.bookQuery(request.message(), request.history())) : null;
+            try {
+                Decision semantic = useIntentModel ? intentRouter.resolve(request.message(), request.history()).orElse(null) : null;
+                if (marathons != null && !ruleOwner && semantic != null && semantic.publicRaceNeed() != null) {
+                    var resolved = metrics.stage(Stage.RACE, () -> marathons.resolvePublicRace(
+                            semantic.publicRaceNeed(), request.message(), ownerAuthorized, requestId));
+                    if (resolved.isPresent()) {
+                        var race = resolved.orElseThrow();
+                        turn.race(race.evidenceOutcome());
+                        return answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline);
+                    }
                 }
-            }
-            boolean semanticSelf = semantic != null && semantic.activity() != null && semantic.activity().subject() == Subject.SELF;
-            if (semanticSelf && !ownerAuthorized && ruleStats.isEmpty()) {
-                turn.intent(Intent.OWNER_ACTIVITY);
-                turn.outcome(Outcome.NO_EVIDENCE);
-                return success(requestId, VISITOR_HISTORY_UNAVAILABLE, null);
-            }
-            var route = semantic == null || ruleOwner || semanticSelf
-                    ? rules : rules.withSemanticIntent(request.message(), semantic.intent(), semantic.forecast());
-            turn.intent(route.intent());
-            if (route.intent() == Intent.OWNER_ACTIVITY) {
-                return answerOwner(requestId, request, ownerAuthorized, turn, ruleStats, semantic, answerDeadline);
-            }
-            if (route.intent() == Intent.RACE_AND_ATHLETE_INFO) {
-                turn.race(MarathonChat.EvidenceOutcome.NO_EVIDENCE);
-                return success(requestId, "目前没有查到与这条问题匹配的可核验赛事资料。请补充赛事或跑者全名、届次及项目。", null);
-            }
-            Intent selectedIntent = semantic != null && semantic.intent() == route.intent() && route.intent() != Intent.UNDETERMINED
-                    ? route.intent() : null;
-            boolean weatherRequested = route.forecast();
-            String bookTopic = route.books() ? request.message() : null;
-            var bundle = evidence != null && (weatherRequested || publicEnabled || evidence.citationsEnabled()
-                    || !request.context().equals(AdviceContext.NONE))
-                    ? collectEvidence(bookTopic,
-                            weatherRequested ? request.context().withChatHints(request.message()) : AdviceContext.NONE)
-                    : null;
-            turn.bundle(bundle);
-            if (route.urgentInjury()) {
-                turn.outcome(Outcome.ANSWERED);
-                return success(requestId, INJURY_GUIDANCE, bundle);
-            }
-            if (bookTopic != null && bundle != null && bundle.citationCandidates().isEmpty()
-                    && !weatherRequested && bundle.excerpts().isEmpty() && request.message().matches("(?s).*(?:书里|书中|哪本书|哪一章|书上怎么说).*")) {
-                turn.outcome(Outcome.NO_EVIDENCE);
-                return success(requestId, "这次没有足够的书籍依据来支持回答。", bundle);
-            }
-            if (bookTopic != null && bundle != null && evidence.citationsEnabled() && !bundle.citationCandidates().isEmpty()) {
-                var resolution = citedAnswer(request, bundle.promptContext(), bundle, selectedIntent, answerDeadline);
-                var answer = resolution.answer();
-                if (!resolution.usable()) {
-                    turn.outcome(Outcome.DEGRADED);
-                    return error(502, requestId, "AI_SERVICE_ERROR", "The AI service returned no usable answer.");
+                boolean semanticSelf = semantic != null && semantic.activity() != null && semantic.activity().subject() == Subject.SELF;
+                if (semanticSelf && !ownerAuthorized && ruleStats.isEmpty()) {
+                    turn.intent(Intent.OWNER_ACTIVITY);
+                    turn.outcome(Outcome.NO_EVIDENCE);
+                    return success(requestId, VISITOR_HISTORY_UNAVAILABLE, null);
                 }
-                if (!bundle.allowsAnswer(answer.plainText())) {
+                var route = semantic == null || ruleOwner || semanticSelf
+                        ? rules : rules.withSemanticIntent(request.message(), semantic.intent(), semantic.forecast());
+                turn.intent(route.intent());
+                if (route.intent() == Intent.OWNER_ACTIVITY) {
+                    return answerOwner(requestId, request, ownerAuthorized, turn, ruleStats, semantic, answerDeadline);
+                }
+                if (route.intent() == Intent.RACE_AND_ATHLETE_INFO) {
+                    turn.race(MarathonChat.EvidenceOutcome.NO_EVIDENCE);
+                    return success(requestId, "目前没有查到与这条问题匹配的可核验赛事资料。请补充赛事或跑者全名、届次及项目。", null);
+                }
+                Intent selectedIntent = semantic != null && semantic.intent() == route.intent() && route.intent() != Intent.UNDETERMINED
+                        ? route.intent() : null;
+                boolean weatherRequested = route.forecast();
+                // Both layers failing to place the question means it is not about running: books would only add unrelated
+                // passages. A follow-up is placed by the question it continues, which the search combines with it.
+                boolean refersBack = SiteChatRoute.refersBack(request.message(), request.history());
+                boolean unrelated = semantic != null && semantic.intent() == Intent.UNDETERMINED
+                        && route.intent() == Intent.UNDETERMINED && !refersBack;
+                // The stricter threshold is for a question nobody could place, not for a follow-up.
+                boolean unplaced = route.intent() == Intent.UNDETERMINED && !refersBack;
+                String bookTopic = route.books() && !unrelated ? SiteChatRoute.bookQuery(request.message(), request.history()) : null;
+                var bundle = evidence == null ? null
+                        : prefetch != null && prefetch.serves(bookTopic, weatherRequested, unplaced) ? prefetch.bundle(answerDeadline)
+                        : weatherRequested || publicEnabled || evidence.citationsEnabled()
+                                || !request.context().equals(AdviceContext.NONE)
+                                ? collectEvidence(bookTopic,
+                                        weatherRequested ? request.context().withChatHints(request.message()) : AdviceContext.NONE,
+                                        unplaced)
+                                : null;
+                turn.bundle(bundle);
+                if (route.urgentInjury()) {
+                    turn.outcome(Outcome.ANSWERED);
+                    return success(requestId, INJURY_GUIDANCE, bundle);
+                }
+                if (bookTopic != null && bundle != null && bundle.citationCandidates().isEmpty()
+                        && !weatherRequested && bundle.excerpts().isEmpty() && request.message().matches("(?s).*(?:书里|书中|哪本书|哪一章|书上怎么说).*")) {
+                    turn.outcome(Outcome.NO_EVIDENCE);
+                    return success(requestId, "这次没有足够的书籍依据来支持回答。", bundle);
+                }
+                if (bookTopic != null && bundle != null && evidence.citationsEnabled() && !bundle.citationCandidates().isEmpty()) {
+                    var resolution = citedAnswer(request, bundle.promptContext(), bundle, selectedIntent, answerDeadline,
+                            weatherRequested, stream, weatherGuidance(bundle, route));
+                    var answer = resolution.answer();
+                    if (!resolution.usable()) {
+                        turn.outcome(Outcome.DEGRADED);
+                        // A withheld copied passage leaves nothing to show; say why instead of asking the model again.
+                        return resolution.outcome() == CitedOutcome.EXCERPT_BLOCKED
+                                ? success(requestId, withWeatherGuidance(BOOK_EXCERPT_REJECTED, bundle, route), bundle)
+                                : error(502, requestId, "AI_SERVICE_ERROR", "The AI service returned no usable answer.");
+                    }
+                    turn.outcome(switch (resolution.outcome()) {
+                        case PARSED, SALVAGED -> answer.citations().isEmpty() ? Outcome.ANSWERED : Outcome.SOURCED;
+                        case DECLINED -> Outcome.NO_EVIDENCE;
+                        default -> Outcome.DEGRADED;
+                    });
+                    return success(requestId, withWeatherGuidance(resolution.noted().content(), bundle, route), bundle,
+                            answer.citations());
+                }
+                String modelEvidence = bundle == null ? "" : bundle.promptContext();
+                // The excerpt check is applied to the full response before any book text can leave the server.
+                boolean canStream = stream != null && (bundle == null || bundle.excerpts().isEmpty());
+                Intent answerIntent = selectedIntent == null ? rules.intent() : selectedIntent;
+                String content = canStream
+                        ? metrics.stage(Stage.MODEL, () -> stream.collect(weatherRequested
+                                ? agent.privateChatStream(request.message(), modelEvidence, request.history(), answerIntent, true)
+                                : agent.privateChatStream(request.message(), modelEvidence, request.history(), answerIntent)))
+                        : modelAnswer(request, modelEvidence, bundle != null, selectedIntent, weatherRequested);
+                if (bundle != null && content != null && !bundle.allowsAnswer(content)) {
                     metrics.degraded(Stage.MODEL);
                     turn.outcome(Outcome.DEGRADED);
-                    return success(requestId, BOOK_EXCERPT_REJECTED, bundle);
+                    return success(requestId, withWeatherGuidance(BOOK_EXCERPT_REJECTED, bundle, route), bundle);
                 }
-                turn.outcome(switch (resolution.outcome()) {
-                    case PARSED, SALVAGED -> answer.citations().isEmpty() ? Outcome.ANSWERED : Outcome.SOURCED;
-                    case DECLINED -> Outcome.NO_EVIDENCE;
-                    default -> Outcome.DEGRADED;
-                });
-                return success(requestId, withWeatherGuidance(resolution.noted().content(), bundle, route), bundle,
-                        answer.citations());
+                if (content != null && !content.isBlank()) turn.outcome(Outcome.ANSWERED);
+                return content == null || content.isBlank()
+                        ? error(502, requestId, "AI_SERVICE_ERROR", "The AI service returned no answer.")
+                        : success(requestId, withWeatherGuidance(content, bundle, route), bundle);
+            } catch (TimeoutException | RuntimeException | Error failure) {
+                if (prefetch != null) prefetch.abort();
+                throw failure;
             }
-            String modelEvidence = bundle == null ? "" : bundle.promptContext();
-            // The excerpt check is applied to the full response before any book text can leave the server.
-            boolean canStream = stream != null && (bundle == null || bundle.excerpts().isEmpty());
-            String content = canStream
-                    ? metrics.stage(Stage.MODEL, () -> stream.collect(agent.privateChatStream(request.message(), modelEvidence,
-                            request.history(), selectedIntent == null ? rules.intent() : selectedIntent)))
-                    : modelAnswer(request, modelEvidence, bundle != null, selectedIntent);
-            if (bundle != null && content != null && !bundle.allowsAnswer(content)) {
-                metrics.degraded(Stage.MODEL);
-                turn.outcome(Outcome.DEGRADED);
-                return success(requestId, withWeatherGuidance(BOOK_EXCERPT_REJECTED, bundle, route), bundle);
-            }
-            if (content != null && !content.isBlank()) turn.outcome(Outcome.ANSWERED);
-            return content == null || content.isBlank()
-                    ? error(502, requestId, "AI_SERVICE_ERROR", "The AI service returned no answer.")
-                    : success(requestId, withWeatherGuidance(content, bundle, route), bundle);
         } finally {
             admission.finish();
         }
     }
 
     private static String withWeatherGuidance(String content, Bundle bundle, SiteChatRoute route) {
+        String guidance = weatherGuidance(bundle, route);
+        return guidance == null ? content : guidance + "\n\n" + content;
+    }
+
+    private static String weatherGuidance(Bundle bundle, SiteChatRoute route) {
         return route.forecast() && route.books() && bundle != null && bundle.evidence().weather().hasAdverseConditions()
-                ? WEATHER_GUIDANCE + "\n\n" + content : content;
+                ? WEATHER_GUIDANCE : null;
     }
 
     private ResponseEntity<?> answerOwner(String requestId, PrivateChatRequest request, boolean authorized,
@@ -326,7 +361,7 @@ public class PrivateChatController {
         var bundle = evidence == null ? null : collectEvidence(request.message(),
                 semantic.forecast() ? request.context().withChatHints(request.message()) : AdviceContext.NONE);
         turn.bundle(bundle);
-        var advice = ownerTrainingAdvice(request, bundle, deadline);
+        var advice = ownerTrainingAdvice(request, bundle, deadline, semantic.forecast());
         if (advice.content().equals(RACE_ADVICE_UNAVAILABLE)) {
             turn.outcome(summary.isPresent() ? Outcome.PARTIAL : Outcome.DEGRADED);
         }
@@ -334,7 +369,8 @@ public class PrivateChatController {
                 bundle == null ? null : bundle.evidence().withCitations(advice.citations()), privateAnswer));
     }
 
-    private BookCitationRenderer.Answer ownerTrainingAdvice(PrivateChatRequest request, Bundle bundle, long deadline) {
+    private BookCitationRenderer.Answer ownerTrainingAdvice(PrivateChatRequest request, Bundle bundle, long deadline,
+                                                             boolean forecast) {
         var adviceRequest = new PrivateChatRequest(request.message(), request.context(), List.of());
         String modelEvidence = (bundle == null ? "" : bundle.promptContext()) + """
 
@@ -344,11 +380,11 @@ public class PrivateChatController {
         try {
             var intent = Intent.PERSONAL_TRAINING_DECISION;
             if (bundle != null && evidence.citationsEnabled()) {
-                var resolution = citedAnswer(adviceRequest, modelEvidence, bundle, intent, deadline);
+                var resolution = citedAnswer(adviceRequest, modelEvidence, bundle, intent, deadline, forecast, null, null);
                 // citedAnswer has already recorded any degradation, so a draft that cannot become advice is just dropped.
                 return resolution.servesAdvice() ? resolution.noted() : uncited(RACE_ADVICE_UNAVAILABLE);
             }
-            var advice = uncited(modelAnswer(adviceRequest, modelEvidence, true, intent));
+            var advice = uncited(modelAnswer(adviceRequest, modelEvidence, true, intent, forecast));
             if (advice.usable() && advice.plainText() != null && !advice.plainText().isBlank()
                     && (bundle == null || bundle.allowsAnswer(advice.plainText()))) return advice;
         } catch (AiRequestException failure) {
@@ -358,21 +394,84 @@ public class PrivateChatController {
         return uncited(RACE_ADVICE_UNAVAILABLE);
     }
 
+    /**
+     * Book evidence collection started before classification, so that retrieval waits beside the classifier instead
+     * of after it. The result is used only when the route the classifier finds asks for the same book query.
+     * A route that leaves it unused lets a retrieval still running finish within the evidence timeouts: interrupting
+     * it would only turn the embedding call into a logged failure that nobody is waiting for.
+     */
+    private final class EvidencePrefetch {
+        private final String topic;
+        private final CompletableFuture<Bundle> result;
+
+        private EvidencePrefetch(String topic) {
+            this.topic = topic;
+            result = Mono.fromCallable(() -> collectEvidence(topic, AdviceContext.NONE, false))
+                    .subscribeOn(Schedulers.boundedElastic()).toFuture();
+        }
+
+        private boolean serves(String topic, boolean weather, boolean unplaced) {
+            // An unplaced question reads with a stricter threshold, which this collection did not use.
+            return !weather && !unplaced && this.topic.equals(topic);
+        }
+
+        private Bundle bundle(long deadline) throws TimeoutException {
+            try {
+                return result.get(timeLeft(deadline).toNanos(), TimeUnit.NANOSECONDS);
+            } catch (ExecutionException failure) {
+                Throwable cause = failure.getCause();
+                throw cause instanceof RuntimeException problem ? problem : new IllegalStateException(cause);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new TimeoutException();
+            }
+        }
+
+        /** The request gave up, so the retrieval started for it is stopped as well. */
+        private void abort() { result.cancel(true); }
+    }
+
     private Bundle collectEvidence(String topic, AdviceContext context) {
-        return evidence.citationsEnabled() ? evidence.collectForChat(topic, context) : evidence.collect(topic, context);
+        return collectEvidence(topic, context, false);
+    }
+
+    private Bundle collectEvidence(String topic, AdviceContext context, boolean unplaced) {
+        return unplaced ? evidence.collectForUndetermined(topic, context)
+                : evidence.citationsEnabled() ? evidence.collectForChat(topic, context) : evidence.collect(topic, context);
     }
 
     /**
-     * Renders one cited draft. A draft without a usable paragraph is replaced by one plain answer while enough of the
-     * request deadline remains. A draft the model left empty is not a failed generation: it is reported separately.
+     * Renders one cited draft. A paragraph is validated and checked against the book excerpts before it is rendered, so
+     * a visitor stream sends each one as soon as it is ready, after any weather guidance. A draft without a usable
+     * paragraph is replaced by one plain answer while enough of the request deadline remains. A draft the model left
+     * empty is not a failed generation: it is reported separately.
      */
     private CitedResolution citedAnswer(PrivateChatRequest request, String modelEvidence, Bundle bundle, Intent intent,
-                                        long deadline) {
-        var generation = metrics.stage(Stage.MODEL, () -> intent == null
-                ? agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history())
-                : agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history(), intent));
-        var answer = BookCitationRenderer.render(generation.answer(), bundle.citationCandidates());
+                                        long deadline, boolean forecast, ChatStream stream, String guidance) {
+        var renderer = new BookCitationRenderer.Stream(bundle.citationCandidates(), bundle::allowsAnswer);
+        if (stream != null && guidance != null) stream.delta(guidance + "\n\n");
+        Intent promptIntent = intent == null ? SiteChatRoute.detect(request.message()).intent() : intent;
+        Consumer<CitedBookAnswer.Paragraph> listener = stream == null ? renderer::accept : paragraph -> {
+            stream.checkConnected();
+            String text = renderer.accept(paragraph);
+            if (text != null) stream.delta(text);
+        };
+        var generation = metrics.stage(Stage.MODEL, () -> {
+            if (stream != null) {
+                return forecast ? agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history(),
+                        promptIntent, true, listener)
+                        : agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history(), promptIntent, listener);
+            }
+            if (forecast) return agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history(), promptIntent, true);
+            return intent == null ? agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history())
+                    : agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history(), intent);
+        });
+        if (stream == null && generation.answer() != null) {
+            for (var paragraph : generation.answer().paragraphs()) renderer.accept(paragraph);
+        }
         boolean declined = generation.answer() != null && generation.answer().paragraphs().isEmpty();
+        var answer = renderer.finish(declined);
+        if (renderer.blocked()) return resolved(answer, CitedOutcome.EXCERPT_BLOCKED);
         boolean salvaged = generation.outcome() == CitedGeneration.Outcome.SALVAGED || answer.truncated();
         if (answer.usable() && !declined) {
             return resolved(answer, salvaged ? CitedOutcome.SALVAGED : CitedOutcome.PARSED);
@@ -381,7 +480,7 @@ public class PrivateChatController {
             return resolved(answer, declined ? CitedOutcome.DECLINED : CitedOutcome.REJECTED);
         }
         try {
-            String plain = modelAnswer(request, modelEvidence, true, intent);
+            String plain = modelAnswer(request, modelEvidence, true, intent, forecast);
             if (plain != null && !plain.isBlank() && bundle.allowsAnswer(plain)) {
                 return resolved(uncited(plain), CitedOutcome.FALLBACK);
             }
@@ -415,6 +514,12 @@ public class PrivateChatController {
 
     private String modelAnswer(PrivateChatRequest request, String evidence, boolean hasEvidence) {
         return modelAnswer(request, evidence, hasEvidence, null);
+    }
+
+    private String modelAnswer(PrivateChatRequest request, String evidence, boolean hasEvidence, Intent intent, boolean forecast) {
+        return forecast ? metrics.stage(Stage.MODEL, () ->
+                agent.privateChat(request.message(), evidence, request.history(), intent, true))
+                : modelAnswer(request, evidence, hasEvidence, intent);
     }
 
     private String modelAnswer(PrivateChatRequest request, String evidence, boolean hasEvidence, Intent intent) {
@@ -468,7 +573,7 @@ public class PrivateChatController {
                     Use the supplied race context to tailor the advice and do not restate the dates, rankings, forecast
                     measurements, or source claims. If relevant evidence is unavailable, retain that uncertainty.
                     """;
-            var advice = marathonAdvice(request, modelEvidence, bundle, race, deadline);
+            var advice = marathonAdvice(request, modelEvidence, bundle, race, deadline, race.weatherContext().city() != null);
             return success(requestId, content + "\n\n" + advice.content(), bundle, advice.citations());
         }
         return success(requestId, content, bundle);
@@ -503,7 +608,8 @@ public class PrivateChatController {
                 """;
         // The plan already resolves the race. Prior assistant text may refer to another edition or contain statistics.
         var scoped = new PrivateChatRequest(request.message(), request.context(), List.of());
-        var advice = Mono.fromCallable(() -> marathonAdvice(scoped, context, bundle, race, deadline))
+        var advice = Mono.fromCallable(() -> marathonAdvice(scoped, context, bundle, race, deadline,
+                race.weatherContext().city() != null))
                 .subscribeOn(Schedulers.boundedElastic()).timeout(timeLeft(deadline))
                 .onErrorResume(TimeoutException.class, timeout -> {
                     metrics.degraded(Stage.MODEL);
@@ -544,15 +650,15 @@ public class PrivateChatController {
     }
 
     private BookCitationRenderer.Answer marathonAdvice(PrivateChatRequest request, String modelEvidence, Bundle bundle,
-            MarathonChat.Reply race, long deadline) {
+            MarathonChat.Reply race, long deadline, boolean forecast) {
         try {
             if (bundle != null && !bundle.citationCandidates().isEmpty() && evidence.citationsEnabled()) {
-                var resolution = citedAnswer(request, modelEvidence, bundle, null, deadline);
+                var resolution = citedAnswer(request, modelEvidence, bundle, null, deadline, forecast, null, null);
                 // citedAnswer has already recorded the degradation; race facts must not be restated as advice either way.
                 return resolution.servesAdvice() && race.allowsAdvice(resolution.answer().plainText())
                         ? resolution.noted() : uncited(RACE_ADVICE_UNAVAILABLE);
             }
-            var answer = uncited(modelAnswer(request, modelEvidence, true));
+            var answer = uncited(modelAnswer(request, modelEvidence, true, null, forecast));
             String text = answer.plainText();
             if (answer.usable() && text != null && !text.isBlank() && race.allowsAdvice(text)
                     && (bundle == null || bundle.allowsAnswer(text))) return answer;

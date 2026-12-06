@@ -42,6 +42,11 @@ public final class SiteChatMetrics {
         });
     }
 
+    /** Time from the request to the first streamed text. Routing and evidence finish before any text can go out. */
+    public void firstDelta(Intent intent, long nanos) {
+        meters.timer("runagent.chat.stream.first_delta", "intent", label(intent)).record(nanos, TimeUnit.NANOSECONDS);
+    }
+
     public void degraded(Stage stage) {
         meters.counter("runagent.chat.degraded", "stage", label(stage)).increment();
     }
@@ -50,8 +55,11 @@ public final class SiteChatMetrics {
         meters.counter("runagent.chat.evidence", "source", label(stage), "outcome", label(outcome)).increment();
     }
 
-    /** How one cited answer ended. Only PARSED is a full answer, so every other outcome is also a degradation. */
-    public enum CitedOutcome { PARSED, SALVAGED, DECLINED, REJECTED, FALLBACK, FALLBACK_FAILED }
+    /**
+     * How one cited answer ended. Only PARSED is a full answer, so every other outcome is also a degradation.
+     * EXCERPT_BLOCKED means a paragraph that copied a book passage was withheld.
+     */
+    public enum CitedOutcome { PARSED, SALVAGED, DECLINED, REJECTED, EXCERPT_BLOCKED, FALLBACK, FALLBACK_FAILED }
 
     public void cited(CitedOutcome outcome) {
         meters.counter("runagent.chat.cited_answer", "outcome", label(outcome)).increment();
@@ -69,6 +77,8 @@ public final class SiteChatMetrics {
         public void intent(Intent intent) {
             this.intent = intent;
         }
+
+        public Intent routeIntent() { return intent; }
 
         public void outcome(Outcome outcome) {
             this.outcome = outcome;

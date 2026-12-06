@@ -17,6 +17,7 @@ LOG = Path("/var/log/run-agent")
 PODIUM_RESULT = re.compile(r"marathon_podium_backfill checked=\d+ available=\d+ interrupted=(false|true)(?: failed=(\d+))?")
 PODIUM_FAILURE = re.compile(r"marathon_podium_(?:schedule status=FAILED|backfill status=LOOKUP_UNAVAILABLE)")
 SUB3_UNIT = "marathon-sub3-refresh.service"
+CALENDAR_UNIT = "marathon-calendar-sync.service"
 
 
 def podium_results(directory):
@@ -38,10 +39,10 @@ def podium_results(directory):
             continue
 
 
-def sub3_results():
+def unit_results(unit):
     journal = subprocess.run(
-        ["journalctl", "--user", "-u", SUB3_UNIT, "--since", "7 days ago", "-n", "24", "-o", "json",
-         "--no-pager", "--grep", "^(Finished|Failed to start) " + SUB3_UNIT.replace(".", r"\.")],
+        ["journalctl", "--user", "-u", unit, "--since", "7 days ago", "-n", "24", "-o", "json",
+         "--no-pager", "--grep", "^(Finished|Failed to start) " + unit.replace(".", r"\.")],
         capture_output=True, check=True, timeout=3, text=True,
     )
     for line in journal.stdout.splitlines():
@@ -54,7 +55,8 @@ def job_metrics():
         "# TYPE runagent_job_last_success_timestamp_seconds gauge",
         "# TYPE runagent_job_last_result gauge",
     ]
-    for task, results in (("marathon_podium", podium_results(LOG)), ("marathon_sub3", sub3_results())):
+    for task, results in (("marathon_podium", podium_results(LOG)), ("marathon_sub3", unit_results(SUB3_UNIT)),
+                          ("marathon_calendar", unit_results(CALENDAR_UNIT))):
         last = (0, -1)
         success = 0
         for timestamp, outcome in results:

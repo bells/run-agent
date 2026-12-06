@@ -29,3 +29,12 @@ groups:
           severity: warning
         annotations:
           summary: 'RunAgent 定时任务超过 26 小时未成功（{{ $labels.task }}）'
+      # Measured by the application from the snapshot it actually serves, so it also fires when no sync job is
+      # installed or the configured snapshot path never appears.
+      - alert: RunAgentMarathonCalendarStale
+        expr: runagent_marathon_calendar_snapshot_age_seconds > 93600
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: RunAgent 赛历快照超过 26 小时未更新，请检查 marathon-calendar-sync 定时任务

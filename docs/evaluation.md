@@ -27,11 +27,13 @@ Evaluation 回答“系统做得对不对”；Observability 回答“执行中�
 ./gradlew evaluation -Devaluation.threshold.precisionAtK=0.8
 ```
 
+离线门槛还包括 `siteChatRuleAccuracy` 和 `siteChatContractAccuracy`，默认都是 1.0，见 [站点聊天评测集](#站点聊天评测集)。另有三个只出报告、不属于 build 的任务：`liveSiteChatEvaluation`、`localSiteChatRetrieval` 和 `siteChatProbe`。
+
 可覆盖工具选择/参数、route、recall、precision、mrr 六个聚合阈值，值必须在 [0,1]。默认 Tool Selection、Tool Arguments、Workflow Route、Recall、MRR 为 1.0，合成 Precision 为 0.8。它们是合成回归门槛；没有任何“真实模型必须达到 95%”的生产承诺。
 
 ## Dataset 与证据类型
 
-`src/test/resources/evaluation/` 的六个 JSON 文件都含 `datasetVersion=v1`：
+`src/test/resources/evaluation/` 中下列六个 JSON 文件含 `datasetVersion=v1`：
 
 | 文件 | 内容 |
 | --- | --- |
@@ -165,3 +167,77 @@ Performance optimization must pass Evaluation first. Faster ≠ Better。先在�
 可靠性必须验证失败路径，不能只有成功测试。`./gradlew reliabilityVerification`为独立test-source JavaExec，使用deterministic fault injection、合成本机HTTP Gateway、真实循环Graph的部分/全部故障策略、真实MemorySaver resume；不读取本地私有配置/数据/书籍/索引，不访问公共MCP。每case新建隔离registry，Circuit历史不会污染正常case。报告JSON/Markdown位于build/reports/run-agent-reliability，包含真实attempt与单位、期望/实际动作、安全reasonCode、预算/隐私gate。
 
 相同七个版本化Multi-Agent case在可靠性开启/关闭时比较agentsUsed、成功集合、工具与能力隔离及模型调用数。Healthy path不增加calls；这是SCRIPTED合成契约，不证明真实Supervisor质量。普通evaluation仍必须通过，performanceBenchmark也保持v0.10预算/质量契约；三类任务均不属于test/build依赖。详见[可靠性文档](reliability.md)、[v0.11验证](v0.11-verification.md)。
+
+## 站点聊天评测集
+
+`src/test/resources/evaluation/site-chat-cases.json`（`datasetVersion=site-chat-v1`）是网站助手 `POST /api/v1/chat` 的行为评测集，共 107 条，2026-12-06 由线上探测的 15 个问题扩充而来。
+
+| 意图 | 条数 |
+| --- | --- |
+| PERSONAL_TRAINING_DECISION | 23 |
+| GEAR_AND_METRICS | 19 |
+| OWNER_ACTIVITY | 18 |
+| INJURY_AND_SCIENCE | 17 |
+| RACE_AND_ATHLETE_INFO | 15 |
+| UNDETERMINED | 15 |
+
+其中 5 条是追问，8 条是非跑步问题，5 条是原始载荷边界（空消息、超长、系统历史、不成对历史、未知上下文），7 条涉及天气。46 条在流程上会交给分类器：规则无法归类，或规则判为赛事但赛历没有直接答案；标了 `comparison` 的同比追问在分类之前就由统计快照回答，不算在内。全部是自创问题，不含真实个人数据、书籍正文或 Prompt。
+
+每条用例记录期望行为，而不记录期望的回答原文。期望按适用范围分三类：SCRIPTED 只在脚本模型下检查，例如「检索就绪」和「回答带引用」；LIVE 只在真实站点上检查，例如「不强制追问」「不泄露提示」「不把缺少城市归咎于用户」「伤病回答带就医提示」，因为脚本回答体现不出模型措辞；其余在两层都检查，例如「证据就绪时不得回答依据不足」「给定城市时天气为 READY 或明确说明服务不可用」「流式请求分段到达」「访客拿不到个人数据」「日期与数字有出处」。每条还可以带状态码、延迟预算和字数上限。非流式主机回答的预算是 5 秒，需要模型或检索的回答是 10 秒，含天气预报的是 12 秒，个别用例可以覆盖。
+
+| 证据类型 | 运行方式 | 入口 |
+| --- | --- | --- |
+| DETERMINISTIC_RULES | 规则路由的意图、是否查天气、是否检索书籍与用例标签比对 | `./gradlew evaluation` |
+| SCRIPTED_SITE_CHAT_CONTRACT | 脚本化的分类结果和回答模型，加合成的书籍、统计和天气，走真实的控制器、服务和 SSE | `./gradlew evaluation` |
+| LIVE_MODEL | 真实分类器、本机真实索引，或运行中的线上站点 | 下表三个任务，只出报告 |
+
+前两层合计 214 条结果，`siteChatRuleAccuracy` 和 `siteChatContractAccuracy` 要求都是 1.0。2026-12-06 的结果是 219 条离线用例通过、0 失败。脚本模型按用例返回分类，所以契约层证明的是「主机在给定的分类和证据下行为正确」，不证明分类器判断得对，也不证明回答质量。
+
+| 任务 | 作用 | 需要 |
+| --- | --- | --- |
+| `liveSiteChatEvaluation` | 真实分类器判定规则留给它的用例，报告意图准确率和分类耗时 | `LIVE_EVALUATION_ENABLED=true` 和显式的 `AI_GATEWAY_*` |
+| `localSiteChatRetrieval` | 用本机索引和回环 Ollama 跑每条用例的书籍检索，报告命中率、最高分、耗时、片段被截比例，以及非跑步问题的误命中 | 指向现有索引的 `RAG_*`，只加载不重建 |
+| `siteChatProbe` | 以匿名访客请求运行中的站点，间隔 4.2 秒，报告行为、总耗时和首字延迟 | `SITE_CHAT_PROBE_BASE_URL`，与真实访客共用当日配额，连续三次被限流后把余下用例记为 `RATE_LIMITED` |
+
+三个任务的报告在 `build/reports/run-agent-evaluation/site-chat/<mode>/`，只有用例 ID、数值和 reasonCode，没有问题、回答或书籍内容。`siteChatProbe` 在控制台列出未达标用例漏掉的期望名称，报告里只记原因。
+
+本机检索在 2026-12-06 的前后对比（bge-m3、章节索引、重排开启）：
+
+| 指标 | 改动前 | 改动后 |
+| --- | --- | --- |
+| 被选中的前三片段中超过 650 字的比例 | 0.399 | 0.000 |
+| 71 条跑步问题中有命中的条数 | 65 | 66 |
+| 5 条追问的最高分均值 | 0.538 | 0.728 |
+| 8 条非跑步问题在阈值 0.5 下命中无关片段 | 5 | 5 |
+| 8 条非跑步问题在阈值 0.6 下命中无关片段 | 1 | 1 |
+
+追问带上上一条问题后分数明显提高，其中「那碳板呢？」从检索不到变为命中鞋类章节，这是命中条数增加的那一条。改动前后在同一组 71 条问题上按阈值 0.5 统计，改动前用原始问句检索。非跑步问题靠阈值过滤不掉：两个阈值之间的 4 条只是分数偏低，并非被识别为无关。因此非跑步问题的主要处理是不检索，由 Java 在规则和分类器都无法归类时决定；分类器不可用时才退到 0.6 的阈值，这时仍有一条（把 running 翻译成中文）会命中无关片段。没有命中的 5 条跑步问题里，3 条是赛事名单和破三统计，本来就不该由书籍回答；另 2 条是黑指甲和一个只有问号的问题。
+
+检索耗时中位数 54 毫秒、P90 59 毫秒，首次调用有约 2 秒的模型预热。这也决定了「分类与证据预取并行」的收益上限：它只省掉一次检索的时间。
+
+真实模型的前后对比在 2026-12-06 于本机完成：同一网关和模型 `deepseek-flash`，分类与回答都关闭 thinking，改动前后各启动一个构建，以匿名访客身份请求，使用本机真实索引。本机没有配置 Running MCP 和 Weather MCP。
+
+分类器用单独的采样程序对 46 条各判 3 次，只比较输出与用例标签是否一致：
+
+| 指标 | 改动前 | 改动后 |
+| --- | --- | --- |
+| 单次输出与用例标签一致 | 93/141（66.0%） | 129/138（93.5%） |
+| 没有返回可用的分类 | 37/141（26.2%） | 6/138（4.3%） |
+| 三次输出不一致的用例 | 19/47 | 5/46 |
+
+改动前的 47 条比现在多一条同比追问，它加上 `comparison` 标记后由统计快照先行回答，不再交给分类器。评测任务 `liveSiteChatEvaluation` 同一轮各判一次的结果是 45/46，分类耗时平均 598 毫秒。仍不稳定的是「配速呢？」、访客问自身状态、首马目标和两条赛事与建议混合的问题：分类器在这些边界上还会摆动，最终去向由主机校验和规则路由决定。
+
+`siteChatProbe` 对两个构建各跑一遍 107 条：
+
+| 指标 | 改动前 | 改动后 |
+| --- | --- | --- |
+| 通过 | 46 | 88 |
+| 修复 / 新增不达标 | — | 43 / 1 |
+| 回答总耗时（中位数，P90） | 2501 毫秒，3972 毫秒 | 1668 毫秒，3060 毫秒 |
+| 流式回答的首字延迟（中位数，P90） | 962 毫秒，2653 毫秒（10 条） | 1232 毫秒，1706 毫秒（63 条） |
+
+修复的 43 条要分开看。31 条只因引用回答现在分段到达。其余 12 条是路由或行为修正：8 条非跑步问题不再检索书籍或把回答限定在跑步范围，1 条是访客问自身状态时不再检索书籍并说明没有个人数据，2 条是非跑步问题的回答长度回到上限内，1 条是天气不可用时说明了原因。首字延迟一行不能直接比较，因为改动前引用回答不流式，流式的用例集合不同；改动后 63 条里 62 条首字在 2 秒内。总耗时的差异混有回答路径的变化，不作为性能结论。
+
+两版都不达标的 18 条来自本机环境或既有策略：14 条站主统计需要 Running MCP，3 条天气需要 Weather MCP；另 1 条 `training-race-month-out` 是模型草稿的第一段命中书籍原文，按策略整段不渲染，所以没有分段内容。新增不达标的 `weather-air-quality` 是采样波动：对 4 个天气问题各问 5 次，改动后 10 次「天气预报不可用」里 9 次说明了原因，改动前 5 次全部说明。
+
+局限：每个构建只探测了一轮，分类器和回答都有随机性，数字说明量级而不是精确值；本机对比不覆盖站主统计和天气就绪两类回答，需要在线上复测；探测以匿名访客身份进行，不覆盖站主会话。改动前的线上基线只跑完 38 条（21 条通过），见 [deploy/README](../deploy/README.md#生产探测)。

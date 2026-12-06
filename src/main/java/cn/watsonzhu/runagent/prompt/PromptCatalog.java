@@ -4,11 +4,16 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.EnumMap;
+import java.util.Map;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.ClassPathResource;
+import cn.watsonzhu.runagent.service.SiteChatRoute;
+import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -18,6 +23,8 @@ public class PromptCatalog {
 
     private final String chatSystemPrompt;
     private final String siteChatSystemPrompt;
+    private final String siteChatWeather;
+    private final Map<Intent, String> siteChatIntents = new EnumMap<>(Intent.class);
     private final String siteChatRoutingPrompt;
     private final String athleteResultRoutingPrompt;
     private final String intentSystemPrompt;
@@ -54,6 +61,10 @@ public class PromptCatalog {
     public PromptCatalog(Resource chatSystemPrompt, Resource intentSystemPrompt, Resource agentSystemPrompt, Clock clock) {
         this.chatSystemPrompt = read(chatSystemPrompt);
         this.siteChatSystemPrompt = read(new ClassPathResource("prompts/site-chat-system.txt"));
+        this.siteChatWeather = read(new ClassPathResource("prompts/site-chat/weather.txt"));
+        for (var intent : Intent.values()) {
+            siteChatIntents.put(intent, read(new ClassPathResource("prompts/site-chat/" + SiteChatRoute.promptKey(intent) + ".txt")));
+        }
         this.siteChatRoutingPrompt = read(new ClassPathResource("prompts/site-chat-routing-system.txt"));
         this.athleteResultRoutingPrompt = read(new ClassPathResource("prompts/athlete-result-routing-system.txt"));
         this.intentSystemPrompt = read(intentSystemPrompt);
@@ -77,9 +88,14 @@ public class PromptCatalog {
         return chatSystemPrompt.replace(CURRENT_DATE_TOKEN, LocalDate.now(clock).toString());
     }
 
-    public String siteChatSystemPrompt() {
-        return siteChatSystemPrompt.replace(CURRENT_DATE_TOKEN,
-                LocalDate.now(clock.withZone(java.time.ZoneId.of("Asia/Shanghai"))).toString());
+    /**
+     * The core rules, the weather rules when the question asks about conditions, and the rules of the intent the host
+     * already validated. The other intents' rules are left out: they do not apply and compete with the ones that do.
+     */
+    public String siteChatSystemPrompt(Intent intent, boolean forecast) {
+        String prompt = siteChatSystemPrompt + (forecast ? "\n\n" + siteChatWeather : "") + "\n\n" + siteChatIntents.get(intent);
+        return prompt.replace(CURRENT_DATE_TOKEN,
+                LocalDate.now(clock.withZone(ZoneId.of("Asia/Shanghai"))).toString());
     }
 
     public String siteChatRoutingPrompt() { return siteChatRoutingPrompt; }

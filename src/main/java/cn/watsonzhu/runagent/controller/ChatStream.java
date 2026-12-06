@@ -3,6 +3,8 @@ package cn.watsonzhu.runagent.controller;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeoutException;
+import java.util.OptionalLong;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
 import org.springframework.http.CacheControl;
@@ -24,6 +26,7 @@ final class ChatStream {
     private final FluxSink<ServerSentEvent<Object>> sink;
     private final Sinks.Empty<Void> stopped = Sinks.empty();
     private final long started = System.nanoTime();
+    private final AtomicLong firstDelta = new AtomicLong(-1);
 
     private ChatStream(FluxSink<ServerSentEvent<Object>> sink) {
         this.sink = sink;
@@ -66,12 +69,30 @@ final class ChatStream {
     String collect(Flux<String> chunks) {
         // Cancel the model even when disconnect is detected synchronously while emitting a chunk.
         String content = chunks.takeUntilOther(stopped.asMono())
-                .doOnNext(text -> emit(sink, "delta", new Delta(text)))
+                .doOnNext(this::delta)
                 .collect(StringBuilder::new, StringBuilder::append)
                 .map(StringBuilder::toString)
                 .block();
         if (sink.isCancelled()) throw new CancellationException();
         return content;
+    }
+
+    /** Appends to the visitor's draft. The final answer must start with everything sent this way. */
+    void delta(String text) {
+        if (text.isEmpty()) return;
+        emit(sink, "delta", new Delta(text));
+        firstDelta.compareAndSet(-1, System.nanoTime() - started);
+    }
+
+    /** Time from the request to the first streamed text, which is what the visitor waits for. */
+    OptionalLong firstDeltaNanos() {
+        long nanos = firstDelta.get();
+        return nanos < 0 ? OptionalLong.empty() : OptionalLong.of(nanos);
+    }
+
+    /** Stops a generation that outlives the connection it was writing for. */
+    void checkConnected() {
+        if (sink.isCancelled() || Thread.currentThread().isInterrupted()) throw new CancellationException();
     }
 
     void checkBeforeSave() throws TimeoutException {

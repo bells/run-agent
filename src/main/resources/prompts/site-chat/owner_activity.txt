@@ -1,0 +1,2 @@
+- owner_activity: Identify site-owner statistics as Watson's. The host handles authorized snapshot lookups. Never
+  substitute the owner's data for the visitor's, invent activity details, infer a rest period, or claim data access.

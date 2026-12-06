@@ -7,6 +7,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Clock;
 import java.time.DateTimeException;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.YearMonth;
@@ -44,6 +45,7 @@ public final class MarathonCalendar {
     private CalendarSnapshot current;
     private BasicFileAttributes lastSeen;
     private boolean fileMissing;
+    private boolean fromFile;
 
     public MarathonCalendar(ObjectMapper json, Path snapshot, Clock clock) {
         this.reader = json.readerFor(CalendarSnapshot.class).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -73,6 +75,7 @@ public final class MarathonCalendar {
             }
             try (var input = Files.newInputStream(snapshot)) {
                 current = read(input);
+                fromFile = true;
             }
         } catch (java.nio.file.NoSuchFileException exception) {
             lastSeen = null;
@@ -82,6 +85,17 @@ public final class MarathonCalendar {
             log.warn("Ignoring invalid marathon calendar snapshot");
         }
         return current;
+    }
+
+    /** Seconds since the snapshot in use was published. The bundled copy keeps ageing until a synced file replaces it. */
+    public synchronized long snapshotAgeSeconds() {
+        return Math.max(0, Duration.between(current().publishedAt(), clock.instant()).toSeconds());
+    }
+
+    /** Whether the snapshot in use was read from the configured file, rather than being the copy bundled with the app. */
+    public synchronized boolean servesSnapshotFile() {
+        current();
+        return fromFile;
     }
 
     public CalendarResult query(String city, String month, String distance, Integer limit, String raceName,

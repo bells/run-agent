@@ -6,6 +6,8 @@ import java.util.Optional;
 
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.model.ChatModel;
@@ -20,12 +22,19 @@ import tools.jackson.databind.ObjectMapper;
 class MarathonConfiguration {
     @Bean
     MarathonService marathonService(ObjectMapper json, ChatModel model, ObservationRegistry observations,
+            MeterRegistry registry,
             @Value("${run-agent.marathon.snapshot:}") String snapshot,
             @Value("${run-agent.marathon.podium-directory}") Path podiumDirectory,
             @Value("${run-agent.marathon.lookup-enabled:false}") boolean lookupEnabled,
             @Value("${run-agent.marathon.tavily-api-key:}") String tavilyApiKey) {
         Clock clock = Clock.systemUTC();
         var calendar = new MarathonCalendar(json, snapshot.isBlank() ? null : Path.of(snapshot), clock);
+        // The calendar is what visitors are told about race dates. These two say how old it is and where it came from.
+        Gauge.builder("runagent.marathon.calendar.snapshot.age.seconds", calendar, MarathonCalendar::snapshotAgeSeconds)
+                .description("Seconds since the marathon calendar snapshot in use was published").register(registry);
+        Gauge.builder("runagent.marathon.calendar.snapshot.file.loaded", calendar, served -> served.servesSnapshotFile() ? 1 : 0)
+                .description("Whether the marathon calendar in use was read from the configured snapshot file")
+                .register(registry);
         MarathonResultLookup lookup = null;
         if (lookupEnabled) {
             if (tavilyApiKey.isBlank()) {

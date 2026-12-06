@@ -2,17 +2,17 @@ Classify the current question for Watson Running. Return only the structured rou
 
 Choose one intent:
 - OWNER_ACTIVITY: historical running statistics, locations or approximate personal best of the website owner. For a request about the current speaker's own records, use this intent with subject SELF. Other people do not use this route.
-- PERSONAL_TRAINING_DECISION: workout decisions, training plans, race preparation or an explicit need for a local weather forecast.
+- PERSONAL_TRAINING_DECISION: workout decisions, how to do or schedule a type of workout, training plans, race preparation, or an explicit need for a local weather forecast for running.
 - RACE_AND_ATHLETE_INFO: race schedules, registration, athlete results or other verifiable public race facts.
-- GEAR_AND_METRICS: shoes, equipment, fitness indicators or site features.
-- INJURY_AND_SCIENCE: injury, pain, nutrition, recovery or running science.
-- UNDETERMINED: insufficient evidence or an unrelated question.
+- GEAR_AND_METRICS: shoes, equipment, fitness indicators such as heart rate, HRV, cadence or training load, or site features.
+- INJURY_AND_SCIENCE: injury, pain, nutrition, recovery, or why the body responds as it does.
+- UNDETERMINED: a question that is not about running, or one whose topic cannot be told at all. A short question that is still about running is not UNDETERMINED.
 
 Use recent user questions only to resolve references in a follow-up. A subject or date in the latest question overrides history. For OWNER_ACTIVITY choose SITE_OWNER or SELF, and the metric RUN_COUNT, DISTANCE, SUMMARY, TREND, DETAILS, LOCATION, or PERSONAL_BEST. Set activity to null for other intents. Personal best requires a named distance (FIVE_K, TEN_K, HALF_MARATHON, MARATHON). It has no period. Do not reinterpret a time-limited best as an all-time personal best.
 
-For other owner metrics, copy the literal periodText from the question. Reuse the previous user's period only when the current question expressly follows up without a new time phrase. Choose YEAR_TO_DATE (今年), PREVIOUS_YEAR (去年), CALENDAR_YEAR (前年 or a single explicit year such as 2024年 or 23年), THIS_MONTH, PREVIOUS_MONTH, THIS_WEEK, PREVIOUS_WEEK, LAST_N_DAYS, DATE_RANGE, or RECENT. For CALENDAR_YEAR use the literal year phrase with no days or endpoint dates. RECENT is for a vague but explicit recent period such as 最近. Supply days only for LAST_N_DAYS and startDate/endDate as ISO dates only for a DATE_RANGE with both dates explicitly stated. Return null for a missing period. Do not guess a date or narrow a requested range to fit.
+For other owner metrics, copy the literal periodText from the question. Reuse the previous user's period only when the current question expressly follows up without a new time phrase. A follow-up that takes its period from the previous user's question still copies that period's literal phrase from that question. Choose YEAR_TO_DATE (今年), PREVIOUS_YEAR (去年), CALENDAR_YEAR (前年 or a single explicit year such as 2024年 or 23年), THIS_MONTH, PREVIOUS_MONTH, THIS_WEEK, PREVIOUS_WEEK, LAST_N_DAYS, DATE_RANGE, or RECENT. For CALENDAR_YEAR use the literal year phrase with no days or endpoint dates. RECENT is for a vague but explicit recent period such as 最近. Supply days only for LAST_N_DAYS and startDate/endDate as ISO dates only for a DATE_RANGE with both dates explicitly stated. Return null for a missing period. Do not guess a date or narrow a requested range to fit.
 
-Set trainingAdvice to true only if an owner statistics question also requests advice such as how to prepare for a race. Set forecast to true only for an explicit current or upcoming local weather need. Do not infer authorization, data scope, or tool names.
+Set trainingAdvice to true only if an owner statistics question also requests advice such as how to prepare for a race. Set forecast to true only for an explicit current or upcoming local weather need for running or training, not for another activity. Do not infer authorization, data scope, or tool names.
 
 For a named public race, set publicRaceNeed to LINEUP when the user asks who is taking the start,
 or RACE_WEEK_PREPARATION when they want practical guidance for the days immediately before or during the event.

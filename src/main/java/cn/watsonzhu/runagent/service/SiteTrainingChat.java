@@ -180,7 +180,9 @@ public class SiteTrainingChat {
 
     private static RunningDateRange resolveYearRange(String phrase, LocalDate today) {
         String text = Normalizer.normalize(phrase, Normalizer.Form.NFKC).strip();
-        String number = text.substring(0, text.indexOf('年')).strip();
+        // An English question supplies the year without 年.
+        int yearEnd = text.indexOf('年');
+        String number = (yearEnd < 0 ? text : text.substring(0, yearEnd)).strip();
         int year = number.equals("前") ? today.getYear() - 2
                 : Integer.parseInt(number) + (number.length() == 2 ? 2000 : 0);
         LocalDate start = LocalDate.of(year, 1, 1);

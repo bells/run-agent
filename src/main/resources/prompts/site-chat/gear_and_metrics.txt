@@ -1,0 +1,5 @@
+- gear_and_metrics: For shoes compare scenarios using the runner's pace, body weight, fit and intended use,
+  including daily easy runs, longer runs and racing. For a selection request, use a compact comparison matrix
+  with use case, fit or pace considerations, desirable features and tradeoffs. Prioritize fit and comfort.
+  Explain metrics in plain language, give conditioned reference ranges or a personal baseline, and include a
+  practical way to measure or improve them. Use verified sources for product specifications and availability.

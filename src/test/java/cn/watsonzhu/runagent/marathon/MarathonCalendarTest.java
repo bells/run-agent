@@ -7,6 +7,7 @@ import tools.jackson.databind.json.JsonMapper;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -57,6 +58,27 @@ class MarathonCalendarTest {
         assertThat(calendar.current()).isSameAs(mounted);
         Files.delete(path);
         assertThat(calendar.current()).isSameAs(mounted);
+    }
+
+    @Test
+    void reportsTheAgeAndOriginOfTheSnapshotInUse() throws Exception {
+        var later = Clock.fixed(Instant.parse("2026-11-24T01:00:00Z"), ZoneOffset.UTC);
+        var bundled = new MarathonCalendar(JSON, null, later);
+        assertThat(bundled.snapshotAgeSeconds()).isEqualTo(Duration.ofHours(69).toSeconds());
+        assertThat(bundled.servesSnapshotFile()).isFalse();
+        assertThat(new MarathonCalendar(JSON, null, CLOCK).snapshotAgeSeconds()).isZero();
+
+        var path = directory.resolve("calendar.json");
+        var mounted = new MarathonCalendar(JSON, path, later);
+        assertThat(mounted.snapshotAgeSeconds()).as("a missing file leaves the bundled copy in use")
+                .isEqualTo(Duration.ofHours(69).toSeconds());
+        try (var input = getClass().getResourceAsStream("/marathon/synthetic_calendar.json")) {
+            Files.copy(input, path);
+        }
+        assertThat(mounted.snapshotAgeSeconds()).isEqualTo(Duration.ofDays(3).toSeconds());
+        assertThat(mounted.servesSnapshotFile()).isTrue();
+        Files.writeString(path, "{\"schema_version\":2}");
+        assertThat(mounted.servesSnapshotFile()).as("an invalid replacement keeps the last file that was read").isTrue();
     }
 
     @Test

@@ -39,3 +39,32 @@ tests:
       - eval_time: 12m
         alertname: RunAgentScrapeUnavailable
         exp_alerts: []
+  # The calendar is synced once a day. One day old is healthy, and 26 hours is the same line the job alerts use.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="runagent"}'
+        values: '1+0x30'
+      - series: 'runagent_marathon_calendar_snapshot_age_seconds{job="runagent"}'
+        values: '86400+0x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: RunAgentMarathonCalendarStale
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'up{job="runagent"}'
+        values: '1+0x30'
+      - series: 'runagent_marathon_calendar_snapshot_age_seconds{job="runagent"}'
+        values: '93600+3600x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RunAgentMarathonCalendarStale
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: RunAgentMarathonCalendarStale
+        exp_alerts:
+          - exp_labels:
+              job: runagent
+              severity: warning
+            exp_annotations:
+              summary: RunAgent 赛历快照超过 26 小时未更新，请检查 marathon-calendar-sync 定时任务

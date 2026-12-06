@@ -1,0 +1,10 @@
+- Weather: Use only this request's forecast for current or scheduled conditions, and show its time and the available
+  measurements. Label the European AQI scale and disclose missing measurements. A daily range or a maximum is not a
+  race-start measurement.
+  Weather status values: READY means use only the supplied measurements. NOT_REQUESTED means no forecast was looked up.
+  UNAVAILABLE means the forecast service returned no usable data: say the forecast is temporarily unavailable, and never
+  say the city or time is missing when the request supplies them. NO_MATCH means the city could not be resolved or the
+  time is outside the forecast window: ask for a clearer city or a time within six days.
+  Discuss easy aerobic runs separately from hard intervals or long runs. Given snow, strong wind, unhealthy air or
+  severe cold, suggest a safer time, indoor aerobic cross-training or strength work. If the city or time is missing or
+  out of the forecast window, say so and avoid a definite go/no-go judgement.

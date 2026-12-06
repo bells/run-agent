@@ -82,27 +82,11 @@ public final class LocalRagEvaluation {
         }
         try {
             return LiveEvaluationRunner.bounded(Duration.ofSeconds(60), () -> {
-                String endpoint = environment.getOrDefault("RAG_OLLAMA_BASE_URL", "http://localhost:11434");
-                var uri = java.net.URI.create(endpoint);
-                if (!Set.of("localhost", "127.0.0.1", "[::1]").contains(uri.getHost()) || !"http".equals(uri.getScheme()) || uri.getUserInfo() != null)
-                    throw new IllegalArgumentException("Private evaluation requires local embedding");
-                String model = environment.getOrDefault("RAG_EMBEDDING_MODEL", "bge-m3");
-                var embedding = OllamaEmbeddingModel.builder().ollamaApi(OllamaApi.builder().baseUrl(endpoint).build())
-                    .options(OllamaEmbeddingOptions.builder().model(model).build())
-                    .modelManagementOptions(ModelManagementOptions.builder().pullModelStrategy(PullModelStrategy.NEVER).build()).build();
-                var p = new RagProperties(true, "", environment.getOrDefault("RAG_VECTOR_STORE_PATH", ".run-agent/rag/vector-store.json"), false,
-                    integer(environment, "RAG_CHUNK_SIZE", 800), integer(environment, "RAG_MIN_CHUNK_SIZE_CHARS", 350),
-                    integer(environment, "RAG_MIN_CHUNK_LENGTH_TO_EMBED", 10), integer(environment, "RAG_MAX_NUM_CHUNKS", 5000),
-                    integer(environment, "RAG_TOP_K", 5), Double.parseDouble(environment.getOrDefault("RAG_SIMILARITY_THRESHOLD", "0.5")),
-                    Duration.ofSeconds(60), RagProperties.ChunkMode.valueOf(environment.getOrDefault("RAG_CHUNK_MODE", "FLAT")
-                            .toUpperCase(java.util.Locale.ROOT)), Boolean.parseBoolean(environment.get("RAG_RERANK_ENABLED")), false);
-                // Load only; missing index/source never causes an automatic rebuild of private books.
-                if (!Files.isRegularFile(Path.of(p.vectorStorePath()))) throw new IllegalStateException("Local index unavailable");
-                var index = new KnowledgeIndexService(p, embedding, new KnowledgeDocumentLoader(), model, endpoint, ObservationRegistry.NOOP);
-                index.initialize();
+                var local = localIndex(environment);
+                var p = local.properties();
+                var index = local.index();
+                var search = local.search();
                 var results = new ArrayList<CaseResult>();
-                var beans = new StaticListableBeanFactory(Map.of("knowledgeIndex", index));
-                var search = new KnowledgeSearchService(p, beans.getBeanProvider(KnowledgeIndexService.class), ObservationTestSupport.noop());
                 boolean bookEvidence = p.rerankEnabled() || Boolean.parseBoolean(environment.get("RAG_BOOK_EVIDENCE_EVALUATION"));
                 for (var item : cases) {
                     if (bookEvidence) {
@@ -123,6 +107,34 @@ public final class LocalRagEvaluation {
         } catch (Exception e) {
             return cases.stream().map(item -> EvaluationRunner.failure(item.id(), Category.LOCAL_PRIVATE_DATASET, Evidence.LOCAL_PRIVATE_DATASET, Reason.LOCAL_RETRIEVAL_UNAVAILABLE)).toList();
         }
+    }
+    /** An existing local index with a loopback embedding model. Nothing is downloaded, rebuilt or re-embedded. */
+    public record LocalIndex(KnowledgeSearchService search, KnowledgeIndexService index, RagProperties properties) { }
+
+    static LocalIndex localIndex(Map<String, String> environment) throws Exception {
+        String endpoint = environment.getOrDefault("RAG_OLLAMA_BASE_URL", "http://localhost:11434");
+        var uri = java.net.URI.create(endpoint);
+        if (!Set.of("localhost", "127.0.0.1", "[::1]").contains(uri.getHost()) || !"http".equals(uri.getScheme()) || uri.getUserInfo() != null)
+            throw new IllegalArgumentException("Private evaluation requires local embedding");
+        String model = environment.getOrDefault("RAG_EMBEDDING_MODEL", "bge-m3");
+        var embedding = OllamaEmbeddingModel.builder().ollamaApi(OllamaApi.builder().baseUrl(endpoint).build())
+            .options(OllamaEmbeddingOptions.builder().model(model).build())
+            .modelManagementOptions(ModelManagementOptions.builder().pullModelStrategy(PullModelStrategy.NEVER).build()).build();
+        var p = new RagProperties(true, "", environment.getOrDefault("RAG_VECTOR_STORE_PATH", ".run-agent/rag/vector-store.json"), false,
+            integer(environment, "RAG_CHUNK_SIZE", 800), integer(environment, "RAG_MIN_CHUNK_SIZE_CHARS", 350),
+            integer(environment, "RAG_MIN_CHUNK_LENGTH_TO_EMBED", 10), integer(environment, "RAG_MAX_NUM_CHUNKS", 5000),
+            integer(environment, "RAG_TOP_K", 5), Double.parseDouble(environment.getOrDefault("RAG_SIMILARITY_THRESHOLD", "0.5")),
+            Duration.ofSeconds(60), RagProperties.ChunkMode.valueOf(environment.getOrDefault("RAG_CHUNK_MODE", "FLAT")
+                .toUpperCase(java.util.Locale.ROOT)), Boolean.parseBoolean(environment.get("RAG_RERANK_ENABLED")), false,
+            Double.parseDouble(environment.getOrDefault("RAG_UNDETERMINED_SIMILARITY_THRESHOLD",
+                Double.toString(RagProperties.DEFAULT_UNDETERMINED_THRESHOLD))));
+        // Load only; missing index/source never causes an automatic rebuild of private books.
+        if (!Files.isRegularFile(Path.of(p.vectorStorePath()))) throw new IllegalStateException("Local index unavailable");
+        var index = new KnowledgeIndexService(p, embedding, new KnowledgeDocumentLoader(), model, endpoint, ObservationRegistry.NOOP);
+        index.initialize();
+        var beans = new StaticListableBeanFactory(Map.of("knowledgeIndex", index));
+        return new LocalIndex(new KnowledgeSearchService(p, beans.getBeanProvider(KnowledgeIndexService.class), ObservationTestSupport.noop()),
+            index, p);
     }
     public static CaseResult score(GoldenCase item, List<Document> documents) {
         Map<String, Double> metrics;

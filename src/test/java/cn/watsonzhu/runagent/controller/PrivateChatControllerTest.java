@@ -7,6 +7,7 @@ import java.util.Optional;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
@@ -179,7 +180,7 @@ class PrivateChatControllerTest {
         var weatherContext = new AdviceContext("深圳", null);
         when(evidence.collectForChat(null, weatherContext)).thenReturn(Bundle.empty());
         String question = "深圳现在天气怎么样？";
-        when(agent.privateChat(question, "")).thenReturn("暂未查到天气。");
+        when(agent.privateChat(question, "", List.of(), null, true)).thenReturn("暂未查到天气。");
         var weatherClient = WebTestClient.bindToController(
                 new PrivateChatController(agent, TOKEN, evidence, true, 10)).build();
 
@@ -188,7 +189,8 @@ class PrivateChatControllerTest {
                 .exchange().expectStatus().isOk().expectBody()
                 .jsonPath("$.content").isEqualTo("暂未查到天气。");
         verify(evidence).collectForChat(null, weatherContext);
-        verify(agent).privateChat(question, "");
+        // A forecast question carries the weather rules; its answer is not a cited one and carries no history.
+        verify(agent).privateChat(question, "", List.of(), null, true);
         verifyNoMoreInteractions(agent);
     }
 
@@ -196,7 +198,8 @@ class PrivateChatControllerTest {
     void trainingPerceivedEffortAndGeneralHeatAdviceDoNotUseLocalWeather() {
         for (String question : List.of("阈值跑的体感是什么样？", "高温天气下怎么调整配速？")) {
             var evidence = mock(RunningEvidenceService.class);
-            when(evidence.collect(question, AdviceContext.NONE)).thenReturn(Bundle.empty());
+            // Neither phrasing matches a rule, so both take the retrieval kept for unplaced questions.
+            when(evidence.collectForUndetermined(question, AdviceContext.NONE)).thenReturn(Bundle.empty());
             when(agent.privateChat(question, "")).thenReturn("训练建议");
             var knowledgeClient = WebTestClient.bindToController(
                     new PrivateChatController(agent, TOKEN, evidence, true, 10)).build();
@@ -204,7 +207,7 @@ class PrivateChatControllerTest {
             knowledgeClient.post().uri("/api/v1/chat").header("Content-Type", "application/json")
                     .bodyValue(Map.of("message", question, "context", Map.of("city", "深圳")))
                     .exchange().expectStatus().isOk();
-            verify(evidence).collect(question, AdviceContext.NONE);
+            verify(evidence).collectForUndetermined(question, AdviceContext.NONE);
         }
     }
 
@@ -214,7 +217,7 @@ class PrivateChatControllerTest {
         var weatherContext = new AdviceContext("深圳", null);
         String question = "深圳现在天气怎么样？跑步配速怎么调整？";
         when(evidence.collect(question, weatherContext)).thenReturn(Bundle.empty());
-        when(agent.privateChat(question, "")).thenReturn("训练建议");
+        when(agent.privateChat(question, "", List.of(), null, true)).thenReturn("训练建议");
         var mixedClient = WebTestClient.bindToController(
                 new PrivateChatController(agent, TOKEN, evidence, true, 10)).build();
 
@@ -252,6 +255,7 @@ class PrivateChatControllerTest {
                 Bundle.empty().evidence().weather()), "[E1] 安全的合成上下文", List.of("合成片段"),
                 List.of(new CitationCandidate("current-chunk", source)));
         when(evidenceService.collectForChat(eq("怎么跑阈值？"), any())).thenReturn(bundle);
+        when(evidenceService.collectForUndetermined(eq("怎么跑阈值？"), any())).thenReturn(bundle);
         when(agent.privateChatWithBookCitations(eq("怎么跑阈值？"), contains("[E1]"), anyList()))
                 .thenReturn(new CitedGeneration(new CitedBookAnswer(List.of(
                         new CitedBookAnswer.Paragraph("稳稳地保持训练强度。", List.of("E1", "E1")),
@@ -277,8 +281,9 @@ class PrivateChatControllerTest {
         var evidenceService = mock(RunningEvidenceService.class);
         when(evidenceService.citationsEnabled()).thenReturn(true);
         var empty = new Evidence(new Knowledge(EvidenceStatus.NO_MATCH, List.of()), Bundle.empty().evidence().weather());
-        when(evidenceService.collectForChat(eq("书里怎么说？"), any()))
-                .thenReturn(new Bundle(empty, "Knowledge status: NO_MATCH"));
+        var noMatch = new Bundle(empty, "Knowledge status: NO_MATCH");
+        when(evidenceService.collectForChat(eq("书里怎么说？"), any())).thenReturn(noMatch);
+        when(evidenceService.collectForUndetermined(eq("书里怎么说？"), any())).thenReturn(noMatch);
         var citedClient = WebTestClient.bindToController(
                 new PrivateChatController(agent, TOKEN, evidenceService, true, 10)).build();
 
@@ -349,9 +354,11 @@ class PrivateChatControllerTest {
         var evidenceService = mock(RunningEvidenceService.class);
         when(evidenceService.citationsEnabled()).thenReturn(true);
         var source = new Source("合成训练指南", "训练节奏");
-        when(evidenceService.collectForChat(eq(question), any())).thenReturn(new Bundle(
-                new Evidence(new Knowledge(EvidenceStatus.READY, List.of(source)), Bundle.empty().evidence().weather()),
-                "[E1] 安全的合成上下文", List.of("合成片段"), List.of(new CitationCandidate("current-chunk", source))));
+        var bundle = new Bundle(new Evidence(new Knowledge(EvidenceStatus.READY, List.of(source)), Bundle.empty().evidence().weather()),
+                "[E1] 安全的合成上下文", List.of("合成片段"), List.of(new CitationCandidate("current-chunk", source)));
+        when(evidenceService.collectForChat(eq(question), any())).thenReturn(bundle);
+        // 「怎么跑阈值」 is left to the classifier, which these tests do not provide.
+        when(evidenceService.collectForUndetermined(eq(question), any())).thenReturn(bundle);
         return evidenceService;
     }
 
@@ -426,7 +433,7 @@ class PrivateChatControllerTest {
         var books = mock(RunningEvidenceService.class);
         String question = "结合今天上海天气，我能不能出去跑个 10 公里？";
         when(books.collect(eq(question), argThat(context -> "上海".equals(context.city())))).thenReturn(Bundle.empty());
-        when(agent.privateChat(eq(question), anyString())).thenReturn("先根据实况安排轻松跑。");
+        when(agent.privateChat(eq(question), anyString(), eq(List.of()), isNull(), eq(true))).thenReturn("先根据实况安排轻松跑。");
         var controller = new PrivateChatController(agent, TOKEN, books, true, 10);
         WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
                 .bodyValue(Map.of("message", question, "context", Map.of("city", "深圳")))
@@ -459,6 +466,126 @@ class PrivateChatControllerTest {
                 .jsonPath("$.content").value((String response) -> assertThat(response)
                         .contains("停跑", "就医", "不替代专业运动医学或医生诊断"));
         verify(books).collect(question, AdviceContext.NONE);
+    }
+
+    @Test
+    void streamedCitedAnswersSendEachValidatedParagraphBeforeTheDoneEvent() {
+        String question = "怎么跑阈值？";
+        var paragraphs = List.of(new CitedBookAnswer.Paragraph("稳稳地保持训练强度。", List.of("E1")),
+                new CitedBookAnswer.Paragraph("这条结论使用了旧引用。", List.of("E7")),
+                new CitedBookAnswer.Paragraph("概括起来循序渐进。", List.of()));
+        when(agent.privateChatWithBookCitations(eq(question), contains("[E1]"), anyList(), any(), any())).thenAnswer(call -> {
+            Consumer<CitedBookAnswer.Paragraph> listener = call.getArgument(4);
+            paragraphs.forEach(listener);
+            return new CitedGeneration(new CitedBookAnswer(paragraphs), CitedGeneration.Outcome.PARSED);
+        });
+
+        var events = sse(citedClient(citedEvidence(question), new SimpleMeterRegistry()), question);
+
+        // The paragraph with a reference this request never supplied is neither streamed nor part of the answer.
+        assertThat(deltas(events)).isEqualTo("稳稳地保持训练强度。 [1]\n\n概括起来循序渐进。");
+        assertThat(events.stream().map(ServerSentEvent::data).flatMap(data -> java.util.stream.Stream.ofNullable(data)).toList())
+                .filteredOn(data -> data.contains("旧引用")).isEmpty();
+        var done = done(events);
+        assertThat(done.path("content").asString()).startsWith(deltas(events)).endsWith("参考章节\n\n[1] 《合成训练指南》 · 训练节奏");
+        assertThat(done.path("evidence").path("knowledge").path("citations")).hasSize(1);
+    }
+
+    @Test
+    void aCopiedBookPassageIsNeverStreamed() {
+        String question = "怎么跑阈值？";
+        var registry = new SimpleMeterRegistry();
+        var evidenceService = mock(RunningEvidenceService.class);
+        when(evidenceService.citationsEnabled()).thenReturn(true);
+        String excerpt = "跑前热身训练原则".repeat(20);
+        var source = new Source("合成训练指南", "训练节奏");
+        when(evidenceService.collectForUndetermined(eq(question), any())).thenReturn(new Bundle(
+                new Evidence(new Knowledge(EvidenceStatus.READY, List.of(source)), Bundle.empty().evidence().weather()),
+                "[E1] 安全的合成上下文", List.of(excerpt), List.of(new CitationCandidate("current-chunk", source))));
+        when(agent.privateChatWithBookCitations(eq(question), contains("[E1]"), anyList(), any(), any())).thenAnswer(call -> {
+            Consumer<CitedBookAnswer.Paragraph> listener = call.getArgument(4);
+            listener.accept(new CitedBookAnswer.Paragraph(excerpt, List.of("E1")));
+            return new CitedGeneration(new CitedBookAnswer(List.of(new CitedBookAnswer.Paragraph(excerpt, List.of("E1")))),
+                    CitedGeneration.Outcome.PARSED);
+        });
+
+        var events = sse(citedClient(evidenceService, registry), question);
+
+        assertThat(deltas(events)).isEmpty();
+        assertThat(done(events).path("content").asString()).contains("包含过长的原文").doesNotContain("跑前热身训练原则");
+        assertThat(registry.counter("runagent.chat.cited_answer", "outcome", "excerpt_blocked").count()).isEqualTo(1.0);
+    }
+
+    @Test
+    void aPassageCopiedInALaterParagraphEndsTheAnswerAlreadyStreamed() {
+        // Paragraphs already sent stay in the answer, and the copied passage and what follows it are left out.
+        String question = "怎么跑阈值？";
+        var registry = new SimpleMeterRegistry();
+        var evidenceService = mock(RunningEvidenceService.class);
+        when(evidenceService.citationsEnabled()).thenReturn(true);
+        String excerpt = "跑前热身训练原则".repeat(20);
+        var source = new Source("合成训练指南", "训练节奏");
+        when(evidenceService.collectForUndetermined(eq(question), any())).thenReturn(new Bundle(
+                new Evidence(new Knowledge(EvidenceStatus.READY, List.of(source)), Bundle.empty().evidence().weather()),
+                "[E1] 安全的合成上下文", List.of(excerpt), List.of(new CitationCandidate("current-chunk", source))));
+        var paragraphs = List.of(new CitedBookAnswer.Paragraph("稳稳地保持训练强度。", List.of("E1")),
+                new CitedBookAnswer.Paragraph(excerpt, List.of("E1")));
+        when(agent.privateChatWithBookCitations(eq(question), contains("[E1]"), anyList(), any(), any())).thenAnswer(call -> {
+            Consumer<CitedBookAnswer.Paragraph> listener = call.getArgument(4);
+            paragraphs.forEach(listener);
+            return new CitedGeneration(new CitedBookAnswer(paragraphs), CitedGeneration.Outcome.PARSED);
+        });
+
+        var events = sse(citedClient(evidenceService, registry), question);
+
+        assertThat(deltas(events)).isEqualTo("稳稳地保持训练强度。 [1]");
+        assertThat(done(events).path("content").asString()).startsWith(deltas(events)).doesNotContain("跑前热身训练原则");
+        assertThat(registry.counter("runagent.chat.cited_answer", "outcome", "excerpt_blocked").count()).isEqualTo(1.0);
+    }
+
+    @Test
+    void adverseWeatherGuidanceIsStreamedBeforeTheCitedParagraphs() {
+        String question = "明天适合跑步吗，该怎么调整训练？";
+        var registry = new SimpleMeterRegistry();
+        var evidenceService = mock(RunningEvidenceService.class);
+        when(evidenceService.citationsEnabled()).thenReturn(true);
+        var source = new Source("合成训练指南", "训练节奏");
+        // A 45 km/h wind reaches the threshold at which the host adds its own guidance.
+        var wind = new Weather(EvidenceStatus.READY, "上海", "Asia/Shanghai", null, null, null, null, 0, 45.0, null);
+        when(evidenceService.collectForChat(eq(question), any())).thenReturn(new Bundle(
+                new Evidence(new Knowledge(EvidenceStatus.READY, List.of(source)), wind),
+                "[E1] 安全的合成上下文", List.of("合成片段"), List.of(new CitationCandidate("current-chunk", source))));
+        when(agent.privateChatWithBookCitations(eq(question), contains("[E1]"), anyList(), any(), eq(true), any()))
+                .thenAnswer(call -> {
+            Consumer<CitedBookAnswer.Paragraph> listener = call.getArgument(5);
+            var paragraph = new CitedBookAnswer.Paragraph("改做室内有氧或力量课。", List.of("E1"));
+            listener.accept(paragraph);
+            return new CitedGeneration(new CitedBookAnswer(List.of(paragraph)), CitedGeneration.Outcome.PARSED);
+        });
+
+        var events = sse(citedClient(evidenceService, registry), question);
+
+        assertThat(deltas(events)).startsWith("这个时段的预报达到保守的户外跑步调整条件。").contains("改做室内有氧或力量课。 [1]");
+        assertThat(done(events).path("content").asString()).startsWith(deltas(events));
+        assertThat(registry.find("runagent.chat.stream.first_delta").timer().count()).isEqualTo(1);
+    }
+
+    private static List<ServerSentEvent<String>> sse(WebTestClient client, String question) {
+        return client.post().uri("/api/v1/chat").contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.TEXT_EVENT_STREAM, MediaType.APPLICATION_JSON)
+                .headers(headers -> headers.setBearerAuth(TOKEN))
+                .bodyValue(Map.of("message", question)).exchange().expectStatus().isOk()
+                .returnResult(new ParameterizedTypeReference<ServerSentEvent<String>>() {})
+                .getResponseBody().collectList().block(Duration.ofSeconds(5));
+    }
+
+    private static String deltas(List<ServerSentEvent<String>> events) {
+        return events.stream().filter(event -> "delta".equals(event.event()))
+                .map(event -> JSON.readTree(event.data()).path("text").asString()).collect(java.util.stream.Collectors.joining());
+    }
+
+    private static tools.jackson.databind.JsonNode done(List<ServerSentEvent<String>> events) {
+        return JSON.readTree(events.stream().filter(event -> "done".equals(event.event())).findFirst().orElseThrow().data());
     }
 
     private WebTestClient.ResponseSpec post(String body, String token) {

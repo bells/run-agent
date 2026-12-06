@@ -22,7 +22,10 @@ public class KnowledgeSearchService {
     private static final int BOOK_CANDIDATE_K = 12;
     private static final int BOOK_EVIDENCE_K = 3;
     private static final int BOOK_QUERY_LIMIT = 600;
+    // The reranker compares terms over a fixed head of each chunk; changing it changes the ranking it was tuned for.
     private static final int BOOK_EXCERPT_LIMIT = 650;
+    // A whole chunk fits within the configured chunk sizes. The bound only guards against a malformed source.
+    private static final int BOOK_EVIDENCE_LIMIT = 1200;
     private final RunAgentObservation observations;
     private final RagProperties properties;
     private final ObjectProvider<KnowledgeIndexService> index;
@@ -59,10 +62,14 @@ public class KnowledgeSearchService {
     }
 
     public BookMatches retrieveBookEvidence(String queryId, String query) {
+        return retrieveBookEvidence(queryId, query, properties.similarityThreshold());
+    }
+
+    public BookMatches retrieveBookEvidence(String queryId, String query, double threshold) {
         int finalK = Math.min(BOOK_EVIDENCE_K, properties.topK());
         int queryLength = Math.min(BOOK_QUERY_LIMIT, query.codePointCount(0, query.length()));
         String boundedQuery = query.substring(0, query.offsetByCodePoints(0, queryLength));
-        var request = SearchRequest.from(request()).query(boundedQuery)
+        var request = SearchRequest.from(request()).query(boundedQuery).similarityThreshold(threshold)
                 .topK(properties.rerankEnabled() ? BOOK_CANDIDATE_K : properties.topK()).build();
         var candidates = List.copyOf(retrieve(queryId, request));
         List<Document> ranked = candidates;
@@ -85,8 +92,17 @@ public class KnowledgeSearchService {
 
     public record BookMatches(List<Document> candidates, List<Document> selected, long rerankNanos) { }
 
+    /** The passage the answer model reads and the excerpt guard compares against. */
+    public static String bookEvidence(String text) {
+        return bounded(text, BOOK_EVIDENCE_LIMIT);
+    }
+
     public static String bookExcerpt(String text) {
-        int length = Math.min(BOOK_EXCERPT_LIMIT, text.codePointCount(0, text.length()));
+        return bounded(text, BOOK_EXCERPT_LIMIT);
+    }
+
+    private static String bounded(String text, int limit) {
+        int length = Math.min(limit, text.codePointCount(0, text.length()));
         return text.substring(0, text.offsetByCodePoints(0, length));
     }
 

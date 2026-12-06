@@ -118,3 +118,21 @@ tasks.register('reliabilityVerification', JavaExec) {
     mainClass = 'cn.watsonzhu.runagent.reliability.ReliabilityVerification'
     args layout.buildDirectory.dir('reports/run-agent-reliability').get().asFile.absolutePath, project.version.toString()
 }
+
+// The site chat question set needs a real dependency in each of these modes, so all three only write reports.
+[
+    'liveSiteChatEvaluation': ['classify', 'Real classifier on the site chat question set; needs LIVE_EVALUATION_ENABLED and AI_GATEWAY_*.'],
+    'localSiteChatRetrieval': ['retrieve', 'Book retrieval for the site chat question set; needs the local index and loopback Ollama.'],
+    'siteChatProbe': ['probe', 'Anonymous visitor probe of a running site; needs SITE_CHAT_PROBE_BASE_URL and shares its daily quota.']
+].each { taskName, mode ->
+    tasks.register(taskName, JavaExec) {
+        group = 'verification'
+        description = mode[1] + ' Report only.'
+        dependsOn testClasses
+        classpath = sourceSets.test.runtimeClasspath
+        systemProperty 'logback.configurationFile', file('src/test/resources/logback-evaluation.xml').absolutePath
+        mainClass = 'cn.watsonzhu.runagent.evaluation.SiteChatEvaluation'
+        args layout.buildDirectory.dir('reports/run-agent-evaluation/site-chat').get().asFile.absolutePath,
+            project.version.toString(), mode[0]
+    }
+}

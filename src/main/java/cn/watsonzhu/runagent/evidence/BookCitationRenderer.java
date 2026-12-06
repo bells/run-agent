@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -18,52 +19,99 @@ public final class BookCitationRenderer {
     private static final Pattern INLINE_REFERENCE = Pattern.compile("[\\[【［]\\s*(?:[Ee]\\s*)?\\p{Nd}[^\\r\\n\\]】］]*[\\]】］]");
     private static final String INSUFFICIENT = "这次没有足够的书籍依据来支持回答。";
     private static final Answer UNRENDERABLE = new Answer(INSUFFICIENT, INSUFFICIENT, List.of(), false, false);
+    private static final Answer DECLINED = new Answer(INSUFFICIENT, INSUFFICIENT, List.of());
 
     private BookCitationRenderer() { }
 
     public static Answer render(CitedBookAnswer draft, List<CitationCandidate> candidates) {
+        return render(draft, candidates, text -> true);
+    }
+
+    /** allowsAnswer receives the visible text so far and rejects a paragraph that copies a book passage. */
+    public static Answer render(CitedBookAnswer draft, List<CitationCandidate> candidates, Predicate<String> allowsAnswer) {
         if (draft == null || draft.paragraphs() == null) return UNRENDERABLE;
-        var allowed = new HashMap<String, CitationCandidate>();
-        for (int i = 0; i < candidates.size(); i++) allowed.put("E" + (i + 1), candidates.get(i));
-        var used = new LinkedHashMap<String, Citation>();
-        var marked = new ArrayList<String>();
-        var plain = new ArrayList<String>();
-        boolean truncated = false;
-        for (var paragraph : draft.paragraphs()) {
+        var rendered = new Stream(candidates, allowsAnswer);
+        for (var paragraph : draft.paragraphs()) rendered.accept(paragraph);
+        return rendered.finish(draft.paragraphs().isEmpty());
+    }
+
+    /**
+     * Renders a cited answer one paragraph at a time. Every paragraph is validated, and checked against the book
+     * excerpts, before {@link #accept} returns it, so a caller may send each returned text as soon as it arrives.
+     */
+    public static final class Stream {
+        private final HashMap<String, CitationCandidate> allowed = new HashMap<>();
+        private final Predicate<String> allowsAnswer;
+        private final LinkedHashMap<String, Citation> used = new LinkedHashMap<>();
+        private final List<String> marked = new ArrayList<>();
+        private final List<String> plain = new ArrayList<>();
+        private boolean truncated;
+        private boolean stopped;
+        private boolean blocked;
+
+        public Stream(List<CitationCandidate> candidates, Predicate<String> allowsAnswer) {
+            for (int i = 0; i < candidates.size(); i++) allowed.put("E" + (i + 1), candidates.get(i));
+            this.allowsAnswer = allowsAnswer;
+        }
+
+        /**
+         * The text to append to the visible answer, or null when the paragraph is dropped: it failed validation,
+         * copied a book passage, or came after the paragraph bound. Nothing after a copied passage is rendered either.
+         */
+        public String accept(CitedBookAnswer.Paragraph paragraph) {
+            if (stopped) return null;
             if (paragraph == null || paragraph.text() == null || paragraph.text().isBlank()
                     || paragraph.text().length() > MAX_PARAGRAPH_LENGTH || paragraph.sourceRefs() == null
                     || paragraph.sourceRefs().size() > MAX_PARAGRAPHS || INLINE_REFERENCE.matcher(paragraph.text()).find()) {
-                continue;
+                return null;
             }
             var references = new LinkedHashSet<>(paragraph.sourceRefs());
-            if (!allowed.keySet().containsAll(references)) continue;
+            if (!allowed.keySet().containsAll(references)) return null;
             if (marked.size() == MAX_PARAGRAPHS) {
                 // Stay inside the citation bound without discarding the paragraphs that already passed validation.
                 truncated = true;
-                break;
+                stopped = true;
+                return null;
             }
+            String text = paragraph.text().strip();
+            // A copied passage can run across a paragraph boundary, so the guard sees the whole answer so far.
+            if (!allowsAnswer.test(String.join("\n\n", plain) + (plain.isEmpty() ? "" : "\n\n") + text)) {
+                blocked = true;
+                stopped = true;
+                return null;
+            }
+            plain.add(text);
 
-            var text = new StringBuilder(paragraph.text().strip());
-            plain.add(text.toString());
+            var markedText = new StringBuilder(text);
             for (String reference : references) {
                 var candidate = allowed.get(reference);
                 var citation = used.computeIfAbsent(candidate.chunkId(), id -> new Citation(used.size() + 1, id,
                         candidate.source().title(), candidate.source().chapter()));
-                text.append(" [").append(citation.number()).append(']');
+                markedText.append(" [").append(citation.number()).append(']');
             }
-            marked.add(text.toString());
-        }
-        if (marked.isEmpty()) {
-            // No paragraph is the model declining to answer. Paragraphs that all failed validation are not a decline.
-            return draft.paragraphs().isEmpty() ? new Answer(INSUFFICIENT, INSUFFICIENT, List.of()) : UNRENDERABLE;
+            marked.add(markedText.toString());
+            return marked.size() == 1 ? markedText.toString() : "\n\n" + markedText;
         }
 
-        String content = String.join("\n\n", marked);
-        if (!used.isEmpty()) {
-            content += "\n\n参考章节\n\n" + used.values().stream().map(BookCitationRenderer::referenceLine)
-                    .collect(Collectors.joining("\n\n"));
+        /**
+         * The finished answer. usable is false until one paragraph was rendered; declined tells an empty draft
+         * apart from paragraphs that all failed validation.
+         */
+        public Answer finish(boolean declined) {
+            if (marked.isEmpty()) return declined ? DECLINED : UNRENDERABLE;
+            String content = String.join("\n\n", marked);
+            if (!used.isEmpty()) {
+                content += "\n\n参考章节\n\n" + used.values().stream().map(BookCitationRenderer::referenceLine)
+                        .collect(Collectors.joining("\n\n"));
+            }
+            return new Answer(content, String.join("\n\n", plain), List.copyOf(used.values()), true, truncated);
         }
-        return new Answer(content, String.join("\n\n", plain), List.copyOf(used.values()), true, truncated);
+
+        /** A paragraph copied a book passage and was withheld. */
+        public boolean blocked() { return blocked; }
+
+        /** No further paragraph will be rendered, because of the paragraph bound or a copied passage. */
+        public boolean stopped() { return stopped; }
     }
 
     private static String referenceLine(Citation citation) {

@@ -15,7 +15,7 @@ public record AdviceContext(String city, LocalDateTime runningAt, String goal, R
     private static final Set<String> FIELDS = Set.of("city", "runningAt", "goal");
     private static final String DAY = "今天|今晚|今早|明天|明晚|明早|后天|现在|当前";
     private static final String CITY = "([\\p{IsHan}]{2,8}?|[A-Za-z][A-Za-z .'-]{1,40}?)";
-    private static final String WEATHER = "(?:天气|气温|降水|风速|空气质量)";
+    private static final String WEATHER = "(?:天气|气温|降水|降雨|下雨|下雪|降雪|风速|风力|空气质量)";
     private static final String RUN_DECISION = "(?:适合|能否|能不能|可以|能跑)";
     private static final Pattern CHAT_CITY = Pattern.compile(
             "(?:我(?:现在)?在|我住在|地点[是为])" + CITY + "\\s*(?=[，,。；;！？!?]|$|"

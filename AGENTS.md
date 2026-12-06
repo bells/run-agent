@@ -34,6 +34,12 @@ running-mcp-server
 - `POST /api/v1/training/stats` 默认关闭。启用后由 RunAgent 调用 Running MCP 查询日期汇总或近似 PB，纯统计由 Java 计算和渲染。站点聊天使用混合路由，明确的统计参数优先走 Java，改写和追问可用结构化模型分类。Java 校验日期、对象和权限后执行查询。
 - 赛事查询复用赛历、经核验的成绩与公开来源。精英名单优先核验赛事和届次，保留赛前名单、组别及来源。单次复盘使用已发布活动的数值证据。[集成契约](docs/watson-running-integration.md) · [运维文档](deploy/README.md)。
 - 站点引用回答按确定性策略降级：输出截断时保留完整段落并说明，没有可用段落时在剩余请求时间内改为一次普通回答，仍失败返回 502；只有模型主动返回空段落才提示依据不足。伪造引用仍整段丢弃，降级回答同样通过原文校验。Weather 兼容带时区偏移的小时，服务成功却缺少所请求的小时返回 `UNAVAILABLE` 并计入降级。
+- 站点引用回答按段落流式输出：解析器从增量 JSON 逐段交付，每段先通过引用校验和原文校验再发 `delta`，`done` 里的 `content` 仍是完整回答。命中原文的段落及其后内容不再渲染，计入 `EXCERPT_BLOCKED`。首字延迟记录在 `runagent.chat.stream.first_delta`。流式生成在最后一段之后等待供应商的收尾帧再取消订阅，以便记录真实的结束原因和 token 用量；没有上报的用量记 `unknown`，不记 0。
+- 站点提示按意图组织：`prompts/site-chat-system.txt` 是核心，天气节按需加入，`prompts/site-chat/<intent>.txt` 只放已校验意图的规则，系统提示带 `Initial intent`。追问只在缺少会改变答案的事实时提出，且最多一个。
+- 检索由 Java 决定：承接上一句的追问带上上一条用户问题，送给模型的片段是最多 1200 字的完整开头（重排仍只看前 650 字）。规则与分类器都无法归类的问题不检索书籍，承接上一句的追问除外（用上一条问题加本句检索）；分类器不可用时改用 `RAG_UNDETERMINED_SIMILARITY_THRESHOLD`（默认 0.6），追问不用严格阈值。规则无法归类且启用分类器时，书籍检索与分类并行，只有最终路由需要同一份书籍证据时才采用预取结果。
+- 站点分类结果经 Java 校验后采用。校验把模型对同一含义的几种写法归一后再判断：非站主意图下全为空的 `activity` 对象、多余的 `trainingAdvice`、赛事需求与意图矛盾（按需求对齐）。访客问自己的记录附带建议、英文裸年份都应被采纳并各自走到正确的主机路径。修改校验前先用 `liveSiteChatEvaluation` 和原始输出确认是主机丢弃还是模型判错。
+- `site-chat-cases.json`（107 条）是站点聊天的行为评测集。规则层和脚本契约层是 `./gradlew evaluation` 的门槛（`siteChatRuleAccuracy`、`siteChatContractAccuracy` 均为 1.0）；真实分类器、本机检索和线上探测是三个独立任务，只出报告。
+- 赛历回答是 Markdown 列表，每场赛事的倒计时和日期在首行，开跑时间、报名和来源在子项，覆盖范围与更新时间另起一段；快照超过三天未更新时提示以官网为准。应用上报 `runagent.marathon.calendar.snapshot.age.seconds` 和 `snapshot.file.loaded`，宿主机 `marathon-calendar-sync` 定时器每天发布快照，超期告警为 `RunAgentMarathonCalendarStale`。
 
 - `POST /api/chat`：普通 Chat。
 - `GET /api/chat/stream`：UTF-8 SSE Streaming Chat。
@@ -218,6 +224,8 @@ Controller -> RunAgentService -> ChatClient -> LLM
 - Controller 测试覆盖校验、状态码和安全错误体；Service 测试使用 stub/mock ChatModel，不调用真实模型 API。
 - Streaming 修改需测试正常片段、错误事件和取消/结束行为；自动测试无法证明真实供应商流式语义时要明确说明。
 - 只修改 Markdown 等文档时至少运行 `git diff --check`。
+- 修改 `deploy/` 下的脚本或告警规则时运行 `deploy/test/` 中对应的脚本，并用 `promtool test rules` 验证规则；没有 promtool 时明确说明未验证。
+- 修改赛历回答格式时同时核对前端渲染：`watson-running` 用 react-markdown 渲染，列表后紧跟的段落必须空一行。
 - 不得用“Context 能启动”代替真实的 API、SSE 或供应商兼容性验证结论。
 
 ## Git 与交付

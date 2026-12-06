@@ -1,7 +1,10 @@
 package cn.watsonzhu.runagent.service;
 
 import java.text.Normalizer;
+import java.util.List;
 import java.util.regex.Pattern;
+
+import cn.watsonzhu.runagent.conversation.ChatHistory;
 
 /** Host routing decisions for the versioned website chat. */
 public record SiteChatRoute(Intent intent, boolean forecast, boolean books, boolean visitorHistory,
@@ -44,8 +47,14 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
             Pattern.CASE_INSENSITIVE);
     private static final Pattern FUNCTION = Pattern.compile("功能|怎么用|如何用|哪里|在哪|怎么看|什么|可以|能做|入口|打开");
     private static final Pattern RACE = Pattern.compile(
-            "赛历|中签率|破三.{0,6}(?:排名|人数|统计)|参赛阵容|(?:马拉松|半马|全马|赛事).{0,15}(?:报名|开跑|开赛|赛道|冠军|领奖台|战报|何时|几号)"
-                    + "|(?:张水华|大正|管油胜|贾俄仁加|何杰).{0,12}(?:最新|最近|近期|成绩|战报|动态|下一)");
+            "赛历|中签率|破三.{0,6}(?:排名|人数|统计)|参赛阵容|(?:(?:马拉松|半马|全马|赛事).{0,15}"
+            + "|(?:上马|北马|广马|厦马|杭马|汉马|成马|宁马|锡马|深马|重马)的?.{0,8})(?:报名|开跑|开赛|赛道|冠军|领奖台|战报|何时|几号)"
+            + "|(?:张水华|大正|管油胜|贾俄仁加|何杰).{0,12}(?:最新|最近|近期|成绩|战报|动态|下一)");
+    // A question that opens with a reference to what was said before has no topic of its own to search for.
+    private static final Pattern REFERS_BACK = Pattern.compile(
+            "^(?:那|那么|这|这个|这种|这样|它|其|同样|也|还有|再说|再问|另外|换成|改(?:成|为)|如果|要是|不然|否则|相比|为什么|所以"
+                    + "|但是|可是|不过|还是|继续|接着|上面|前面|刚才|对应的|相应的)");
+    private static final Pattern SHORT_TOPIC_QUESTION = Pattern.compile("[^，。？！?!,.]{2,20}呢[？?。]?");
 
     public static SiteChatRoute detect(String message) {
         String text = Normalizer.normalize(message, Normalizer.Form.NFKC).strip();
@@ -70,9 +79,9 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
                 visitorHistory && intent != Intent.OWNER_ACTIVITY, site && intent == Intent.GEAR_AND_METRICS, urgent);
     }
 
+    /** The key of the prompt section written for this intent. */
     public static String promptKey(Intent intent) {
-        return (intent == Intent.UNDETERMINED ? Intent.PERSONAL_TRAINING_DECISION : intent).name()
-                .toLowerCase(java.util.Locale.ROOT);
+        return intent.name().toLowerCase(java.util.Locale.ROOT);
     }
 
     public static boolean asksTrainingAdvice(String message) {
@@ -80,6 +89,27 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
     }
 
     static boolean mentionsOwner(String message) { return OWNER.matcher(message).find(); }
+
+    /**
+     * The book search query. A follow-up carries the previous question, because alone it has too little to match:
+     * 「那碳板呢？」finds nothing, while the two questions together reach the shoe chapters.
+     */
+    public static String bookQuery(String message, List<ChatHistory.Entry> history) {
+        String previous = previousQuestion(message, history);
+        return previous.isBlank() ? message : previous.strip() + "\n" + message;
+    }
+
+    /** Whether the question continues the previous user question, which is then the only thing that names its topic. */
+    public static boolean refersBack(String message, List<ChatHistory.Entry> history) {
+        return !previousQuestion(message, history).isBlank();
+    }
+
+    private static String previousQuestion(String message, List<ChatHistory.Entry> history) {
+        String text = Normalizer.normalize(message, Normalizer.Form.NFKC).strip();
+        boolean refersBack = REFERS_BACK.matcher(text).find() || SHORT_TOPIC_QUESTION.matcher(text).matches();
+        return refersBack ? history.reversed().stream().filter(entry -> "user".equals(entry.role()))
+                .map(ChatHistory.Entry::content).findFirst().orElse("") : "";
+    }
 
     public SiteChatRoute withSemanticIntent(String message, Intent resolved, boolean needsForecast) {
         if (resolved == Intent.UNDETERMINED) return this;

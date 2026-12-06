@@ -7,6 +7,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
@@ -21,6 +22,7 @@ import cn.watsonzhu.runagent.marathon.MarathonData.Status;
 import cn.watsonzhu.runagent.marathon.MarathonService;
 import cn.watsonzhu.runagent.marathon.MarathonService.PodiumResult;
 import cn.watsonzhu.runagent.marathon.MarathonTools;
+import cn.watsonzhu.runagent.model.CitedBookAnswer;
 import cn.watsonzhu.runagent.model.CitedGeneration;
 import cn.watsonzhu.runagent.model.RunningIntent;
 import cn.watsonzhu.runagent.model.RunningIntentType;
@@ -28,6 +30,7 @@ import cn.watsonzhu.runagent.model.running.RunningSummary;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
 import cn.watsonzhu.runagent.tool.RunningTools;
 import cn.watsonzhu.runagent.service.RunningDataService;
+import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
 import org.junit.jupiter.api.Test;
 import static org.mockito.Mockito.mock;
 import org.springframework.ai.chat.client.ChatClient;
@@ -459,6 +462,156 @@ class RunAgentServiceTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void aStreamedCitedAnswerHandsOverEachWholeParagraphWhileTheModelIsStillWriting() throws Exception {
+        var hold = new java.util.concurrent.CountDownLatch(1);
+        var server = streamGateway(hold, false, 200,
+                "{\"paragraphs\":[{\"text\":\"先建立每周的轻松跑基础。\",\"sourceRefs\":[\"E1\"]},",
+                "{\"text\":\"随后加入每周一节的阈值课。\",\"sourceRefs\":[]}]}");
+        try {
+            var paragraphs = new java.util.concurrent.CopyOnWriteArrayList<CitedBookAnswer.Paragraph>();
+            var generation = java.util.concurrent.CompletableFuture.supplyAsync(() -> siteChat(model(server), false)
+                    .privateChatWithBookCitations("半马怎么练", "[E1] 合成资料", List.of(), Intent.PERSONAL_TRAINING_DECISION, paragraphs::add));
+            long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (paragraphs.isEmpty() && System.nanoTime() < deadline) Thread.sleep(20);
+
+            // The provider is holding its last chunk, so the first paragraph left before the completion ended.
+            assertThat(paragraphs).hasSize(1);
+            assertThat(generation).isNotDone();
+            hold.countDown();
+            var result = generation.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(result.outcome()).isEqualTo(CitedGeneration.Outcome.PARSED);
+            assertThat(paragraphs).hasSize(2);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void aStreamedCitedAnswerKeepsTheFinishReasonAndUsageFromTheProvidersLastFrames() throws Exception {
+        var logs = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(RunAgentService.class);
+        logger.addAppender(logs);
+        logs.start();
+        try {
+            var reported = streamGateway(true, null, false, 200,
+                    "{\"paragraphs\":[{\"text\":\"先建立每周的轻松跑基础。\",\"sourceRefs\":[\"E1\"]}]}");
+            var silent = streamGateway(null, false, 200,
+                    "{\"paragraphs\":[{\"text\":\"先建立每周的轻松跑基础。\",\"sourceRefs\":[\"E1\"]}]}");
+            try {
+                var service = siteChat(model(reported), false);
+                assertThat(service.privateChatWithBookCitations("半马怎么练", "[E1] 合成资料", List.of(),
+                        Intent.PERSONAL_TRAINING_DECISION, paragraph -> { }).outcome()).isEqualTo(CitedGeneration.Outcome.PARSED);
+                assertThat(siteChat(model(silent), false).privateChatWithBookCitations("半马怎么练", "[E1] 合成资料", List.of(),
+                        Intent.PERSONAL_TRAINING_DECISION, paragraph -> { }).outcome()).isEqualTo(CitedGeneration.Outcome.PARSED);
+            } finally {
+                reported.stop(0);
+                silent.stop(0);
+            }
+            var lines = logs.list.stream().map(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage)
+                    .filter(line -> line.startsWith("Site chat answer")).toList();
+            assertThat(lines).hasSize(2);
+            assertThat(lines.get(0)).startsWith("Site chat answer cited=true finishReason=STOP promptTokens=12 completionTokens=34 ");
+            // A provider that reports no usage leaves the cost unknown; it is never logged as zero.
+            assertThat(lines.get(1)).startsWith("Site chat answer cited=true finishReason=none promptTokens=unknown completionTokens=unknown ");
+        } finally {
+            logger.detachAppender(logs);
+            logs.stop();
+        }
+    }
+
+    @Test
+    void aStreamThatEndsInsideAParagraphKeepsTheWholeOnes() throws Exception {
+        var server = streamGateway(null, true, 200,
+                "{\"paragraphs\":[{\"text\":\"先建立每周的轻松跑基础。\",\"sourceRefs\":[\"E1\"]},{\"text\":\"随后加入每周一节的阈值课");
+        try {
+            var generation = siteChat(model(server), false).privateChatWithBookCitations("半马怎么练", "[E1] 合成资料", List.of(),
+                    Intent.PERSONAL_TRAINING_DECISION, paragraph -> { });
+
+            assertThat(generation.outcome()).isEqualTo(CitedGeneration.Outcome.SALVAGED);
+            assertThat(generation.answer().paragraphs()).hasSize(1);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void aStreamThatFailsBeforeAnyParagraphIsARequestFailure() throws Exception {
+        var server = streamGateway(null, false, 500);
+        try {
+            assertThatThrownBy(() -> siteChat(model(server), false).privateChatWithBookCitations("半马怎么练", "[E1] 合成资料",
+                    List.of(), Intent.PERSONAL_TRAINING_DECISION, paragraph -> { })).isInstanceOf(AiRequestException.class);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    /** Streams OpenAI-compatible chunks. hold parks the provider after the first chunk; drop ends without a final marker. */
+    private static com.sun.net.httpserver.HttpServer streamGateway(java.util.concurrent.CountDownLatch hold, boolean drop,
+                                                                   int status, String... chunks) throws java.io.IOException {
+        return streamGateway(false, hold, drop, status, chunks);
+    }
+
+    /** reported adds the finish and usage frames a provider sends after the last content chunk. */
+    private static com.sun.net.httpserver.HttpServer streamGateway(boolean reported, java.util.concurrent.CountDownLatch hold,
+                                                                   boolean drop, int status, String... chunks)
+            throws java.io.IOException {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            if (status != 200) {
+                exchange.sendResponseHeaders(status, -1);
+                exchange.close();
+                return;
+            }
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (var stream = exchange.getResponseBody()) {
+                for (int i = 0; i < chunks.length; i++) {
+                    if (i == 1) hold.await();
+                    stream.write((chunk(chunks[i]) + "\n").getBytes(StandardCharsets.UTF_8));
+                    stream.flush();
+                }
+                if (reported) {
+                    stream.write(finalFrame("stop", null).getBytes(StandardCharsets.UTF_8));
+                    stream.write(finalFrame(null, new int[] {12, 34}).getBytes(StandardCharsets.UTF_8));
+                }
+                if (!drop) stream.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (java.io.IOException closed) {
+                // The parser had every paragraph and cancelled the request.
+            }
+        });
+        server.start();
+        return server;
+    }
+
+    private static String chunk(String content) {
+        var chunk = new tools.jackson.databind.json.JsonMapper().createObjectNode();
+        chunk.put("id", "synthetic").put("object", "chat.completion.chunk").put("created", 0).put("model", "synthetic");
+        var choice = chunk.putArray("choices").addObject();
+        choice.put("index", 0);
+        choice.putObject("delta").put("content", content);
+        choice.putNull("finish_reason");
+        return "data: " + chunk + "\n\n";
+    }
+
+    private static String finalFrame(String finishReason, int[] tokens) {
+        var frame = new tools.jackson.databind.json.JsonMapper().createObjectNode();
+        frame.put("id", "synthetic").put("object", "chat.completion.chunk").put("created", 0).put("model", "synthetic");
+        if (finishReason == null) {
+            frame.putArray("choices");
+            frame.putObject("usage").put("prompt_tokens", tokens[0]).put("completion_tokens", tokens[1])
+                    .put("total_tokens", tokens[0] + tokens[1]);
+        } else {
+            var choice = frame.putArray("choices").addObject();
+            choice.put("index", 0);
+            choice.putObject("delta");
+            choice.put("finish_reason", finishReason);
+        }
+        return "data: " + frame + "\n\n";
     }
 
     private static com.sun.net.httpserver.HttpServer gateway(List<tools.jackson.databind.JsonNode> requests,

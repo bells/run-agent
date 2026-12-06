@@ -1,6 +1,6 @@
 # 赛事日历与官方成绩
 
-RunAgent 在原有聊天入口提供重点全马、半马和公开领奖台查询。赛历覆盖从查询日起三个月内的已收录赛事，并展示更新时间及计划状态。成绩给出赛事届次、组别、名次、用时和官方来源。国籍、分榜或赛道纪录以来源披露为准。
+RunAgent 在原有聊天入口提供重点全马、半马和公开领奖台查询。赛历覆盖从查询日起三个月内的已收录赛事，并展示更新时间及计划状态。快照超过三天未更新时，赛历回答会提示以赛事官网为准。成绩给出赛事届次、组别、名次、用时和官方来源。国籍、分榜或赛道纪录以来源披露为准。
 
 ## 本地启用
 
@@ -25,7 +25,9 @@ python3 scripts/sync_marathon_events.py --output .run-agent/marathon_events.json
 python3 scripts/sync_marathon_events.py --output .run-agent/marathon_events.json
 ```
 
-移除 `--dry-run` 执行后，将服务的 `RUN_AGENT_MARATHON_SNAPSHOT` 指向同一文件。自定义系列和来源时使用 `--config`。定时任务应从固定的仓库目录执行，例如每天调用第二条命令并将标准错误交给任务日志。
+移除 `--dry-run` 执行后，将服务的 `RUN_AGENT_MARATHON_SNAPSHOT` 指向同一文件。自定义系列和来源时使用 `--config`。
+
+生产上由宿主机定时任务执行，每天把快照发布到部署根目录下的 `marathon-data/marathon_events.json`，应用上报快照年龄并配有超期告警，见 [生产赛历快照定时同步](marathon-calendar-schedule.md)。只随 JAR 发布内置赛历时，回答里的更新日期停在种子发布的那一天。
 
 | 配置 | 用途 |
 | --- | --- |

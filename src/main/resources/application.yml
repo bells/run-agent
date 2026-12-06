@@ -128,6 +128,7 @@ run-agent:
     max-num-chunks: ${RAG_MAX_NUM_CHUNKS:5000}
     top-k: ${RAG_TOP_K:5}
     similarity-threshold: ${RAG_SIMILARITY_THRESHOLD:0.5}
+    undetermined-similarity-threshold: ${RAG_UNDETERMINED_SIMILARITY_THRESHOLD:0.6}
     timeout: ${RAG_TIMEOUT:180s}
     chunk-mode: ${RAG_CHUNK_MODE:FLAT}
     rerank-enabled: ${RAG_RERANK_ENABLED:false}
@@ -206,6 +207,10 @@ management:
       percentiles-histogram:
         runagent.chat.duration: true
         runagent.chat.stage.duration: true
+        runagent.chat.stream.first_delta: true
+      # The first streamed text should reach the visitor within two seconds.
+      slo:
+        runagent.chat.stream.first_delta: 1s,2s,3s,5s
   otlp:
     metrics:
       export:

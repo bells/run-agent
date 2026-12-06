@@ -72,6 +72,14 @@ sudo journalctl -u run-agent-logs.service
 
 使用支持 DeepSeek `thinking` 参数的网关时，可将 `RUN_AGENT_SITE_CHAT_INTENT_MODEL_DISABLE_THINKING` 设为 `true`。它只影响站点结构化分类，默认是 `false`。
 
+## 引用回答的长度与降级
+
+启用 `RAG_CITATIONS_ENABLED=true` 后，书籍类回答由模型输出带引用的段落，输出上限为 3000 token，普通回答为 1500。输出被截断时，服务保留其中完整的段落并在回答末尾说明；没有一个可用段落时，剩余请求时间不少于 10 秒才会再生成一次不带编号引用的普通回答，否则返回 `502 AI_SERVICE_ERROR`。只有模型主动返回空段落才显示「书籍依据不足」。伪造的引用编号和模型自写的引用标记仍整段丢弃，降级后的回答同样要先通过原文校验。
+
+使用支持 DeepSeek `thinking` 参数的网关时，可将 `RUN_AGENT_SITE_CHAT_ANSWER_DISABLE_THINKING` 设为 `true`，在回答生成时关闭推理，避免推理占用输出预算。默认是 `false`，不影响分类和赛事抽取各自的开关。
+
+`runagent_chat_cited_answer_total` 按 `outcome` 区分 `parsed`、`salvaged`、`declined`、`rejected`、`fallback` 和 `fallback_failed`，除 `parsed` 外都同时计入 `runagent_chat_degraded_total` 的 `model` 阶段。应用日志对每次非流式回答生成记录一行 `Site chat answer`，只含结束原因、token 用量和耗时。2026-12-06 的线上探测中，需要长答案的训练类问题都返回了依据不足；发布后用同类问题确认 `fallback` 及以上结果趋近于零。
+
 ## 生产指标与任务告警
 
 生产容器将 `MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE=health,prometheus` 放在服务器环境文件中。Actuator 保持绑定 `127.0.0.1:9091`。`monitoring/scrape.py` 以具备宿主机日志和定时任务 journal 读取权限的部署用户运行，绑定 Prometheus 所在 Docker 内部网桥地址。从该网桥抓取的目标如下，端口默认 `19091`。
@@ -128,6 +136,8 @@ sudo journalctl -u run-agent-logs.service
 | 前端生产构建 | `VITE_RUN_AGENT_PUBLIC_API=true`、`VITE_RUN_AGENT_RUN_REVIEW=true` 和 `VITE_RUN_AGENT_PUBLIC_REVIEW_IDS`。 |
 
 预先用与服务器相同的 Embedding 模型、端点身份和分块配置构建索引。启动前确认 Embedding 服务已加载模型，核查主机内存。应用启动后确认 RAG 输出 `LOADED`，MCP 发现日志包含 `running` 与 `weather`，再配合同源前端检查公开入口。用一条包含城市与时段的问答确认预报时段和书籍来源，随后核对公开统计和指定活动的生成及回看。个人令牌继续访问原数据范围。模型额度与报告存储按访问权限独立处理。
+
+天气服务返回的小时带 UTC 偏移（如 `2026-12-06T00:00+08:00`），RunAgent 同时兼容带偏移和不带偏移的时间。城市无法解析或时间超出预报窗口时返回 `NO_MATCH`；服务成功响应却缺少所请求的小时或数值时返回 `UNAVAILABLE`，并计入 `runagent_chat_degraded_total` 的 `weather` 阶段。第三方端点没有 SLA，响应格式可能再次变化：2026-12-06 核实 0.6.2 的小时带偏移，旧版本不带。每次发布后用一条带城市和时段的问答确认 `evidence.weather.status` 为 `READY`。
 
 部署章节索引时，将新索引和 manifest 放入 `knowledge/` 的独立文件名，例如 `vector-store-section-v3.json`。保留原 `vector-store.json` 供旧发布读取。在 `runtime.env` 设置 `RUN_AGENT_RAG_VECTOR_STORE_PATH=/knowledge/vector-store-section-v3.json`，并在 `provider.env` 配对设置 `RAG_CHUNK_MODE=SECTION`。启用 v1 引用时设置 `RAG_CITATIONS_ENABLED=true`。重排按本机评估结果独立启用。若回退到同样支持路径配置的发布，按需恢复匹配的索引路径和切分模式。
 

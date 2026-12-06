@@ -16,7 +16,7 @@ import cn.watsonzhu.runagent.exception.AiRequestException;
 import cn.watsonzhu.runagent.exception.AgentLimitException;
 import cn.watsonzhu.runagent.exception.StructuredOutputException;
 import cn.watsonzhu.runagent.marathon.MarathonTools;
-import cn.watsonzhu.runagent.model.CitedBookAnswer;
+import cn.watsonzhu.runagent.model.CitedGeneration;
 import cn.watsonzhu.runagent.model.RunningIntent;
 import cn.watsonzhu.runagent.model.AgentResponse;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
@@ -25,11 +25,11 @@ import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.ToolCallbackProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
-import org.springframework.ai.converter.BeanOutputConverter;
 import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.ai.chat.messages.UserMessage;
 import cn.watsonzhu.runagent.conversation.ChatHistory;
@@ -39,19 +39,15 @@ import org.springframework.ai.model.tool.ToolCallLimitExceededException;
 import org.springframework.ai.openai.OpenAiChatOptions;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
-import tools.jackson.core.StreamReadFeature;
-import tools.jackson.databind.DeserializationFeature;
-import tools.jackson.databind.json.JsonMapper;
 
 /** 集中管理模型调用；Controller 只处理 HTTP，Tool 和数据读取也各有独立职责。 */
 @Service
 public class RunAgentService {
 
     private static final Logger log = LoggerFactory.getLogger(RunAgentService.class);
-    private static final BeanOutputConverter<CitedBookAnswer> CITED_ANSWER_FORMAT = new BeanOutputConverter<>(CitedBookAnswer.class,
-            JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-                    .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
-                    .build());
+    // 引用回答在可见文本外还带 JSON 结构，输出上限需要比普通回答更宽，否则长回答会在中途被截断。
+    private static final int ANSWER_MAX_TOKENS = 1500;
+    private static final int CITED_MAX_TOKENS = 3000;
 
     private final RunAgentObservation observations;
     private final ChatClient chatClient;
@@ -60,6 +56,7 @@ public class RunAgentService {
     private final ToolCallback[] marathonTools;
     private final ChatMemory chatMemory;
     private final MessageChatMemoryAdvisor memoryAdvisor;
+    private final boolean answerDisableThinking;
 
     public RunAgentService(ChatClient.Builder chatClientBuilder, PromptCatalog prompts,
                            @Qualifier("agentTools") ToolCallbackProvider tools,
@@ -67,10 +64,18 @@ public class RunAgentService {
         this(chatClientBuilder, prompts, tools, chatMemory, observations, Optional.empty());
     }
 
-    @Autowired
     public RunAgentService(ChatClient.Builder chatClientBuilder, PromptCatalog prompts,
                            @Qualifier("agentTools") ToolCallbackProvider tools,
                            ChatMemory chatMemory, RunAgentObservation observations, Optional<MarathonTools> marathons) {
+        this(chatClientBuilder, prompts, tools, chatMemory, observations, marathons, false);
+    }
+
+    @Autowired
+    public RunAgentService(ChatClient.Builder chatClientBuilder, PromptCatalog prompts,
+                           @Qualifier("agentTools") ToolCallbackProvider tools,
+                           ChatMemory chatMemory, RunAgentObservation observations, Optional<MarathonTools> marathons,
+                           @Value("${run-agent.private-chat.answer-disable-thinking:false}") boolean answerDisableThinking) {
+        this.answerDisableThinking = answerDisableThinking;
         this.observations = observations;
         this.chatClient = chatClientBuilder.build();
         this.prompts = prompts;
@@ -114,42 +119,53 @@ public class RunAgentService {
     }
 
     public String privateChat(String message, String evidence, List<ChatHistory.Entry> history, Intent intent) {
-        return privateChatContent(message, evidence, history, intent, "");
+        return privateChatContent(message, evidence, history, intent, "", ANSWER_MAX_TOKENS, false);
     }
 
-    public CitedBookAnswer privateChatWithBookCitations(String message, String evidence, List<ChatHistory.Entry> history) {
+    public CitedGeneration privateChatWithBookCitations(String message, String evidence, List<ChatHistory.Entry> history) {
         return privateChatWithBookCitations(message, evidence, history, SiteChatRoute.detect(message).intent());
     }
 
-    public CitedBookAnswer privateChatWithBookCitations(String message, String evidence, List<ChatHistory.Entry> history,
+    public CitedGeneration privateChatWithBookCitations(String message, String evidence, List<ChatHistory.Entry> history,
                                                         Intent intent) {
-        String content = privateChatContent(message, evidence, history, intent,
-                "\n" + prompts.runningBookCitationsPrompt() + "\n" + CITED_ANSWER_FORMAT.getFormat());
-        if (content == null || content.isBlank() || content.length() > 12_000) return null;
-        try {
-            return CITED_ANSWER_FORMAT.convert(content);
-        } catch (RuntimeException exception) {
-            return null;
-        }
+        return CitedAnswerParser.parse(privateChatContent(message, evidence, history, intent,
+                "\n" + prompts.runningBookCitationsPrompt() + "\n" + CitedAnswerParser.format(), CITED_MAX_TOKENS, true));
     }
 
     private String privateChatContent(String message, String evidence, List<ChatHistory.Entry> history, Intent intent,
-                                      String responseFormat) {
+                                      String responseFormat, int maxTokens, boolean cited) {
+        long startedAt = System.nanoTime();
         try {
-            return privateChatPrompt(message, evidence, history, intent, responseFormat).call().content();
+            // content() 会丢掉 finishReason，而它是判断回答是否被输出上限截断的唯一信号。
+            ChatResponse response = privateChatPrompt(message, evidence, history, intent, responseFormat, maxTokens)
+                    .call().chatResponse();
+            logAnswer(cited, response, startedAt);
+            return response == null || response.getResult() == null || response.getResult().getOutput() == null
+                    ? "" : response.getResult().getOutput().getText();
         } catch (RuntimeException exception) {
             throw new AiRequestException("Private chat model invocation failed", exception);
         }
     }
 
+    /** 只记录生成元数据：Prompt、回答正文和供应商错误细节都不进入日志。 */
+    private static void logAnswer(boolean cited, ChatResponse response, long startedAt) {
+        String reason = response == null || response.getResult() == null || response.getResult().getMetadata() == null
+                ? null : response.getResult().getMetadata().getFinishReason();
+        var usage = response == null || response.getMetadata() == null ? null : response.getMetadata().getUsage();
+        log.info("Site chat answer cited={} finishReason={} promptTokens={} completionTokens={} latencyMs={}", cited,
+                reason != null && reason.matches("[A-Za-z_]{1,32}") ? reason : reason == null ? "none" : "other",
+                usage == null ? null : usage.getPromptTokens(), usage == null ? null : usage.getCompletionTokens(),
+                elapsedMillis(startedAt));
+    }
+
     public Flux<String> privateChatStream(String message, String evidence, List<ChatHistory.Entry> history, Intent intent) {
-        return Flux.defer(() -> privateChatPrompt(message, evidence, history, intent, "").stream().content())
+        return Flux.defer(() -> privateChatPrompt(message, evidence, history, intent, "", ANSWER_MAX_TOKENS).stream().content())
                 .filter(text -> !text.isEmpty())
                 .onErrorMap(exception -> new AiRequestException("Private chat model invocation failed", exception));
     }
 
     private ChatClient.ChatClientRequestSpec privateChatPrompt(String message, String evidence, List<ChatHistory.Entry> history,
-                                                               Intent intent, String responseFormat) {
+                                                               Intent intent, String responseFormat, int maxTokens) {
         var request = chatClient.prompt()
                 .system(prompts.siteChatSystemPrompt() + "\nInitial intent: " + SiteChatRoute.promptKey(intent)
                         + """
@@ -166,7 +182,9 @@ public class RunAgentService {
             messages.add(new UserMessage("Reference evidence for this request:\n" + evidence));
         }
         if (!messages.isEmpty()) request.messages(messages);
-        return request.user(message).options(OpenAiChatOptions.builder().maxTokens(1500));
+        var options = OpenAiChatOptions.builder().maxTokens(maxTokens);
+        if (answerDisableThinking) options.extraBody(Map.of("thinking", Map.of("type", "disabled")));
+        return request.user(message).options(options);
     }
 
     public AgentResponse agent(String requestedConversationId, String message) {

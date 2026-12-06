@@ -123,6 +123,75 @@ class WeatherEvidenceServiceTest {
     }
 
     @Test
+    void readsTheOffsetBearingHoursReturnedByThePublicServer() {
+        // open-meteo-mcp-server 0.6.2 labels each hour with its UTC offset instead of local wall-clock text.
+        var stated = hourlyForecast("""
+                {"time":"2026-12-06T18:00+08:00","temperature_2m":18.1,"precipitation_probability":0},
+                {"time":"2026-12-06T19:00+08:00","temperature_2m":17.5,"precipitation_probability":30,"wind_speed_10m":20,"wind_gusts_10m":34,"weather_code":61}
+                """, "{\"time\":\"2026-12-06T19:00+08:00\",\"european_aqi\":42}", new AdviceContext("上海", LocalDateTime.parse("2026-12-06T19:00")));
+
+        assertThat(stated.status()).isEqualTo(RunningEvidenceService.EvidenceStatus.READY);
+        assertThat(stated.validAt()).isEqualTo("2026-12-06T19:00");
+        assertThat(stated.temperatureC()).isEqualTo(17.5);
+        assertThat(stated.europeanAqi()).isEqualTo(42);
+    }
+
+    @Test
+    void resolvesARelativeDayAgainstTheOffsetBearingHours() {
+        // Half past midnight in Shanghai on the 6th makes “明天” the 7th at the same hour.
+        var tomorrow = hourlyForecast(
+                "{\"time\":\"2026-12-07T00:00+08:00\",\"temperature_2m\":12,\"apparent_temperature\":10.5,\"precipitation_probability\":10}",
+                "", new AdviceContext("上海", null).withChatHints("明天适合跑步吗？"));
+
+        assertThat(tomorrow.status()).isEqualTo(RunningEvidenceService.EvidenceStatus.READY);
+        assertThat(tomorrow.validAt()).isEqualTo("2026-12-07T00:00");
+        assertThat(tomorrow.apparentTemperatureC()).isEqualTo(10.5);
+    }
+
+    @Test
+    void reportsTheServiceWhenTheRequestedHourIsMissing() {
+        var evening = new AdviceContext("上海", LocalDateTime.parse("2026-12-06T19:00"));
+
+        assertThat(hourlyForecast("{\"time\":\"2026-12-06T18:00+08:00\",\"temperature_2m\":18.1}", "", evening).status())
+                .isEqualTo(RunningEvidenceService.EvidenceStatus.UNAVAILABLE);
+        assertThat(hourlyForecast("{\"time\":\"2026-12-06T19:00+08:00\"}", "", evening).status())
+                .isEqualTo(RunningEvidenceService.EvidenceStatus.UNAVAILABLE);
+    }
+
+    @Test
+    void racePreparationAcceptsADayLabelledWithAnOffset() {
+        var weather = raceForecast("深圳", """
+                {"daily":[{"time":"2026-12-06T00:00+08:00","temperature_2m_max":23}]}
+                """, LocalDate.parse("2026-12-06"));
+
+        assertThat(weather.status()).isEqualTo(RunningEvidenceService.EvidenceStatus.READY);
+        assertThat(weather.dailyForecasts().getLast().maxTemperatureC()).isEqualTo(23);
+    }
+
+    /** The geocoding reply keeps the five same-named places the public service returns for 上海. */
+    private static RunningEvidenceService.Weather hourlyForecast(String hours, String airHour, AdviceContext context) {
+        @SuppressWarnings("unchecked")
+        ObjectProvider<McpCatalog> beans = mock(ObjectProvider.class);
+        McpCatalog catalog = mock(McpCatalog.class);
+        when(beans.getIfAvailable()).thenReturn(catalog);
+        ToolCallback search = mock(ToolCallback.class);
+        ToolCallback forecast = mock(ToolCallback.class);
+        ToolCallback air = mock(ToolCallback.class);
+        when(catalog.findTool("weather", "openmeteo_search_locations")).thenReturn(Optional.of(search));
+        when(catalog.findTool("weather", "openmeteo_get_forecast")).thenReturn(Optional.of(forecast));
+        when(catalog.findTool("weather", "openmeteo_get_air_quality")).thenReturn(Optional.of(air));
+        when(search.call(any(), any())).thenReturn("""
+                {"results":[{"name":"上海","latitude":31.22222,"longitude":121.45806,"timezone":"Asia/Shanghai","population":24874500},
+                {"name":"上海","latitude":30.1,"longitude":121.1,"timezone":"Asia/Shanghai","population":null},
+                {"name":"上海","latitude":24.9,"longitude":102.7,"timezone":"Asia/Shanghai","population":null}]}
+                """);
+        when(forecast.call(any(), any())).thenReturn("{\"hourly\":[" + hours + "]}");
+        when(air.call(any(), any())).thenReturn("{\"hourly\":[" + airHour + "]}");
+        return new WeatherEvidenceService(beans, new JsonMapper(),
+                Clock.fixed(Instant.parse("2026-12-05T16:30:00Z"), ZoneOffset.UTC)).read(context);
+    }
+
+    @Test
     void publicAnswersCanSummarizeButCannotReturnLongVerbatimExcerpts() {
         String excerpt = "请按自己当前能够稳定维持的跑步强度选择训练配速。".repeat(6);
         var bundle = new RunningEvidenceService.Bundle(RunningEvidenceService.Bundle.empty().evidence(),

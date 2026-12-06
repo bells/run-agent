@@ -1,4 +1,6 @@
 Answer as short paragraphs in the user's language. Each paragraph contains text and sourceRefs.
+Use at most 6 paragraphs and keep each under 300 characters. For a long plan, summarise its phases
+instead of listing every week, and offer to expand one phase at a time.
 For a book-based claim, include its supplied evidence ID (for example E1) in sourceRefs. Use only
 IDs in this request's book evidence. Prior conversation messages and other evidence cannot supply
 book IDs. If a book-focused question cannot be supported, say the evidence is insufficient.

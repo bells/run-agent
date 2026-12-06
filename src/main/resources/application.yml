@@ -58,6 +58,7 @@ run-agent:
     token: ${RUN_AGENT_PRIVATE_CHAT_TOKEN:}
     intent-model-enabled: ${RUN_AGENT_SITE_CHAT_INTENT_MODEL_ENABLED:true}
     intent-model-disable-thinking: ${RUN_AGENT_SITE_CHAT_INTENT_MODEL_DISABLE_THINKING:false}
+    answer-disable-thinking: ${RUN_AGENT_SITE_CHAT_ANSWER_DISABLE_THINKING:false}
   conversations:
     enabled: ${RUN_AGENT_CONVERSATIONS_ENABLED:false}
     directory: ${RUN_AGENT_CONVERSATIONS_DIR:.run-agent/conversations}

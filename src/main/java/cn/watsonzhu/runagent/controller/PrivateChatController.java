@@ -20,7 +20,9 @@ import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Citation;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Evidence;
 import cn.watsonzhu.runagent.exception.AiRequestException;
 import cn.watsonzhu.runagent.marathon.MarathonChat;
+import cn.watsonzhu.runagent.model.CitedGeneration;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics.CitedOutcome;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics.Outcome;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics.Stage;
 import cn.watsonzhu.runagent.service.SiteChatIntentRouter;
@@ -61,6 +63,9 @@ public class PrivateChatController {
     private static final String RACE_ADVICE_UNAVAILABLE = "训练建议暂不可用。";
     private static final String VISITOR_HISTORY_UNAVAILABLE = "我没有你的个人跑步记录。你可以提供近期里程或次数，我可以帮你分析。";
     private static final String OWNER_STATS_UNRESOLVED = "请补充要查的跑步统计区间，或指定要查近似个人最佳的项目。";
+    // 降级用的一次普通回答需要这么多剩余时间，否则直接如实返回失败。
+    private static final Duration FALLBACK_MIN_TIME = Duration.ofSeconds(10);
+    private static final String TRUNCATED_NOTE = "（回答超出单次长度，以上是已生成的部分。可以让我分阶段继续展开。）";
     private static final String WEATHER_GUIDANCE =
             "这个时段的预报达到保守的户外跑步调整条件。建议把间歇或长距离训练改期，或改做室内有氧。";
     private static final String INJURY_GUIDANCE = "请先停跑，避免继续给疼痛部位加负荷，并及时就医。"
@@ -194,7 +199,7 @@ public class PrivateChatController {
                         () -> training.answerComparison(request.message(), request.history(), ownerAuthorized));
                 if (comparison.isPresent()) {
                     turn.intent(Intent.OWNER_ACTIVITY);
-                    return answerOwner(requestId, request, ownerAuthorized, turn, comparison, null);
+                    return answerOwner(requestId, request, ownerAuthorized, turn, comparison, null, answerDeadline);
                 }
             }
             var ruleStats = ruleOwner && training != null ? metrics.stage(Stage.OWNER_STATS,
@@ -234,7 +239,7 @@ public class PrivateChatController {
                     ? rules : rules.withSemanticIntent(request.message(), semantic.intent(), semantic.forecast());
             turn.intent(route.intent());
             if (route.intent() == Intent.OWNER_ACTIVITY) {
-                return answerOwner(requestId, request, ownerAuthorized, turn, ruleStats, semantic);
+                return answerOwner(requestId, request, ownerAuthorized, turn, ruleStats, semantic, answerDeadline);
             }
             if (route.intent() == Intent.RACE_AND_ATHLETE_INFO) {
                 turn.race(MarathonChat.EvidenceOutcome.NO_EVIDENCE);
@@ -260,14 +265,24 @@ public class PrivateChatController {
                 return success(requestId, "这次没有足够的书籍依据来支持回答。", bundle);
             }
             if (bookTopic != null && bundle != null && evidence.citationsEnabled() && !bundle.citationCandidates().isEmpty()) {
-                var answer = citedAnswer(request, bundle.promptContext(), bundle, selectedIntent);
+                var resolution = citedAnswer(request, bundle.promptContext(), bundle, selectedIntent, answerDeadline);
+                var answer = resolution.answer();
+                if (!resolution.usable()) {
+                    turn.outcome(Outcome.DEGRADED);
+                    return error(502, requestId, "AI_SERVICE_ERROR", "The AI service returned no usable answer.");
+                }
                 if (!bundle.allowsAnswer(answer.plainText())) {
                     metrics.degraded(Stage.MODEL);
                     turn.outcome(Outcome.DEGRADED);
                     return success(requestId, BOOK_EXCERPT_REJECTED, bundle);
                 }
-                turn.outcome(answer.citations().isEmpty() ? Outcome.ANSWERED : Outcome.SOURCED);
-                return success(requestId, withWeatherGuidance(answer.content(), bundle, route), bundle, answer.citations());
+                turn.outcome(switch (resolution.outcome()) {
+                    case PARSED, SALVAGED -> answer.citations().isEmpty() ? Outcome.ANSWERED : Outcome.SOURCED;
+                    case DECLINED -> Outcome.NO_EVIDENCE;
+                    default -> Outcome.DEGRADED;
+                });
+                return success(requestId, withWeatherGuidance(resolution.noted().content(), bundle, route), bundle,
+                        answer.citations());
             }
             String modelEvidence = bundle == null ? "" : bundle.promptContext();
             // The excerpt check is applied to the full response before any book text can leave the server.
@@ -296,7 +311,8 @@ public class PrivateChatController {
     }
 
     private ResponseEntity<?> answerOwner(String requestId, PrivateChatRequest request, boolean authorized,
-                                          SiteChatMetrics.Turn turn, Optional<String> ruleStats, Decision semantic) {
+                                          SiteChatMetrics.Turn turn, Optional<String> ruleStats, Decision semantic,
+                                          long deadline) {
         boolean modelOwner = semantic != null && semantic.intent() == Intent.OWNER_ACTIVITY;
         var summary = ruleStats.or(() -> modelOwner && training != null && semantic.activity() != null
                 ? metrics.stage(Stage.OWNER_STATS, () -> training.answer(semantic.activity(), authorized)) : Optional.empty());
@@ -310,7 +326,7 @@ public class PrivateChatController {
         var bundle = evidence == null ? null : collectEvidence(request.message(),
                 semantic.forecast() ? request.context().withChatHints(request.message()) : AdviceContext.NONE);
         turn.bundle(bundle);
-        var advice = ownerTrainingAdvice(request, bundle);
+        var advice = ownerTrainingAdvice(request, bundle, deadline);
         if (advice.content().equals(RACE_ADVICE_UNAVAILABLE)) {
             turn.outcome(summary.isPresent() ? Outcome.PARTIAL : Outcome.DEGRADED);
         }
@@ -318,7 +334,7 @@ public class PrivateChatController {
                 bundle == null ? null : bundle.evidence().withCitations(advice.citations()), privateAnswer));
     }
 
-    private BookCitationRenderer.Answer ownerTrainingAdvice(PrivateChatRequest request, Bundle bundle) {
+    private BookCitationRenderer.Answer ownerTrainingAdvice(PrivateChatRequest request, Bundle bundle, long deadline) {
         var adviceRequest = new PrivateChatRequest(request.message(), request.context(), List.of());
         String modelEvidence = (bundle == null ? "" : bundle.promptContext()) + """
 
@@ -327,8 +343,12 @@ public class PrivateChatController {
                 """;
         try {
             var intent = Intent.PERSONAL_TRAINING_DECISION;
-            var advice = bundle != null && evidence.citationsEnabled() ? citedAnswer(adviceRequest, modelEvidence, bundle, intent)
-                    : uncited(modelAnswer(adviceRequest, modelEvidence, true, intent));
+            if (bundle != null && evidence.citationsEnabled()) {
+                var resolution = citedAnswer(adviceRequest, modelEvidence, bundle, intent, deadline);
+                // citedAnswer has already recorded any degradation, so a draft that cannot become advice is just dropped.
+                return resolution.servesAdvice() ? resolution.noted() : uncited(RACE_ADVICE_UNAVAILABLE);
+            }
+            var advice = uncited(modelAnswer(adviceRequest, modelEvidence, true, intent));
             if (advice.usable() && advice.plainText() != null && !advice.plainText().isBlank()
                     && (bundle == null || bundle.allowsAnswer(advice.plainText()))) return advice;
         } catch (AiRequestException failure) {
@@ -342,16 +362,55 @@ public class PrivateChatController {
         return evidence.citationsEnabled() ? evidence.collectForChat(topic, context) : evidence.collect(topic, context);
     }
 
-    private BookCitationRenderer.Answer citedAnswer(PrivateChatRequest request, String modelEvidence, Bundle bundle) {
-        return citedAnswer(request, modelEvidence, bundle, null);
-    }
-
-    private BookCitationRenderer.Answer citedAnswer(PrivateChatRequest request, String modelEvidence, Bundle bundle,
-                                                    Intent intent) {
-        var draft = metrics.stage(Stage.MODEL, () -> intent == null
+    /**
+     * Renders one cited draft. A draft without a usable paragraph is replaced by one plain answer while enough of the
+     * request deadline remains. A draft the model left empty is not a failed generation: it is reported separately.
+     */
+    private CitedResolution citedAnswer(PrivateChatRequest request, String modelEvidence, Bundle bundle, Intent intent,
+                                        long deadline) {
+        var generation = metrics.stage(Stage.MODEL, () -> intent == null
                 ? agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history())
                 : agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history(), intent));
-        return BookCitationRenderer.render(draft, bundle.citationCandidates());
+        var answer = BookCitationRenderer.render(generation.answer(), bundle.citationCandidates());
+        boolean declined = generation.answer() != null && generation.answer().paragraphs().isEmpty();
+        boolean salvaged = generation.outcome() == CitedGeneration.Outcome.SALVAGED || answer.truncated();
+        if (answer.usable() && !declined) {
+            return resolved(answer, salvaged ? CitedOutcome.SALVAGED : CitedOutcome.PARSED);
+        }
+        if (timeLeft(deadline).compareTo(FALLBACK_MIN_TIME) < 0) {
+            return resolved(answer, declined ? CitedOutcome.DECLINED : CitedOutcome.REJECTED);
+        }
+        try {
+            String plain = modelAnswer(request, modelEvidence, true, intent);
+            if (plain != null && !plain.isBlank() && bundle.allowsAnswer(plain)) {
+                return resolved(uncited(plain), CitedOutcome.FALLBACK);
+            }
+        } catch (AiRequestException failure) {
+            // The cited draft is all that remains; the outcome below reports the failure.
+        }
+        return resolved(answer, CitedOutcome.FALLBACK_FAILED);
+    }
+
+    private CitedResolution resolved(BookCitationRenderer.Answer answer, CitedOutcome outcome) {
+        metrics.cited(outcome);
+        return new CitedResolution(answer, outcome);
+    }
+
+    private record CitedResolution(BookCitationRenderer.Answer answer, CitedOutcome outcome) {
+        boolean usable() { return answer.usable(); }
+
+        /** A decline or a failed draft is not advice even though its text is usable. */
+        boolean servesAdvice() {
+            return outcome == CitedOutcome.PARSED || outcome == CitedOutcome.SALVAGED
+                    || outcome == CitedOutcome.FALLBACK;
+        }
+
+        /** The answer followed by the server's note when the completion was cut or exceeded the paragraph bound. */
+        BookCitationRenderer.Answer noted() {
+            boolean cut = answer.truncated() || outcome == CitedOutcome.SALVAGED;
+            return cut ? new BookCitationRenderer.Answer(answer.content() + "\n\n" + TRUNCATED_NOTE, answer.plainText(),
+                    answer.citations()) : answer;
+        }
     }
 
     private String modelAnswer(PrivateChatRequest request, String evidence, boolean hasEvidence) {
@@ -409,7 +468,7 @@ public class PrivateChatController {
                     Use the supplied race context to tailor the advice and do not restate the dates, rankings, forecast
                     measurements, or source claims. If relevant evidence is unavailable, retain that uncertainty.
                     """;
-            var advice = marathonAdvice(request, modelEvidence, bundle, race);
+            var advice = marathonAdvice(request, modelEvidence, bundle, race, deadline);
             return success(requestId, content + "\n\n" + advice.content(), bundle, advice.citations());
         }
         return success(requestId, content, bundle);
@@ -444,7 +503,7 @@ public class PrivateChatController {
                 """;
         // The plan already resolves the race. Prior assistant text may refer to another edition or contain statistics.
         var scoped = new PrivateChatRequest(request.message(), request.context(), List.of());
-        var advice = Mono.fromCallable(() -> marathonAdvice(scoped, context, bundle, race))
+        var advice = Mono.fromCallable(() -> marathonAdvice(scoped, context, bundle, race, deadline))
                 .subscribeOn(Schedulers.boundedElastic()).timeout(timeLeft(deadline))
                 .onErrorResume(TimeoutException.class, timeout -> {
                     metrics.degraded(Stage.MODEL);
@@ -485,10 +544,15 @@ public class PrivateChatController {
     }
 
     private BookCitationRenderer.Answer marathonAdvice(PrivateChatRequest request, String modelEvidence, Bundle bundle,
-            MarathonChat.Reply race) {
+            MarathonChat.Reply race, long deadline) {
         try {
-            boolean cited = bundle != null && !bundle.citationCandidates().isEmpty() && evidence.citationsEnabled();
-            var answer = cited ? citedAnswer(request, modelEvidence, bundle) : uncited(modelAnswer(request, modelEvidence, true));
+            if (bundle != null && !bundle.citationCandidates().isEmpty() && evidence.citationsEnabled()) {
+                var resolution = citedAnswer(request, modelEvidence, bundle, null, deadline);
+                // citedAnswer has already recorded the degradation; race facts must not be restated as advice either way.
+                return resolution.servesAdvice() && race.allowsAdvice(resolution.answer().plainText())
+                        ? resolution.noted() : uncited(RACE_ADVICE_UNAVAILABLE);
+            }
+            var answer = uncited(modelAnswer(request, modelEvidence, true));
             String text = answer.plainText();
             if (answer.usable() && text != null && !text.isBlank() && race.allowsAdvice(text)
                     && (bundle == null || bundle.allowsAnswer(text))) return answer;

@@ -19,6 +19,7 @@ import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
 import cn.watsonzhu.runagent.model.CitedBookAnswer;
+import cn.watsonzhu.runagent.model.CitedGeneration;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
@@ -78,7 +79,8 @@ class MarathonUpdatesHttpTest {
                 .thenReturn(new RunningEvidenceService.Bundle(RunningEvidenceService.Bundle.empty().evidence(),
                         "[E1] 合成资料", List.of("合成资料"), List.of(candidate)));
         when(agent.privateChatWithBookCitations(eq(question), anyString(), anyList())).thenReturn(
-                new CitedBookAnswer(List.of(new CitedBookAnswer.Paragraph("伪造的归因", List.of("E9")))));
+                new CitedGeneration(new CitedBookAnswer(List.of(new CitedBookAnswer.Paragraph("伪造的归因", List.of("E9")))),
+                        CitedGeneration.Outcome.PARSED));
         post(null, clock, Map.of("message", question)).expectStatus().isOk().expectBody()
                 .jsonPath("$.content").value(String.class, content -> assertThat(content)
                         .contains("深圳马拉松", "检录", "比赛日").doesNotContain("书籍依据", "伪造的归因"));

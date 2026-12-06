@@ -13,10 +13,14 @@ import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.*;
 import cn.watsonzhu.runagent.exception.AiRequestException;
 import cn.watsonzhu.runagent.model.CitedBookAnswer;
+import cn.watsonzhu.runagent.model.CitedGeneration;
 import cn.watsonzhu.runagent.mcp.McpRunningStatistics;
 import cn.watsonzhu.runagent.model.running.DistanceType;
 import cn.watsonzhu.runagent.model.running.PersonalBest;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import cn.watsonzhu.runagent.service.SiteTrainingChat;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
@@ -249,10 +253,11 @@ class PrivateChatControllerTest {
                 List.of(new CitationCandidate("current-chunk", source)));
         when(evidenceService.collectForChat(eq("怎么跑阈值？"), any())).thenReturn(bundle);
         when(agent.privateChatWithBookCitations(eq("怎么跑阈值？"), contains("[E1]"), anyList()))
-                .thenReturn(new CitedBookAnswer(List.of(
+                .thenReturn(new CitedGeneration(new CitedBookAnswer(List.of(
                         new CitedBookAnswer.Paragraph("稳稳地保持训练强度。", List.of("E1", "E1")),
                         new CitedBookAnswer.Paragraph("这条结论使用了旧引用。", List.of("E7")),
-                        new CitedBookAnswer.Paragraph("模型伪造编号 [9]。", List.of()))));
+                        new CitedBookAnswer.Paragraph("模型伪造编号 [9]。", List.of()))),
+                        CitedGeneration.Outcome.PARSED));
         var citedClient = WebTestClient.bindToController(
                 new PrivateChatController(agent, TOKEN, evidenceService, true, 10)).build();
 
@@ -282,6 +287,83 @@ class PrivateChatControllerTest {
                 .jsonPath("$.content").isEqualTo("这次没有足够的书籍依据来支持回答。")
                 .jsonPath("$.evidence.knowledge.citations").doesNotExist();
         verifyNoInteractions(agent);
+    }
+
+    @Test
+    void anUnrenderableCitedAnswerBecomesOnePlainAnswerInsteadOfInsufficientEvidence() {
+        String question = "怎么跑阈值？";
+        when(agent.privateChatWithBookCitations(eq(question), contains("[E1]"), anyList())).thenReturn(CitedGeneration.EMPTY);
+        when(agent.privateChat(eq(question), contains("[E1]"))).thenReturn("保持可以持续二十分钟左右的强度。");
+
+        ownerChat(citedClient(citedEvidence(question), new SimpleMeterRegistry()), question)
+                .expectStatus().isOk().expectBody()
+                .jsonPath("$.content").isEqualTo("保持可以持续二十分钟左右的强度。")
+                .jsonPath("$.evidence.knowledge.citations").doesNotExist()
+                .jsonPath("$.evidence.knowledge.sources[0].title").isEqualTo("合成训练指南");
+    }
+
+    @Test
+    void aCutCitedAnswerKeepsItsWholeParagraphsAndSaysSo() {
+        String question = "怎么跑阈值？";
+        when(agent.privateChatWithBookCitations(eq(question), contains("[E1]"), anyList())).thenReturn(new CitedGeneration(
+                new CitedBookAnswer(List.of(new CitedBookAnswer.Paragraph("前半段回答。", List.of("E1")))),
+                CitedGeneration.Outcome.SALVAGED));
+
+        ownerChat(citedClient(citedEvidence(question), new SimpleMeterRegistry()), question)
+                .expectStatus().isOk().expectBody().jsonPath("$.content").isEqualTo(
+                        "前半段回答。 [1]\n\n参考章节\n\n[1] 《合成训练指南》 · 训练节奏\n\n"
+                                + "（回答超出单次长度，以上是已生成的部分。可以让我分阶段继续展开。）");
+        verify(agent, never()).privateChat(any(), any());
+    }
+
+    @Test
+    void aFailedCitedAnswerReturnsASafeErrorInsteadOfInsufficientEvidence() {
+        String question = "怎么跑阈值？";
+        when(agent.privateChatWithBookCitations(eq(question), contains("[E1]"), anyList())).thenReturn(CitedGeneration.EMPTY);
+
+        ownerChat(citedClient(citedEvidence(question), new SimpleMeterRegistry()), question)
+                .expectStatus().isEqualTo(502).expectBody()
+                .jsonPath("$.code").isEqualTo("AI_SERVICE_ERROR").jsonPath("$.content").doesNotExist();
+    }
+
+    @Test
+    void citedAnswerOutcomesAreCounted() {
+        String question = "怎么跑阈值？";
+        var registry = new SimpleMeterRegistry();
+        when(agent.privateChatWithBookCitations(eq(question), contains("[E1]"), anyList())).thenReturn(
+                CitedGeneration.EMPTY, new CitedGeneration(new CitedBookAnswer(List.of()), CitedGeneration.Outcome.PARSED));
+        when(agent.privateChat(eq(question), contains("[E1]"))).thenReturn("普通回答", "  ");
+
+        // Each controller keeps the four-second start interval even for the owner, so every outcome gets its own.
+        ownerChat(citedClient(citedEvidence(question), registry), question).expectStatus().isOk().expectBody()
+                .jsonPath("$.content").isEqualTo("普通回答");
+        ownerChat(citedClient(citedEvidence(question), registry), question).expectStatus().isOk().expectBody()
+                .jsonPath("$.content").isEqualTo("这次没有足够的书籍依据来支持回答。");
+
+        assertThat(registry.counter("runagent.chat.cited_answer", "outcome", "fallback").count()).isEqualTo(1.0);
+        assertThat(registry.counter("runagent.chat.cited_answer", "outcome", "fallback_failed").count()).isEqualTo(1.0);
+        assertThat(registry.counter("runagent.chat.degraded", "stage", "model").count()).isEqualTo(2.0);
+    }
+
+    private static RunningEvidenceService citedEvidence(String question) {
+        var evidenceService = mock(RunningEvidenceService.class);
+        when(evidenceService.citationsEnabled()).thenReturn(true);
+        var source = new Source("合成训练指南", "训练节奏");
+        when(evidenceService.collectForChat(eq(question), any())).thenReturn(new Bundle(
+                new Evidence(new Knowledge(EvidenceStatus.READY, List.of(source)), Bundle.empty().evidence().weather()),
+                "[E1] 安全的合成上下文", List.of("合成片段"), List.of(new CitationCandidate("current-chunk", source))));
+        return evidenceService;
+    }
+
+    private WebTestClient citedClient(RunningEvidenceService evidenceService, MeterRegistry registry) {
+        return WebTestClient.bindToController(new PrivateChatController(agent, TOKEN, evidenceService, true, 10,
+                Optional.empty(), null, new SiteChatMetrics(registry), null)).build();
+    }
+
+    private static WebTestClient.ResponseSpec ownerChat(WebTestClient client, String question) {
+        return client.post().uri("/api/v1/chat").contentType(MediaType.APPLICATION_JSON)
+                .headers(headers -> headers.setBearerAuth(TOKEN))
+                .bodyValue(Map.of("message", question)).exchange();
     }
 
     @Test

@@ -121,6 +121,8 @@ Weather profile 配置了公共服务默认地址，可通过 `WEATHER_MCP_URL` 
 天气 Schema 完全来自 MCP discovery，不在 Java 复制。搜索位置后再查询天气和空气质量；综合考虑温度、体感、降水概率、雨、湿度、露点、风/阵风、UV、AQI/PM2.5，具体字段由实际 Schema 决定。
 上游大结果可能截断或转为 DataCanvas 引用，而本项目不开放 dataframe 工具；Prompt 要求缩小查询，不能凭预览编造缺失时段。
 
+小时时间格式随上游版本变化：2026-12-06 核实 0.6.2 返回带 UTC 偏移的小时（如 `2026-12-06T00:00+08:00`），旧版本返回不带偏移的本地时间。RunAgent 按地区时区把两种格式都换算成时刻再比较，不固定某一种写法。服务成功响应却缺少所请求的小时属于 `UNAVAILABLE` 并计入降级；城市无法解析或时间超出预报窗口才是 `NO_MATCH`。
+
 ## 9. 单一 McpToolFilter 与 fail closed
 
 同一个 Bean 组合所有规则，同时匹配 Starter 配置的 connection title 与 initialize 的 serverInfo.name：

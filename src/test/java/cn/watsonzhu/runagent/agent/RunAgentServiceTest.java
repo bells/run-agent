@@ -21,6 +21,7 @@ import cn.watsonzhu.runagent.marathon.MarathonData.Status;
 import cn.watsonzhu.runagent.marathon.MarathonService;
 import cn.watsonzhu.runagent.marathon.MarathonService.PodiumResult;
 import cn.watsonzhu.runagent.marathon.MarathonTools;
+import cn.watsonzhu.runagent.model.CitedGeneration;
 import cn.watsonzhu.runagent.model.RunningIntent;
 import cn.watsonzhu.runagent.model.RunningIntentType;
 import cn.watsonzhu.runagent.model.running.RunningSummary;
@@ -421,6 +422,78 @@ class RunAgentServiceTest {
         RunningIntent intent = new RunningIntent(null, null, null, "question");
 
         assertThat(intent.intent()).isEqualTo(RunningIntentType.UNKNOWN);
+    }
+
+    @Test
+    void citedAnswersRequestAWiderOutputLimitAndThinkingCanBeDisabled() throws Exception {
+        var requests = new java.util.ArrayList<tools.jackson.databind.JsonNode>();
+        var server = gateway(requests, () -> reply("{\"paragraphs\":[{\"text\":\"先建立每周的轻松跑基础。\",\"sourceRefs\":[\"E1\"]}]}", "stop"));
+        try {
+            var model = model(server);
+            var generation = siteChat(model, true).privateChatWithBookCitations("半马怎么练", "[E1] 合成资料", List.of());
+            siteChat(model, true).privateChat("半马怎么练", "[E1] 合成资料");
+            siteChat(model, false).privateChat("你好");
+
+            assertThat(generation.outcome()).isEqualTo(CitedGeneration.Outcome.PARSED);
+            assertThat(requests.stream().map(request -> request.path("max_tokens").asInt())).containsExactly(3000, 1500, 1500);
+            assertThat(requests.get(0).path("thinking").path("type").asString()).isEqualTo("disabled");
+            assertThat(requests.get(1).path("thinking").path("type").asString()).isEqualTo("disabled");
+            assertThat(requests.get(2).has("thinking")).isFalse();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void aCompletionCutByTheOutputLimitKeepsItsWholeParagraphs() throws Exception {
+        var requests = new java.util.ArrayList<tools.jackson.databind.JsonNode>();
+        var server = gateway(requests, () -> reply(
+                "{\"paragraphs\":[{\"text\":\"先建立每周的轻松跑基础。\",\"sourceRefs\":[\"E1\"]},{\"text\":\"随后加入每周一节的阈值课", "length"));
+        try {
+            var generation = siteChat(model(server), false)
+                    .privateChatWithBookCitations("半马怎么练", "[E1] 合成资料", List.of());
+
+            assertThat(generation.outcome()).isEqualTo(CitedGeneration.Outcome.SALVAGED);
+            assertThat(generation.answer().paragraphs()).hasSize(1);
+            assertThat(generation.answer().paragraphs().getFirst().text()).isEqualTo("先建立每周的轻松跑基础。");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static com.sun.net.httpserver.HttpServer gateway(List<tools.jackson.databind.JsonNode> requests,
+            java.util.function.Supplier<String> reply) throws java.io.IOException {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            requests.add(new tools.jackson.databind.json.JsonMapper().readTree(exchange.getRequestBody().readAllBytes()));
+            byte[] body = reply.get().getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (var stream = exchange.getResponseBody()) {
+                stream.write(body);
+            }
+        });
+        server.start();
+        return server;
+    }
+
+    private static String reply(String content, String finishReason) {
+        return new tools.jackson.databind.json.JsonMapper().writeValueAsString(Map.of("id", "synthetic",
+                "object", "chat.completion", "created", 0, "model", "synthetic", "choices",
+                List.of(Map.of("index", 0, "message", Map.of("role", "assistant", "content", content),
+                        "finish_reason", finishReason))));
+    }
+
+    private static org.springframework.ai.openai.OpenAiChatModel model(com.sun.net.httpserver.HttpServer server) {
+        return org.springframework.ai.openai.OpenAiChatModel.builder().options(org.springframework.ai.openai.OpenAiChatOptions
+                .builder().baseUrl("http://127.0.0.1:" + server.getAddress().getPort() + "/v1")
+                .apiKey("synthetic-key").model("synthetic").maxRetries(0).build()).build();
+    }
+
+    private static RunAgentService siteChat(org.springframework.ai.openai.OpenAiChatModel model, boolean disableThinking) {
+        return new RunAgentService(ChatClient.builder(model), new PromptCatalog(resource("chat"), resource("intent")),
+                () -> new org.springframework.ai.tool.ToolCallback[0], memory(),
+                cn.watsonzhu.runagent.observability.ObservationTestSupport.noop(), Optional.empty(), disableThinking);
     }
 
     private static RunAgentService serviceWith(ChatModel chatModel) {

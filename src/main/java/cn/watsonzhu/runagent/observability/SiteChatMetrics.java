@@ -50,6 +50,14 @@ public final class SiteChatMetrics {
         meters.counter("runagent.chat.evidence", "source", label(stage), "outcome", label(outcome)).increment();
     }
 
+    /** How one cited answer ended. Only PARSED is a full answer, so every other outcome is also a degradation. */
+    public enum CitedOutcome { PARSED, SALVAGED, DECLINED, REJECTED, FALLBACK, FALLBACK_FAILED }
+
+    public void cited(CitedOutcome outcome) {
+        meters.counter("runagent.chat.cited_answer", "outcome", label(outcome)).increment();
+        if (outcome != CitedOutcome.PARSED) degraded(Stage.MODEL);
+    }
+
     public enum Stage { ROUTE, SITE_INTENT_MODEL, INTENT_MODEL, RACE, RACE_SEARCH, RACE_EXTRACT, OWNER_STATS, BOOKS, WEATHER, MODEL }
     public enum Outcome { ANSWERED, SOURCED, PARTIAL, NO_EVIDENCE, NEEDS_DETAILS, DEGRADED, RATE_LIMITED, ERROR }
 

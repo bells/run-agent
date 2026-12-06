@@ -33,6 +33,7 @@ running-mcp-server
 - v0.12 站点聊天和站主会话轮次支持 JSON 与 UTF-8 SSE。启用公开访问后，访客经同源路由使用公开快照。站主通过 Bearer 令牌访问私有快照和独立 SQLite 会话。
 - `POST /api/v1/training/stats` 默认关闭。启用后由 RunAgent 调用 Running MCP 查询日期汇总或近似 PB，纯统计由 Java 计算和渲染。站点聊天使用混合路由，明确的统计参数优先走 Java，改写和追问可用结构化模型分类。Java 校验日期、对象和权限后执行查询。
 - 赛事查询复用赛历、经核验的成绩与公开来源。精英名单优先核验赛事和届次，保留赛前名单、组别及来源。单次复盘使用已发布活动的数值证据。[集成契约](docs/watson-running-integration.md) · [运维文档](deploy/README.md)。
+- 站点引用回答按确定性策略降级：输出截断时保留完整段落并说明，没有可用段落时在剩余请求时间内改为一次普通回答，仍失败返回 502；只有模型主动返回空段落才提示依据不足。伪造引用仍整段丢弃，降级回答同样通过原文校验。Weather 兼容带时区偏移的小时，服务成功却缺少所请求的小时返回 `UNAVAILABLE` 并计入降级。
 
 - `POST /api/chat`：普通 Chat。
 - `GET /api/chat/stream`：UTF-8 SSE Streaming Chat。

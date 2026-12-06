@@ -2,14 +2,18 @@ package cn.watsonzhu.runagent.evidence;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.DailyForecast;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
@@ -83,16 +87,17 @@ class WeatherEvidenceService {
                 "precipitation_probability", "wind_speed_10m", "wind_gusts_10m", "weather_code"));
         var hourly = call(catalog, "openmeteo_get_forecast", arguments);
         if (hourly == null) return Weather.status(EvidenceStatus.UNAVAILABLE);
-        var values = valuesAt(hourly.path("hourly"), target.toString(), target + ":00");
-        if (values == null) return Weather.status(EvidenceStatus.NO_MATCH);
+        var values = valuesAt(hourly.path("hourly"), zone, target);
+        // A requested in-window hour missing from a successful response is a service failure, not a wrong city or date.
+        if (values == null) return Weather.status(EvidenceStatus.UNAVAILABLE);
         Double temperature = decimal(values.field("temperature_2m"));
         Double apparent = decimal(values.field("apparent_temperature"));
         Integer precipitation = boundedInteger(values.field("precipitation_probability"), 100);
         Double wind = decimal(values.field("wind_speed_10m"));
         if (temperature == null && apparent == null && precipitation == null && wind == null) {
-            return Weather.status(EvidenceStatus.NO_MATCH);
+            return Weather.status(EvidenceStatus.UNAVAILABLE);
         }
-        Integer airQuality = Mono.fromCallable(() -> airQuality(catalog, arguments, target, days))
+        Integer airQuality = Mono.fromCallable(() -> airQuality(catalog, arguments, zone, target, days))
                 .subscribeOn(Schedulers.boundedElastic()).timeout(Duration.ofMillis(900))
                 .onErrorComplete().block();
         return new Weather(EvidenceStatus.READY, city, timezone, target.toString(), clock.instant().toString(),
@@ -112,22 +117,23 @@ class WeatherEvidenceService {
         List<DailyForecast> days = new ArrayList<>(2);
         LocalDate start = raceDate.isAfter(today) ? raceDate.minusDays(1) : today;
         for (LocalDate date = start; !date.isAfter(raceDate); date = date.plusDays(1)) {
-            var row = valuesAt(forecast.path("daily"), date.toString());
+            var row = valuesOn(forecast.path("daily"), date);
             days.add(row == null ? new DailyForecast(date, null, null, null, null)
                     : new DailyForecast(date, decimal(row.field("temperature_2m_min")), decimal(row.field("temperature_2m_max")),
                             boundedInteger(row.field("precipitation_probability_max"), 100), decimal(row.field("wind_speed_10m_max"))));
         }
-        if (days.stream().noneMatch(DailyForecast::hasMeasurements)) return Weather.status(EvidenceStatus.NO_MATCH);
+        if (days.stream().noneMatch(DailyForecast::hasMeasurements)) return Weather.status(EvidenceStatus.UNAVAILABLE);
         return new Weather(EvidenceStatus.READY, city, timezone, null, clock.instant().toString(), null, null,
                 null, null, null, null, null, List.copyOf(days));
     }
 
-    private Integer airQuality(McpCatalog catalog, Map<String, Object> arguments, LocalDateTime target, long days) {
+    private Integer airQuality(McpCatalog catalog, Map<String, Object> arguments, ZoneId zone, LocalDateTime target,
+                               long days) {
         if (days > 4) return null;
         arguments.put("hourly_variables", List.of("european_aqi"));
         var data = call(catalog, "openmeteo_get_air_quality", arguments);
         if (data == null) return null;
-        var values = valuesAt(data.path("hourly"), target.toString(), target + ":00");
+        var values = valuesAt(data.path("hourly"), zone, target);
         return values == null ? null : boundedInteger(values.field("european_aqi"), Integer.MAX_VALUE);
     }
 
@@ -176,19 +182,43 @@ class WeatherEvidenceService {
         return candidate == null ? 0 : candidate.path("population").asLong(0);
     }
 
-    private static Values valuesAt(JsonNode series, String... acceptedTimes) {
-        List<String> times = List.of(acceptedTimes);
+    /**
+     * Finds the values of one hour. The public server returns either local wall-clock text or the same instant with a
+     * UTC offset, so both are compared as instants in the location's zone.
+     */
+    private static Values valuesAt(JsonNode series, ZoneId zone, LocalDateTime target) {
+        Instant instant = target.atZone(zone).toInstant();
+        return match(series, time -> sameInstant(time, instant, zone));
+    }
+
+    private static Values valuesOn(JsonNode series, LocalDate date) {
+        return match(series, time -> time.startsWith(date.toString()));
+    }
+
+    private static Values match(JsonNode series, Predicate<String> accepts) {
         if (series.isArray()) {
             for (var row : series) {
-                if (times.contains(row.path("time").asString(""))) return new Values(row, -1);
+                if (accepts.test(row.path("time").asString(""))) return new Values(row, -1);
             }
             return null;
         }
         var timestamps = series.path("time");
         for (int i = 0; i < timestamps.size(); i++) {
-            if (times.contains(timestamps.path(i).asString(""))) return new Values(series, i);
+            if (accepts.test(timestamps.path(i).asString(""))) return new Values(series, i);
         }
         return null;
+    }
+
+    private static boolean sameInstant(String time, Instant target, ZoneId zone) {
+        try {
+            return OffsetDateTime.parse(time).toInstant().equals(target);
+        } catch (DateTimeParseException notAnInstant) {
+            try {
+                return LocalDateTime.parse(time).atZone(zone).toInstant().equals(target);
+            } catch (DateTimeParseException unreadable) {
+                return false;
+            }
+        }
     }
 
     private static Double decimal(JsonNode value) {

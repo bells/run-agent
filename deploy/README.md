@@ -130,6 +130,10 @@ SITE_CHAT_PROBE_BASE_URL=https://run.watsonzhu.cn SITE_CHAT_PROBE_ID_PREFIX=trai
 
 同日第二次发布 `c76bb2d82a50-303ea79c5419` 使用 RunAgent `c76bb2d` 与 Running MCP `e5109f3`，并在 `private-chat.env` 设置 `RUN_AGENT_SITE_CHAT_ANSWER_DISABLE_THINKING=true`，两个容器健康，网关接受该参数。公网以匿名访客复测 6 个请求：4 个此前返回「书籍依据不足」的训练类问题在 3.2–4.8 秒内返回 463–865 字的带引用回答，上海明日天气由 `NO_MATCH` 变为 `READY`。6 次生成都以 `STOP` 结束、输出 296–441 token，`runagent_chat_cited_answer_total` 全部计入 `parsed`。访客日配额全站共享，这次没有重跑全部探测问题。
 
+2026-12-06 的第三次发布 `6cf0dd8f26e9-ed5ade6ac9db` 使用 RunAgent `6cf0dd8` 与 Running MCP `e5109f3`，两个容器健康。同一晚在服务器安装了赛历定时任务 `marathon-calendar-sync`（每天 04:30，独立任务目录），并把桥接脚本和 `run-agent` 规则组更新到新版本，备份在 `~/.local/share/run-agent/monitoring-rollback.calendar-20261206-202906/`。次日核对：三个定时任务最近一次都成功，5 条告警规则已加载、无触发；赛历任务首次定时运行发布 14 场，应用上报 `runagent_marathon_calendar_snapshot_file_loaded` 为 `1`。公网以匿名访客发送 13 个请求，覆盖训练、赛历、天气、装备、追问、非跑步、站主统计、同比追问和英文年份，行为全部符合预期：带引用的回答 3–6 段分段到达，`done` 以已发文本开头，赛历回答写明当天更新。切换容器的十几秒内有两条连接关闭记录，之后 24 小时没有错误日志。
+
+服务端首字延迟（`runagent.chat.stream.first_delta`）：非跑步 1.45 秒、装备 1.65 秒、天气 2.6 秒、训练 4.56 秒，最后一条是当天第一个请求，检索冷启动用了 1.7 秒。分段计时显示带引用的回答要等第一个完整段落通过校验才发出，生成整段 1.7–3.3 秒，其中首字约占一半以上；分类 0.6 秒，只在规则无法归类时发生；生产检索每次 0.27–0.52 秒，高于本机的 54 毫秒。经 Vercel 同源转发比直连源站多约 0.3 秒（热连接，2 次样本）。访客日配额全站共享，107 条整批复测留到不影响体验的日期。
+
 ## 单次跑步复盘
 
 复盘读取和生成使用同一条版本化路径，按 HTTP 方法区分。部署前先用合成发布摘要和替身模型验证分段计算、生成去重和回看。在启用真实训练指标的模型调用前，应确认对应字段的用途与授权，再更新服务端配置。

@@ -180,13 +180,14 @@ public final class MarathonService {
             if (result.podium() != null || confirmedYear == null) return result;
         }
         if (confirmedYear == null) {
-            if (newestUnverified.isPresent()) return status(Status.PENDING, newestUnverified.get().year(), series.name());
-            return status(Status.NO_MATCH, null, series.name());
+            if (newestUnverified.isEmpty()) return status(Status.NO_MATCH, null, series.name());
+            var event = newestUnverified.get();
+            return status(Status.PENDING, event.year(), series.name(), event.raceDate());
         }
         var result = readEdition(series, edition(events, confirmedYear), confirmedYear, distance, category,
                 allowFill && newestUnverified.isEmpty(), refresh);
         return new PodiumResult(result.status(), result.podium(), result.selectedYear(), result.candidates(),
-                result.eventName(), newestUnverified.map(Event::year).orElse(null));
+                result.eventName(), newestUnverified.map(Event::year).orElse(null), result.raceDate());
     }
 
     private Optional<Event> newerUnverified(List<Event> events, Distance distance, LocalDate confirmedDate) {
@@ -212,12 +213,12 @@ public final class MarathonService {
             return project(cached, category, series.name());
         }
         if (!allowFill) return status(cached == null && event != null && event.status() == EventStatus.COMPLETED
-                ? Status.PENDING : Status.NOT_CACHED, year, series.name());
+                ? Status.PENDING : Status.NOT_CACHED, year, series.name(), passedRaceDay(event, distance));
 
         var loaded = fill(series, event, year, key, category, refresh ? FillMode.REFRESH : FillMode.ON_MISS, () -> {})
                 .orElse(cached);
         return hasGroup(loaded, category) || hasWithdrawal(loaded, category) ? project(loaded, category, series.name())
-                : status(Status.UNAVAILABLE, year, series.name());
+                : status(Status.UNAVAILABLE, year, series.name(), passedRaceDay(event, distance));
     }
 
     private Optional<Podium> fill(Series series, Event event, int year, MarathonPodiumStore.Key key, Category category,
@@ -365,6 +366,11 @@ public final class MarathonService {
         return compared < 0 || compared == 0 && (start == null || !local.toLocalTime().isBefore(start));
     }
 
+    /** The race day of an edition that has started, so an answer without results can say when it was due. */
+    private LocalDate passedRaceDay(Event event, Distance distance) {
+        return event != null && canQuery(event, distance) ? event.raceDate() : null;
+    }
+
     private LocalDate today() {
         return LocalDate.now(clock.withZone(DEFAULT_ZONE));
     }
@@ -436,17 +442,30 @@ public final class MarathonService {
     }
 
     private static PodiumResult status(Status status, Integer year, String name) {
-        return new PodiumResult(status, null, year, List.of(), name);
+        return status(status, year, name, null);
+    }
+
+    private static PodiumResult status(Status status, Integer year, String name, LocalDate raceDate) {
+        return new PodiumResult(status, null, year, List.of(), name, null, raceDate);
     }
 
     private enum FillMode { ON_MISS, COMPLETE, REFRESH }
 
     private record BackfillTarget(Event event, MarathonPodiumStore.Key key) {}
 
+    /**
+     * {@code raceDate} is the race day of the edition asked about. It is set only once that day has passed, for a
+     * result that is missing; a postponed or cancelled edition has not been held and leaves it empty.
+     */
     public record PodiumResult(Status status, Podium podium, Integer selectedYear, List<String> candidates,
-                               String eventName, Integer unverifiedLaterYear) {
+                               String eventName, Integer unverifiedLaterYear, LocalDate raceDate) {
         public PodiumResult(Status status, Podium podium, Integer selectedYear, List<String> candidates, String eventName) {
-            this(status, podium, selectedYear, candidates, eventName, null);
+            this(status, podium, selectedYear, candidates, eventName, null, null);
+        }
+
+        public PodiumResult(Status status, Podium podium, Integer selectedYear, List<String> candidates, String eventName,
+                            Integer unverifiedLaterYear) {
+            this(status, podium, selectedYear, candidates, eventName, unverifiedLaterYear, null);
         }
     }
 

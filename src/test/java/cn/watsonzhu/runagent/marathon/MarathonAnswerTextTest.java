@@ -11,6 +11,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 import cn.watsonzhu.runagent.marathon.MarathonData.*;
+import cn.watsonzhu.runagent.marathon.MarathonService.PodiumResult;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -19,6 +20,20 @@ class MarathonAnswerTextTest {
     private static final Instant PUBLISHED = Instant.parse("2026-11-21T01:00:00Z");
     private static final String ORGANIZATION = "示例赛事组委会";
     private static final String URL = "https://result.example/fixture/2026";
+
+    @Test
+    void aMissingResultNamesThePassedRaceDayAndAnUnheldRaceDoesNot() {
+        var name = "样例马拉松";
+        var pending = new PodiumResult(Status.PENDING, null, 2026, List.of(), name, null, LocalDate.of(2026, 12, 6));
+        assertThat(MarathonAnswerText.podium(pending))
+                .isEqualTo("2026 届 样例马拉松 比赛日（12 月 6 日）已过，已核验官方成绩暂未收录。");
+        var postponed = new PodiumResult(Status.PENDING, null, 2026, List.of(), name);
+        assertThat(MarathonAnswerText.podium(postponed)).isEqualTo("2026 届 样例马拉松 已核验官方成绩暂未收录。");
+        var unavailable = new PodiumResult(Status.UNAVAILABLE, null, 2026, List.of(), name, null,
+                LocalDate.of(2026, 12, 6));
+        assertThat(MarathonAnswerText.podium(unavailable))
+                .isEqualTo("2026 届 样例马拉松 比赛日（12 月 6 日）已过，暂未取得足够的官方成绩证据。");
+    }
 
     @Test
     void leadsWithTheCountdownAndKeepsTheNotesOutOfTheList() {

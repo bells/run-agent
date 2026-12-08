@@ -297,7 +297,9 @@ public final class MarathonChat {
 
         String distance = distance(text);
         Integer year = year(text, today);
-        boolean fillOfficialResults = owner || (updates != null && year != null && podium);
+        // A visitor asking without a year means the newest finished edition. Its lookup may start too: the first
+        // question after a race rarely names the year. The search budget and the failure cooldown still apply.
+        boolean fillOfficialResults = podium && (owner || updates != null);
         var podiumResult = race != null && podium
                 ? marathons.podium(race, year, category(text), distance, fillOfficialResults, owner && text.contains("刷新")) : null;
         String podiumText = podiumResult == null ? "" : MarathonAnswerText.podium(podiumResult);

@@ -12,6 +12,7 @@ import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Weather;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
+import java.util.Optional;
 
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import org.junit.jupiter.api.Test;
@@ -50,6 +51,54 @@ class MarathonChatTest {
         assertThat(chat.preparationFollowUp("那补给呢？", relative).orElseThrow().evidenceOutcome())
                 .isEqualTo(MarathonChat.EvidenceOutcome.NEEDS_DETAILS);
         assertThat(chat.preparationFollowUp("那补给呢？", List.of(question, new Entry("user", "最近跑步记录如何？")))).isEmpty();
+    }
+
+    @Test
+    void aVisitorResultQuestionWithoutAYearFillsTheNewestEdition(@TempDir Path temp) {
+        // The day after a race: the calendar still lists the edition as confirmed, and nobody has named a year.
+        var clock = Clock.fixed(Instant.parse("2026-12-07T02:00:00Z"), ZoneOffset.UTC);
+        var json = JsonMapper.builder().findAndAddModules().build();
+        var searched = new java.util.concurrent.atomic.AtomicBoolean();
+        var lookup = new MarathonResultLookup() {
+            @Override public Optional<MarathonData.Podium> lookup(MarathonData.Series series, MarathonData.Event event,
+                                                                 int year, MarathonData.Distance distance, long deadline) {
+                searched.set(true);
+                var source = new MarathonData.Source("https://example.test/results", "合成榜单", clock.instant());
+                var groups = List.of(new MarathonData.Group(MarathonData.Category.MEN, MarathonData.SubCategory.OVERALL,
+                                source, List.of(new MarathonData.Rank(1, "示例冠军", null, "02:11:10", null),
+                                new MarathonData.Rank(2, "示例亚军", null, "02:13:10", null),
+                                new MarathonData.Rank(3, "示例季军", null, "02:15:10", null))),
+                        new MarathonData.Group(MarathonData.Category.WOMEN, MarathonData.SubCategory.OVERALL,
+                                source, List.of(new MarathonData.Rank(1, "示例女子冠军", null, "02:28:10", null),
+                                new MarathonData.Rank(2, "示例女子亚军", null, "02:30:10", null),
+                                new MarathonData.Rank(3, "示例女子季军", null, "02:32:10", null))));
+                return Optional.of(new MarathonData.Podium(1, event.eventId(), event.seriesId(), year, event.raceDate(),
+                        distance, groups, null, clock.instant()));
+            }
+        };
+        var updates = new MarathonUpdates(clock, 12, 24, query -> {
+            throw new AssertionError("the podium fill must use the result lookup, not the updates search");
+        });
+        var chat = new MarathonChat(new MarathonService(new MarathonCalendar(json, null, clock),
+                new MarathonPodiumStore(json, temp), lookup, clock), clock, null, null, updates);
+
+        var reply = chat.query("昨天上海马拉松的成绩？", AdviceContext.NONE, false).orElseThrow();
+        assertThat(searched).isTrue();
+        assertThat(reply.content()).contains("2026 届 上海马拉松", "官方领奖台", "示例冠军").contains("2026-12-06");
+        assertThat(reply.evidenceOutcome()).isEqualTo(MarathonChat.EvidenceOutcome.SOURCED);
+    }
+
+    @Test
+    void aVisitorResultQuestionWithoutALookupStillNamesThePassedRaceDay() {
+        var clock = Clock.fixed(Instant.parse("2026-12-07T02:00:00Z"), ZoneOffset.UTC);
+        var json = JsonMapper.builder().findAndAddModules().build();
+        var chat = new MarathonChat(new MarathonService(new MarathonCalendar(json, null, clock),
+                new MarathonPodiumStore(json, null), null, clock), clock);
+
+        // The old behaviour for a visitor: no lookup is configured, so nothing is searched and the answer says
+        // which race day it could not fill instead of a bare "no results".
+        var reply = chat.query("昨天上海马拉松的成绩？", AdviceContext.NONE, false).orElseThrow();
+        assertThat(reply.content()).contains("2026 届 上海马拉松", "比赛日（12 月 6 日）已过", "已核验官方成绩暂未收录");
     }
 
     @Test

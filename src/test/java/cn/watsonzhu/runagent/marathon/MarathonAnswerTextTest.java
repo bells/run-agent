@@ -33,6 +33,10 @@ class MarathonAnswerTextTest {
                 LocalDate.of(2026, 12, 6));
         assertThat(MarathonAnswerText.podium(unavailable))
                 .isEqualTo("2026 届 样例马拉松 比赛日（12 月 6 日）已过，暂未取得足够的官方成绩证据。");
+        var upcoming = new PodiumResult(Status.NOT_STARTED, null, 2026, List.of(), name, null, LocalDate.of(2026, 12, 20));
+        assertThat(MarathonAnswerText.podium(upcoming)).isEqualTo("2026 届 样例马拉松 比赛日（12 月 20 日）尚未开赛，暂未产生正式成绩。");
+        assertThat(MarathonAnswerText.podium(new PodiumResult(Status.NOT_STARTED, null, 2026, List.of(), name)))
+                .isEqualTo("2026 届 样例马拉松 尚未开赛，暂未产生正式成绩。");
     }
 
     @Test

@@ -113,12 +113,14 @@ final class MarathonAnswerText {
         if (result.podium() != null) {
             appendPodium(answer, result);
         } else {
-            // A result missing after the race day reads differently from one for a race not held yet.
-            String passed = result.raceDate() == null ? "" : "比赛日（" + monthDay(result.raceDate()) + "）已过，";
+            // A result missing after the race day reads differently from one for a race not held yet, and a race
+            // still ahead is best answered with its date, because the question may assume it already happened.
+            String day = result.raceDate() == null ? "" : "比赛日（" + monthDay(result.raceDate()) + "）";
+            String passed = day.isEmpty() ? "" : day + "已过，";
             answer.append(switch (result.status()) {
                 case AMBIGUOUS -> "请确认要查的赛事。候选赛事有：" + String.join("、", result.candidates()) + "。";
                 case INVALID -> "成绩查询条件有误。请核对赛事、届次及项目。";
-                case NOT_STARTED -> "尚未开赛，暂未产生正式成绩。";
+                case NOT_STARTED -> day.isEmpty() ? "尚未开赛，暂未产生正式成绩。" : day + "尚未开赛，暂未产生正式成绩。";
                 case NOT_CACHED -> passed + "本地成绩未收录此届次或组别的已核验官方榜单。";
                 case PENDING -> passed + "已核验官方成绩暂未收录。";
                 case UNAVAILABLE -> passed + "暂未取得足够的官方成绩证据。";

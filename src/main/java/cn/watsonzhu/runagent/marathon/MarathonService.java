@@ -180,9 +180,18 @@ public final class MarathonService {
             if (result.podium() != null || confirmedYear == null) return result;
         }
         if (confirmedYear == null) {
-            if (newestUnverified.isEmpty()) return status(Status.NO_MATCH, null, series.name());
-            var event = newestUnverified.get();
-            return status(Status.PENDING, event.year(), series.name(), event.raceDate());
+            if (newestUnverified.isPresent()) {
+                var event = newestUnverified.get();
+                return status(Status.PENDING, event.year(), series.name(), event.raceDate());
+            }
+            // Nothing has been held yet: the nearest edition that has not started deserves "not started",
+            // not a bare no-match that reads like missing data.
+            var upcoming = events.stream()
+                    .filter(event -> event.status() != EventStatus.CANCELLED && event.status() != EventStatus.POSTPONED)
+                    .filter(event -> !canQuery(event, distance))
+                    .min(Comparator.comparing(Event::raceDate));
+            if (upcoming.isPresent()) return status(Status.NOT_STARTED, upcoming.get().year(), series.name(), upcoming.get().raceDate());
+            return status(Status.NO_MATCH, null, series.name());
         }
         var result = readEdition(series, edition(events, confirmedYear), confirmedYear, distance, category,
                 allowFill && newestUnverified.isEmpty(), refresh);
@@ -202,7 +211,7 @@ public final class MarathonService {
         if (event != null && !canQuery(event, distance)) {
             var state = event.status() == EventStatus.CANCELLED || event.status() == EventStatus.POSTPONED
                     ? Status.PENDING : Status.NOT_STARTED;
-            return status(state, year, series.name());
+            return status(state, year, series.name(), state == Status.NOT_STARTED ? event.raceDate() : null);
         }
         if (event == null && year > today().getYear()) return status(Status.NOT_STARTED, year, series.name());
         var key = new MarathonPodiumStore.Key(series.seriesId() + "_" + year, distance);

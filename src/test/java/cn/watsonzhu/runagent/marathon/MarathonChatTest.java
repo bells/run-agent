@@ -102,6 +102,18 @@ class MarathonChatTest {
     }
 
     @Test
+    void aResultQuestionForAFutureRaceSaysItHasNotStartedInsteadOfNoMatch() {
+        var clock = Clock.fixed(Instant.parse("2026-12-07T02:00:00Z"), ZoneOffset.UTC);
+        var json = JsonMapper.builder().findAndAddModules().build();
+        var chat = new MarathonChat(new MarathonService(new MarathonCalendar(json, null, clock),
+                new MarathonPodiumStore(json, null), null, clock), clock);
+
+        var reply = chat.query("昨天广州马拉松的成绩？", AdviceContext.NONE, false).orElseThrow();
+        // "昨天" is wrong for a race on 12-20: the answer names the date instead of only saying "not started".
+        assertThat(reply.content()).contains("广州马拉松", "比赛日（12 月 20 日）尚未开赛").doesNotContain("暂无匹配", "已过");
+    }
+
+    @Test
     void answersTheShanghaiRaceDateFromTheOfficialCalendar() {
         var answer = chat.query("今年上海马拉松的比赛时间是哪一天", new AdviceContext("深圳", null), false)
                 .orElseThrow();

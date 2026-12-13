@@ -49,6 +49,23 @@ class MarathonUpdatesHttpTest {
     private final MarathonService calendar = mock(MarathonService.class);
 
     @Test
+    void shortVictoryQuestionSurvivesMissingClassifierAndUsesShanghaiYesterday() {
+        Clock now = Clock.fixed(Instant.parse("2026-12-12T16:02:00Z"), ZoneOffset.UTC);
+        var updates = new MarathonUpdates(now, 1, 1, query -> {
+            assertThat(query.from()).isEqualTo("2026-12-12");
+            assertThat(query.to()).isEqualTo(query.from());
+            assertThat(query.searchText()).contains("2026年12月12日", "何杰", "名次");
+            String quote = "12月12日，在2026年云河马拉松赛中，何杰以1小时11分07秒的成绩获得半程马拉松男子组亚军。";
+            return new Lookup(List.of(new Source("赛报", URI.create("https://sports.example/result"), query.from(), quote)),
+                    List.of(new Finding(0, Fact.RANK, "2", "云河马拉松", query.from(), quote)));
+        });
+        post(updates, now, Map.of("message", "何杰昨天夺冠了吗")).expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value(String.class, text -> assertThat(text)
+                        .startsWith("没有夺冠").contains("亚军", "男子半马", "1:11:07", "2026-12-12"));
+        verifyNoInteractions(agent, evidence);
+    }
+
+    @Test
     void routesTodaysEliteAthleteQuestionToTheCurrentEditionRoster() {
         var clock = Clock.fixed(Instant.parse("2026-12-06T00:00:00Z"), ZoneOffset.UTC);
         when(calendar.series()).thenReturn(List.of(new MarathonData.Series("sh", "上海马拉松",

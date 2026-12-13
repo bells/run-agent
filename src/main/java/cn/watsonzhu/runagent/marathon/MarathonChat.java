@@ -137,8 +137,11 @@ public final class MarathonChat {
             + "\\s*(?:哪[一]?[场个站]|哪里|哪儿|什么)(?:的|一场)?"
             + "(?:马拉松|半程马拉松|半马|全马|比赛|赛事)?[\\s。？！?!]*$");
 
+    private static final String PUBLIC_RUNNER = "(" + String.join("|", MarathonUpdates.PUBLIC_RUNNERS) + ")";
+    private static final Pattern PUBLIC_WIN = Pattern.compile(
+            "^" + PUBLIC_RUNNER + "\\s*(今天|昨天|前天)\\s*(?:夺冠|拿冠军|拿第一)了?(?:吗|没|没有)?[?。!]*$");
     private static final Pattern RECENT_ATHLETE = Pattern.compile("^" + QUERY_PREFIX
-            + "(?:跑者|选手|运动员)?(张水华|大正|管油胜|贾俄仁加|何杰)\\s*(?:最近|近期|最新|近一个月|这个月|本月)"
+            + "(?:跑者|选手|运动员)?" + PUBLIC_RUNNER + "\\s*(?:最近|近期|最新|近一个月|这个月|本月)"
             + "\\s*(?:的)?(?:参赛|比赛|马拉松|半马|全马)?(?:成绩|战报|战绩|完赛|动态)"
             + "(?:怎么样|如何|是什么|有哪些|呢)?[。？！?!]*$");
     private static final Pattern INTERVIEW_TOPIC = Pattern.compile("采访|访谈|引述|发布会");
@@ -499,6 +502,14 @@ public final class MarathonChat {
 
     private Optional<Reply> update(String text, boolean owner, String requestId) {
         LocalDate today = LocalDate.now(clock.withZone(CHINA));
+        // Exact public names and relative days are resolved on the host even when the classifier times out.
+        var win = PUBLIC_WIN.matcher(text.strip());
+        if (win.matches()) {
+            int days = switch (win.group(2)) { case "今天" -> 0; case "昨天" -> 1; default -> 2; };
+            var date = today.minusDays(days);
+            return Optional.of(athleteResult(new AthleteResultRouter.Request(win.group(1), date, date, null, null,
+                    AthleteResultRouter.Field.RANK), owner, requestId));
+        }
         var recent = RECENT_ATHLETE.matcher(text.strip());
         if (recent.matches()) {
             String name = recent.group(1);
@@ -595,7 +606,11 @@ public final class MarathonChat {
                     .filter(row -> race == null || raceText(race).equals(raceText(row.eventName())))
                     .toList();
             if (!local.isEmpty()) {
-                return Reply.facts(MarathonAnswerText.athlete(local, request.from().equals(request.to()) ? request.from().toString()
+                String verdict = "";
+                if (request.field() == AthleteResultRouter.Field.RANK && local.size() == 1 && request.from().equals(request.to())) {
+                    verdict = local.getFirst().result().rank() == 1 ? "在该组别夺冠了。" : "在该组别没有夺冠。";
+                }
+                return Reply.facts(verdict + MarathonAnswerText.athlete(local, request.from().equals(request.to()) ? request.from().toString()
                         : request.from() + " 至 " + request.to()), SOURCED);
             }
         }

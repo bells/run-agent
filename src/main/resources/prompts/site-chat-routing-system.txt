@@ -6,7 +6,8 @@ Choose one intent:
 - RACE_AND_ATHLETE_INFO: race schedules, registration, athlete results or other verifiable public race facts.
 - GEAR_AND_METRICS: shoes, equipment, fitness indicators such as heart rate, HRV, cadence or training load, or site features.
 - INJURY_AND_SCIENCE: injury, pain, nutrition, recovery, or why the body responds as it does.
-- UNDETERMINED: a question that is not about running, or one whose topic cannot be told at all. A short question that is still about running is not UNDETERMINED.
+- OUT_OF_SCOPE: clearly unrelated to running and weather, such as standalone basketball commentary.
+- UNDETERMINED: a question whose topic cannot be told even with relevant history. A short question that is still about running is not UNDETERMINED.
 
 Use recent user questions only to resolve references in a follow-up. A subject or date in the latest question overrides history. For OWNER_ACTIVITY choose SITE_OWNER or SELF, and the metric RUN_COUNT, DISTANCE, SUMMARY, TREND, DETAILS, LOCATION, or PERSONAL_BEST. Set activity to null for other intents. Personal best requires a named distance (FIVE_K, TEN_K, HALF_MARATHON, MARATHON). It has no period. Do not reinterpret a time-limited best as an all-time personal best.
 

@@ -1,0 +1,1 @@
+- out_of_scope: Explain briefly that this assistant covers running and weather. Do not call tools or answer another topic.

@@ -93,6 +93,8 @@ public class SiteTrainingChat {
 
     public Optional<String> answer(String message, boolean ownerAuthorized) {
         String text = QUESTION_PREFIX.matcher(Normalizer.normalize(message, Normalizer.Form.NFKC).strip()).replaceFirst("");
+        if (SiteChatRoute.implicitOwner(text)) text = "站主最近30天在哪里跑步";
+        if (ownerAuthorized) text = text.replaceFirst("^(?:我自己|我|本人)(?:的)?(?=最近|近[0-9]|过去|今年|去年|上个?月|本月|上周|这周|全马|半马)", "站主");
         var subject = SUBJECT.matcher(text);
         boolean startsWithOwner = subject.lookingAt();
         if (startsWithOwner) {
@@ -241,9 +243,13 @@ public class SiteTrainingChat {
                 output.append("汇总平均配速 ").append(minutesAndSeconds(pace)).append("/公里。");
             }
         }
-        if (trend) {
+        long span = range.end().toEpochDay() - range.start().toEpochDay() + 1;
+        boolean recent = span >= 7 && span <= 31 && range.end().equals(LocalDate.now(clock.withZone(CHINA)));
+        boolean lowVolume = recent && !detail && value.runCount() * 7 < span * 2
+                && current.through() != null && !current.through().isAfter(range.end().minusDays(7));
+        if (trend || lowVolume) {
             if (value.runCount() > 0) {
-                long days = range.end().toEpochDay() - range.start().toEpochDay() + 1;
+                long days = span;
                 output.append(String.format(Locale.ROOT,
                         "\n\n这段时间平均每周约跑 %.1f 次，每次约 %.2f 公里。",
                         value.runCount() * 7.0 / days, value.totalDistanceKm() / value.runCount()));
@@ -256,12 +262,33 @@ public class SiteTrainingChat {
             output.append(current.through() == null ? "\n\n快照日期未知，暂无法比较前一周期。"
                     : previousPeriod(range, current, privateScope));
         }
-        if ((trend || detail) && value.runCount() > 0) {
-            if (current.activityProfile() != null) appendProfile(output, current.activityProfile());
-            else if (privateScope && detail) output.append(recentHighlights(range));
+        if (value.runCount() > 0) {
+            if (current.activityProfile() != null) {
+                appendProfile(output, current.activityProfile());
+                if (!current.activityProfile().locations().isEmpty()) {
+                    output.append("\n\n");
+                    appendLocations(output, current.activityProfile(), value.runCount());
+                }
+            } else if (privateScope && detail) output.append(recentHighlights(range));
             else if (detail) output.append("\n\n当前公开汇总不含区间距离和配速分布。");
         }
         return output.toString();
+    }
+
+    /** Only the authenticated request sees this assessment. No private totals enter the model context. */
+    public Optional<String> recentTrainingBaseline() {
+        if (!enabled) return Optional.empty();
+        LocalDate end = LocalDate.now(clock.withZone(CHINA));
+        return comparisonSnapshot(new RunningDateRange(end.minusDays(27), end), true).map(snapshot -> {
+            var runs = snapshot.value();
+            if (runs.runCount() == 0 || snapshot.through() == null || snapshot.through().isBefore(end.minusDays(13))) {
+                return "近四周的记录不足或近期缺少更新，先确认当前能无痛完成的轻松跑距离，再安排专项课。";
+            }
+            String guidance = runs.runCount() < 8 ? "先稳定每周跑步频率，暂缓叠加强度课。"
+                    : "以近期周均跑量为起点，增加强度的那一周先保持总量稳定。";
+            return String.format(Locale.ROOT, "站主近四周共跑 %d 次，周均 %.1f 公里。%s",
+                    runs.runCount(), runs.totalDistanceKm() / 4, guidance);
+        });
     }
 
     private static void appendProfile(StringBuilder output, PublicActivityProfile profile) {

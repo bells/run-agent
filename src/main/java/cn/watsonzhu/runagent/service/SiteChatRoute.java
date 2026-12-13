@@ -11,9 +11,12 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
                             boolean siteFeatures, boolean urgentInjury) {
     public enum Intent {
         OWNER_ACTIVITY, PERSONAL_TRAINING_DECISION, RACE_AND_ATHLETE_INFO, GEAR_AND_METRICS, INJURY_AND_SCIENCE,
-        UNDETERMINED
+        OUT_OF_SCOPE, UNDETERMINED
     }
 
+    private static final Pattern OTHER_SPORT = Pattern.compile("篮球|足球|排球|乒乓球|羽毛球|(?i:NBA|CBA|世界杯)");
+    private static final Pattern RUNNING = Pattern.compile("跑步|跑量|跑鞋|跑者|配速|马拉松|半马|全马|晨跑|夜跑|间歇跑|长跑");
+    private static final Pattern IMPLICIT_OWNER = Pattern.compile("^(?:最近|近期)(?:都)?去哪(?:里|儿)跑(?:步)?了[啊呢吗?。]*$");
     private static final Pattern OWNER = Pattern.compile(
             "站主|博主|站长|(?:网站|站点)(?:的)?(?:作者|主人|所有者)|(?i:\\bWatson\\b(?!\\s+Running\\b))");
     private static final Pattern RUN_HISTORY = Pattern.compile(
@@ -49,7 +52,7 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
     private static final Pattern RACE = Pattern.compile(
             "赛历|中签率|破三.{0,6}(?:排名|人数|统计)|参赛阵容|(?:(?:马拉松|半马|全马|赛事).{0,15}"
             + "|(?:上马|北马|广马|厦马|杭马|汉马|成马|宁马|锡马|深马|重马)的?.{0,8})(?:报名|开跑|开赛|赛道|冠军|领奖台|战报|何时|几号)"
-            + "|(?:张水华|大正|管油胜|贾俄仁加|何杰).{0,12}(?:最新|最近|近期|成绩|战报|动态|下一)");
+            + "|(?:张水华|大正|管油胜|贾俄仁加|何杰).{0,12}(?:最新|最近|近期|成绩|战报|动态|下一|夺冠|拿冠军|拿第一)");
     // A question that opens with a reference to what was said before has no topic of its own to search for.
     private static final Pattern REFERS_BACK = Pattern.compile(
             "^(?:那|那么|这|这个|这种|这样|它|其|同样|也|还有|再说|再问|另外|换成|改(?:成|为)|如果|要是|不然|否则|相比|为什么|所以"
@@ -68,6 +71,9 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
                 && RUN_HISTORY.matcher(text).find() && !ADVICE.matcher(text).find();
         Intent intent;
         if (urgent) intent = Intent.INJURY_AND_SCIENCE;
+        else if (OTHER_SPORT.matcher(text).find() && !RUNNING.matcher(text).find() && !forecast && !site)
+            intent = Intent.OUT_OF_SCOPE;
+        else if (IMPLICIT_OWNER.matcher(text).matches()) intent = Intent.OWNER_ACTIVITY;
         else if (mentionsOwner(text) && (RUN_HISTORY.matcher(text).find() || SiteTrainingChat.mentionsPlace(text))) intent = Intent.OWNER_ACTIVITY;
         else if (site) intent = Intent.GEAR_AND_METRICS;
         else if (RACE.matcher(text).find()) intent = Intent.RACE_AND_ATHLETE_INFO;
@@ -75,7 +81,7 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
         else if (science) intent = Intent.INJURY_AND_SCIENCE;
         else if (GEAR.matcher(text).find()) intent = Intent.GEAR_AND_METRICS;
         else intent = Intent.UNDETERMINED;
-        return new SiteChatRoute(intent, forecast && !urgent, !forecast || advice,
+        return new SiteChatRoute(intent, forecast && !urgent, intent != Intent.OUT_OF_SCOPE && (!forecast || advice),
                 visitorHistory && intent != Intent.OWNER_ACTIVITY, site && intent == Intent.GEAR_AND_METRICS, urgent);
     }
 
@@ -87,6 +93,8 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
     public static boolean asksTrainingAdvice(String message) {
         return TRAINING_PLAN.matcher(message).find() || TRAINING_ADVICE.matcher(message).find();
     }
+
+    static boolean implicitOwner(String message) { return IMPLICIT_OWNER.matcher(message).matches(); }
 
     static boolean mentionsOwner(String message) { return OWNER.matcher(message).find(); }
 
@@ -113,6 +121,7 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
 
     public SiteChatRoute withSemanticIntent(String message, Intent resolved, boolean needsForecast) {
         if (resolved == Intent.UNDETERMINED) return this;
+        if (resolved == Intent.OUT_OF_SCOPE) return new SiteChatRoute(resolved, false, false, false, false, false);
         boolean weather = forecast || resolved == Intent.PERSONAL_TRAINING_DECISION && needsForecast;
         return new SiteChatRoute(resolved, weather, !weather || ADVICE.matcher(message).find(),
                 visitorHistory, siteFeatures, urgentInjury);

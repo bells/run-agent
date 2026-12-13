@@ -29,6 +29,7 @@ import org.slf4j.LoggerFactory;
 import static cn.watsonzhu.runagent.marathon.MarathonChat.EvidenceOutcome.*;
 
 final class MarathonUpdates {
+    static final List<String> PUBLIC_RUNNERS = List.of("张水华", "大正", "管油胜", "贾俄仁加", "何杰");
     static final ZoneId CHINA = ZoneId.of("Asia/Shanghai");
     static final String WORLD_ATHLETICS = "worldathletics.org";
     static final String EVENT_NAME = "[\\p{IsHan}·]{2,24}(?:马拉松|半马|全马)";
@@ -78,10 +79,12 @@ final class MarathonUpdates {
             "(?<![0-9])(?:[0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2}|[0-9]{1,2}\\s*月\\s*[0-9]{1,2}\\s*[日号])(?![0-9])");
     private static final Pattern UNCONFIRMED_RESULT = Pattern.compile(
             "未能|无缘|未获|没有|未夺|没能|争夺|冲击|力争|有望|目标|预计|将获|将夺|曾获|曾夺|此前|去年|上届");
-    private static final Pattern RESULT_PROJECT = Pattern.compile("(?:女子|男子)(?:组)?(?:全程马拉松|半程马拉松|半马|全马)");
+    private static final String GROUP = "(?:女子|男子)(?:组)?";
+    private static final String DISTANCE = "(?:(?:全程|半程)马拉松|半马|全马)";
+    private static final Pattern RESULT_PROJECT = Pattern.compile(GROUP + "\\s*" + DISTANCE + "|" + DISTANCE + "\\s*" + GROUP);
     private static final Pattern SHORT_RACE_RESULT = Pattern.compile("(?:十|五|10|5)\\s*(?:公里|千米|[kK](?:[mM])?)\\s*(?:组|项目|赛|冠军|亚军|季军)");
     private static final String RANK_VERB = "(?:夺得|拿下|获得|拿到|摘得|摘下|斩获|取得|赢得|获|排名|位列|名列|排在|获评|荣膺|成为)(?:了)?";
-    private static final String RANK_CATEGORY = "(?:(?:男子|女子)(?:组)?\\s*)?(?:(?:全程|半程)马拉松|半马|全马)?"
+    private static final String RANK_CATEGORY = "(?:" + RESULT_PROJECT.pattern() + "|" + GROUP + "|" + DISTANCE + ")?"
             + "\\s*(?:总榜|中国籍(?:组|分榜)?|国内(?:组|分榜)?)?\\s*";
     private static final String RESULT_TIME_TEXT = "(?:[0-9]{1,2}:[0-5][0-9]:[0-5][0-9]|[0-9]{1,2}\\s*(?:小?时)"
             + "\\s*[0-9]{1,2}\\s*分\\s*[0-9]{1,2}\\s*秒)",
@@ -111,6 +114,13 @@ final class MarathonUpdates {
         this.ownerLimit = ownerLimit;
         this.lookup = lookup;
         this.store = store;
+    }
+
+    Clock clock() { return clock; }
+
+    /** Share only the lookup and validated fact store. Negative results and admission stay off the chat path. */
+    MarathonUpdates forDailyReports() {
+        return new MarathonUpdates(clock, PUBLIC_RUNNERS.size(), 1, lookup, store);
     }
 
     String answer(Query query, boolean owner) {
@@ -158,7 +168,8 @@ final class MarathonUpdates {
     private static String noEvidence(Query query, LocalDate today) {
         if (query.kind() == Kind.ATHLETE_RESULT && !query.requested().isEmpty()) {
             return "未查到可核验的" + query.scope() + "公开"
-                    + query.requested().stream().sorted().map(fact -> fact.label).collect(Collectors.joining("或")) + "。";
+                    + query.requested().stream().sorted().map(fact -> fact.label).collect(Collectors.joining("或")) + "。"
+                    + (query.requested().contains(Fact.RANK) ? "目前无法确认是否夺冠。" : "");
         }
         return "截至 " + today + "，未查到可核对的" + query.scope() + query.kind.label + "公开资料。";
     }
@@ -435,7 +446,7 @@ final class MarathonUpdates {
             default -> null;
         };
         String lead = resultLead(athlete, race) + "(?:(?:以|凭借)\\s*(?:" + TIMING_LABEL + "\\s*[:：]?\\s*)?"
-                + RESULT_TIME_TEXT + "\\s*(?:的?(?:成绩|用时))?\\s*)?";
+                + RESULT_TIME_TEXT + "\\s*(?:\\((?:具体)?以官方(?:公布)?为准\\))?\\s*(?:的?(?:" + TIMING_LABEL + "))?\\s*)?";
         String scope = "(?:" + Pattern.quote(race) + "\\s*)?" + RANK_CATEGORY;
         if (label != null && (Pattern.compile(lead + RANK_VERB + "\\s*" + scope + label).matcher(statement).find()
                 || Pattern.compile(label + "\\s*[:：]?\\s*" + named + "(?![\\p{L}·])").matcher(statement).find()
@@ -559,7 +570,57 @@ final class MarathonUpdates {
         return full == half ? null : full ? "全马" : "半马";
     }
 
+    private static final Pattern WINNER = Pattern.compile("^[;。]\\s*冠军由(?:[^,。;]{1,30}?(?:选手|跑者|运动员|教师|队员))?"
+            + "([\\p{IsHan}]{2,4})夺得(?=[,。;\\s]|$)");
+
+    private static String placing(Query query, List<Supported> evidence) {
+        var first = evidence.getFirst().finding();
+        if (!first.value().equals(normalize(first.value())) || !first.race().equals(normalize(first.race()))) return null;
+        if (evidence.stream().anyMatch(item -> !first.date().equals(item.finding().date())
+                || !first.race().equals(item.finding().race()) || !first.value().equals(item.finding().value())
+                || !java.util.Objects.equals(evidence.getFirst().project(), item.project()))) return null;
+        var times = new java.util.LinkedHashSet<String>();
+        var winners = new java.util.LinkedHashSet<String>();
+        var groups = new java.util.LinkedHashSet<String>();
+        var timing = Pattern.compile(resultLead(query.subject(), first.race()) + "(?:以|凭借)\\s*(" + RESULT_TIME_TEXT + ")");
+        for (var item : evidence) {
+            String quote = normalize(item.finding().quote());
+            String statement = resultStatement(query, item.source(), item.finding(), quote);
+            if (statement == null || statement.matches(".*(?:国内|中国籍|年龄组|分组).*")) return null;
+            if (statement.contains("女子")) groups.add("女子");
+            if (statement.contains("男子")) groups.add("男子");
+            var time = timing.matcher(statement);
+            if (time.find()) {
+                String value = time.group(1).replaceAll("\\s+", "").replaceAll("小?时|分", ":").replace("秒", "");
+                if (FINISH_TIME.matcher(value).matches()) times.add(value);
+            }
+            var winner = WINNER.matcher(quote.substring(quote.indexOf(statement) + statement.length()).strip());
+            if (statement.endsWith("亚军") && winner.find() && !UNCONFIRMED_RESULT.matcher(winner.group()).find()
+                    && !winner.group(1).equals(query.subject()) && !winner.group().matches(".*(?:男子|女子|全马|半马|去年|曾经).*")) {
+                winners.add(winner.group(1));
+            }
+        }
+        if (groups.size() > 1 || times.size() > 1 || winners.size() > 1) return null;
+        String rank = switch (first.value()) {
+            case "1" -> "冠军（第 1 名）";
+            case "2" -> "亚军（第 2 名）";
+            case "3" -> "季军（第 3 名）";
+            default -> "第 " + first.value() + " 名";
+        };
+        String project = String.join("", groups) + java.util.Objects.toString(evidence.getFirst().project(), "");
+        String sources = evidence.stream().map(item -> item.source().citation()).distinct().limit(3).collect(Collectors.joining("、"));
+        String verdict = query.from().equals(query.to()) ? (first.value().equals("1") ? "夺冠了。" : "没有夺冠。") : "";
+        return verdict + first.date() + "，" + query.subject()
+                + "在" + first.race() + project + "获得" + rank
+                + (times.size() == 1 ? "，报道用时 " + times.iterator().next() : "") + "。"
+                + (winners.size() == 1 ? "冠军是" + winners.iterator().next() + "。" : "") + "\n\n来源 " + sources;
+    }
+
     private static String render(Query query, List<Supported> evidence) {
+        if (query.kind() == Kind.ATHLETE_RESULT && query.requested().equals(Set.of(Fact.RANK))) {
+            var direct = placing(query, evidence);
+            if (direct != null) return direct;
+        }
         var lines = new LinkedHashMap<String, List<Source>>();
         Set<String> rosterNames = evidence.stream().filter(item -> item.entry() != null)
                 .map(item -> item.entry().name()).collect(Collectors.toSet());
@@ -714,8 +775,10 @@ final class MarathonUpdates {
             return kind != Kind.BRIEFING && kind != Kind.LINEUP;
         }
 
-        String storageKey() {
-            return kind + "|" + compact(subject) + "|" + year + "|" + (project == null ? "" : project);
+        String storageKey() { return storageKey(project); }
+
+        String storageKey(String distance) {
+            return kind + "|" + compact(subject) + "|" + year + "|" + (distance == null ? "" : distance);
         }
 
         Set<Fact> missing(List<Supported> evidence) {

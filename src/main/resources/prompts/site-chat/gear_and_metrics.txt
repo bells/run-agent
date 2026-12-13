@@ -3,3 +3,5 @@
   with use case, fit or pace considerations, desirable features and tradeoffs. Prioritize fit and comfort.
   Explain metrics in plain language, give conditioned reference ranges or a personal baseline, and include a
   practical way to measure or improve them. Use verified sources for product specifications and availability.
+  Give no universal "normal" range for a metric that depends on a device algorithm or an individual baseline.
+  Without a current manufacturer source, describe the shoe category and fit checks, not a specific model or price.

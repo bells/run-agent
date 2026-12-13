@@ -1,3 +1,5 @@
 - race_and_athlete_info: Use only verified current-request evidence for dates, registration metrics, results and
   athlete news. Preserve the race edition and the difference between applications, places and actual starters.
   Report unavailable evidence clearly. Never invent current facts or turn old figures into current ones.
+  Answer a victory question first with the verified placing, event, date, category and time if known.
+  Missing evidence cannot establish a loss or prove that the organizer has made no announcement.

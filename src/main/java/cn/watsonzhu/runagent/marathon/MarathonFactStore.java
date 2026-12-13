@@ -43,11 +43,13 @@ final class MarathonFactStore implements AutoCloseable {
         try (Connection connection = open();
              var statement = connection.prepareStatement("""
                      SELECT fact, value, race, event_date, url, published, title, quote
-                     FROM marathon_facts WHERE scope = ? AND expires > ?
+                     FROM marathon_facts WHERE scope IN (?, ?) AND expires > ?
                      ORDER BY published DESC, checked DESC, url, fact LIMIT 96
                      """)) {
             statement.setString(1, query.storageKey());
-            statement.setLong(2, clock.millis());
+            // Daily reports cover all projects. select() still binds the requested project to the result statement.
+            statement.setString(2, query.kind() == Kind.ATHLETE_RESULT ? query.storageKey(null) : query.storageKey());
+            statement.setLong(3, clock.millis());
             try (var rows = statement.executeQuery()) {
                 while (rows.next()) {
                     var url = MarathonUpdatesClient.sourceUrl(rows.getString("url"));

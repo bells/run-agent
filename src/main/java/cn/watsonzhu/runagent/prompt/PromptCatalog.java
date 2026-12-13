@@ -40,6 +40,7 @@ public class PromptCatalog {
     private final String boundedRunningToolPlan;
     private final String singleRunReviewSystemPrompt;
     private final String runningBookCitationsPrompt;
+    private final String ownerResearchPrompt = read(new ClassPathResource("prompts/site-chat/owner-research.txt"));
     private final Clock clock;
 
     @Autowired
@@ -97,6 +98,8 @@ public class PromptCatalog {
         return prompt.replace(CURRENT_DATE_TOKEN,
                 LocalDate.now(clock.withZone(ZoneId.of("Asia/Shanghai"))).toString());
     }
+
+    public String ownerResearchPrompt() { return ownerResearchPrompt; }
 
     public String siteChatRoutingPrompt() { return siteChatRoutingPrompt; }
 

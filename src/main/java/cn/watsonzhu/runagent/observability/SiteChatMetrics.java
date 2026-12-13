@@ -66,13 +66,18 @@ public final class SiteChatMetrics {
         if (outcome != CitedOutcome.PARSED) degraded(Stage.MODEL);
     }
 
-    public enum Stage { ROUTE, SITE_INTENT_MODEL, INTENT_MODEL, RACE, RACE_SEARCH, RACE_EXTRACT, OWNER_STATS, BOOKS, WEATHER, MODEL }
+    public enum Stage { ROUTE, SITE_INTENT_MODEL, INTENT_MODEL, RACE, RACE_SEARCH, RACE_EXTRACT, OWNER_STATS, BOOKS, WEATHER, WEB_SEARCH, MODEL }
     public enum Outcome { ANSWERED, SOURCED, PARTIAL, NO_EVIDENCE, NEEDS_DETAILS, DEGRADED, RATE_LIMITED, ERROR }
 
     public final class Turn implements AutoCloseable {
         private final long started = System.nanoTime();
         private Intent intent = Intent.UNDETERMINED;
         private Outcome outcome = Outcome.ERROR;
+        private String path;
+
+        public void orchestration(boolean owner) { path = owner ? "owner_supervisor" : "visitor_workflow"; }
+
+        public void web(EvidenceStatus status) { recordEvidence(Stage.WEB_SEARCH, status); }
 
         public void intent(Intent intent) {
             this.intent = intent;
@@ -100,11 +105,11 @@ public final class SiteChatMetrics {
 
         public void bundle(Bundle bundle) {
             if (bundle == null) return;
-            bookOrWeather(Stage.BOOKS, bundle.evidence().knowledge().status());
-            bookOrWeather(Stage.WEATHER, bundle.evidence().weather().status());
+            recordEvidence(Stage.BOOKS, bundle.evidence().knowledge().status());
+            recordEvidence(Stage.WEATHER, bundle.evidence().weather().status());
         }
 
-        private void bookOrWeather(Stage stage, EvidenceStatus status) {
+        private void recordEvidence(Stage stage, EvidenceStatus status) {
             if (status == EvidenceStatus.NOT_REQUESTED) return;
             evidence(stage, status);
             if (status == EvidenceStatus.UNAVAILABLE) degraded(stage);
@@ -112,6 +117,10 @@ public final class SiteChatMetrics {
 
         @Override
         public void close() {
+            if (path != null) {
+                meters.timer("runagent.chat.path.duration", "path", path, "intent", label(intent), "outcome", label(outcome))
+                        .record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+            }
             meters.timer("runagent.chat.duration", "intent", label(intent), "outcome", label(outcome))
                     .record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
         }

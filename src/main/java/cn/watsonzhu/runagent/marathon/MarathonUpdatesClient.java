@@ -9,14 +9,13 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import cn.watsonzhu.runagent.evidence.TavilySearch;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics.Stage;
 import io.micrometer.observation.ObservationRegistry;
@@ -26,7 +25,6 @@ import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.openai.OpenAiChatOptions;
-import org.springframework.http.MediaType;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -35,9 +33,7 @@ import tools.jackson.databind.JsonNode;
 import static cn.watsonzhu.runagent.marathon.MarathonUpdates.*;
 
 final class MarathonUpdatesClient {
-    private static final URI ENDPOINT = URI.create("https://api.tavily.com/search");
     private static final int MAX_RESULTS = 8;
-    private static final Pattern LINK_HOST = Pattern.compile("(?:[a-z0-9-]+\\.)+[a-z][a-z0-9-]+");
     private static final Pattern PUBLICATION = Pattern.compile(
             "(?:发布时间|发布日期|发稿时间|published(?: on| at)?)\\s*[:：]?\\s*([0-9]{4}-[0-9]{2}-[0-9]{2})",
             Pattern.CASE_INSENSITIVE);
@@ -67,6 +63,9 @@ final class MarathonUpdatesClient {
             RANK uses an explicitly reported placing as a positive integer (champion = 1, runner-up = 2,
             third = 3). Do not infer a rank from a time or require a time for a rank. RESULT uses a published
             finish time in H:MM:SS. Use GUN_TIME or NET_TIME only when that timing type is explicit in the quote.
+            For an athlete placing include the whole sentence (time, distance, group and rank) even when
+            only RANK is requested. If the very next clause names the winner, include that clause too.
+            For example 半程马拉松女子组亚军 means rank 2. Use the race name without a trailing 赛 or 赛场.
             The quote must identify the requested athlete and bind the result to the exact race date and event.
             For RANK, GUN_TIME or NET_TIME the contiguous quote may include a race report's dateline as well
             as the sentence describing the result. Do not confuse predictions or past editions with results.
@@ -145,6 +144,28 @@ final class MarathonUpdatesClient {
 
     private List<Source> search(Query query) {
         var general = search(query, query.searchText(), false);
+        if (query.kind() == Kind.ATHLETE_RESULT) {
+            // News and general search index different publishers. Share one extraction and one deadline.
+            String scope = query.from().equals(query.to()) ? query.from().toString()
+                    : query.from() + " 至 " + query.to();
+            String terms = query.subject() + " " + scope + " " + (query.race() == null ? "马拉松" : query.race())
+                    + (query.project() == null ? "" : " " + query.project()) + " 赛报 完赛 排名 成绩";
+            var web = search(query, terms, false, "general");
+            return Mono.zip(general.materialize(), web.materialize(), (news, pages) -> {
+                var unique = new LinkedHashMap<URI, Source>();
+                for (int index = 0; index < MAX_RESULTS; index++) {
+                    for (var result : List.of(news, pages)) {
+                        if (!result.hasValue() || result.get().size() <= index) continue;
+                        var item = result.get().get(index);
+                        unique.merge(item.url(), item, (a, b) -> a.text().length() >= b.text().length() ? a : b);
+                    }
+                }
+                if (unique.isEmpty() && (news.isOnError() || pages.isOnError())) {
+                    throw new IllegalStateException("Race result search unavailable");
+                }
+                return unique.values().stream().limit(MAX_RESULTS).toList();
+            }).block();
+        }
         var officialSearch = query.worldAthleticsLineupSearch();
         if (officialSearch.isEmpty()) return general.block();
         var official = search(query, officialSearch.orElseThrow(), true);
@@ -167,24 +188,13 @@ final class MarathonUpdatesClient {
     }
 
     private Mono<List<Source>> search(Query query, String searchText, boolean officialLineup) {
-        var body = new LinkedHashMap<String, Object>();
-        body.put("query", searchText);
-        body.put("topic", query.kind() == Kind.ATHLETE_RESULT || query.kind() == Kind.BRIEFING ? "news" : "general");
-        body.put("search_depth", "advanced");
-        body.put("chunks_per_source", officialLineup ? 3 : 2);
-        body.put("max_results", officialLineup ? 3 : MAX_RESULTS);
-        body.put("include_answer", false);
-        body.put("include_raw_content", false);
-        if (officialLineup) body.put("include_domains", List.of(WORLD_ATHLETICS));
-        return http.post().uri(ENDPOINT).headers(headers -> headers.setBearerAuth(apiKey))
-                .contentType(MediaType.APPLICATION_JSON).accept(MediaType.APPLICATION_JSON).bodyValue(body)
-                .exchangeToMono(result -> result.statusCode().is2xxSuccessful()
-                        ? result.bodyToMono(JsonNode.class)
-                        : Mono.error(new IllegalStateException("Marathon updates search failed")))
-                .switchIfEmpty(Mono.error(new IllegalStateException("Empty marathon updates search response")))
-                .timeout(SEARCH_TIMEOUT)
-                .onErrorMap(TimeoutException.class,
-                        failure -> new IllegalStateException("Marathon updates search timed out", failure))
+        return search(query, searchText, officialLineup,
+                query.kind() == Kind.ATHLETE_RESULT || query.kind() == Kind.BRIEFING ? "news" : "general");
+    }
+
+    private Mono<List<Source>> search(Query query, String searchText, boolean officialLineup, String topic) {
+        return TavilySearch.request(http, apiKey, searchText, topic, officialLineup ? 3 : MAX_RESULTS, officialLineup ? 3 : 2,
+                        officialLineup ? List.of(WORLD_ATHLETICS) : List.of(), SEARCH_TIMEOUT)
                 .map(response -> readSources(query, response));
     }
 
@@ -226,20 +236,7 @@ final class MarathonUpdatesClient {
         }
     }
 
-    static URI sourceUrl(String value) {
-        if (value.length() > 1200) return null;
-        try {
-            URI uri = URI.create(value);
-            if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null
-                    || uri.getPort() != -1 && uri.getPort() != 443) return null;
-            String host = uri.getHost().toLowerCase(Locale.ROOT);
-            if (!LINK_HOST.matcher(host).matches() || host.endsWith(".local") || host.endsWith(".internal")
-                    || host.endsWith(".localhost")) return null;
-            return uri;
-        } catch (IllegalArgumentException exception) {
-            return null;
-        }
-    }
+    static URI sourceUrl(String value) { return TavilySearch.sourceUrl(value); }
 
     private static String clip(String value, int length) {
         String clean = normalize(value);

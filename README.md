@@ -6,6 +6,8 @@ RunAgent 是 Watson Running 的 Java 跑步 AI 后端，也是验证 Tool Callin
 
 ## 站点能力
 
+[站点助手的路由、权限和验证](docs/site-assistant.md)涵盖五类跑步问题和无关话题。访客走有界 LangGraph4j 循环，站主走 Supervisor 分工。两条路径共用赛事查证、书籍检索、天气和公开资料补查规则。
+
 | 能力 | 请求与数据来源 |
 | --- | --- |
 | 跑步问答 | `POST /api/v1/chat` 支持 JSON 与 SSE。可查询站主历史跑量、检索跑步书籍和按需查询 Weather MCP 预报。通用回答通过 OpenAI 兼容接口生成 |

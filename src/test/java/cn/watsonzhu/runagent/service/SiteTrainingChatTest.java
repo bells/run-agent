@@ -30,6 +30,35 @@ class SiteTrainingChatTest {
     private final SiteTrainingChat chat = new SiteTrainingChat(statistics, true, CLOCK);
 
     @Test
+    void lowRecentVolumeShowsPublicHighlightsAndComparisonWithoutGuessingTheReason() {
+        LocalDate end = LocalDate.parse("2026-11-29");
+        var last = end.minusDays(10);
+        var recent = new RunningSummary(end.minusDays(29), end, 2, 21, 7560);
+        var prior = new RunningSummary(end.minusDays(59), end.minusDays(30), 8, 70, 25200);
+        var city = new PublicActivityProfile.Location("CITY", "云河市", "青溪省", 2, 21);
+        var profile = new PublicActivityProfile(10.5, 15, 330, 390, 2, List.of(city));
+        when(statistics.publicSummary(recent.startDate(), end)).thenReturn(new Snapshot<>(recent, last, profile));
+        when(statistics.publicSummary(prior.startDate(), prior.endDate())).thenReturn(new Snapshot<>(prior, last));
+        assertThat(chat.answer("站主最近一个月跑量多少？", false)).hasValueSatisfying(text ->
+                assertThat(text).contains("云河市", "最长一跑 15.00", "5:30 至 6:30", "前一周期", "跑量减少")
+                        .doesNotContain("休整期", "受伤"));
+        assertThat(chat.answer("最近去哪里跑步了？", true)).hasValueSatisfying(text ->
+                assertThat(text).contains("公开快照", "云河市"));
+        verify(statistics, never()).summary(any(), any());
+    }
+
+    @Test
+    void onlyTheOwnerCanUseFirstPersonForPrivateRecords() {
+        LocalDate end = LocalDate.parse("2026-11-29");
+        var recent = new RunningSummary(end.minusDays(29), end, 12, 90, 32400);
+        when(statistics.summary(recent.startDate(), end)).thenReturn(new Snapshot<>(recent, end));
+        assertThat(chat.answer("我最近一个月跑量多少？", false)).isEmpty();
+        assertThat(chat.answer("我最近一个月跑量多少？", true)).hasValueSatisfying(text ->
+                assertThat(text).contains("站主快照", "90.00 公里"));
+        verify(statistics).summary(recent.startDate(), end);
+    }
+
+    @Test
     void comparesTwoInclusivePeriodsUsingTheBeijingDate() {
         var latestRun = LocalDate.parse("2026-11-28");
         var recent = new RunningSummary(LocalDate.parse("2026-10-31"), LocalDate.parse("2026-11-29"), 3, 30, 10_800);

@@ -1,0 +1,9 @@
+# Opt in after publishing the matching local index and its manifest.
+run-agent:
+  rag:
+    enabled: ${RAG_ENABLED:true}
+    vector-store-path: ${RAG_VECTOR_STORE_PATH:.run-agent/rag/vector-store-site-eight.json}
+    chunk-mode: SECTION
+    undetermined-similarity-threshold: ${RAG_UNDETERMINED_SIMILARITY_THRESHOLD:0.65}
+    rerank-enabled: ${RAG_RERANK_ENABLED:true}
+    citations-enabled: ${RAG_CITATIONS_ENABLED:true}

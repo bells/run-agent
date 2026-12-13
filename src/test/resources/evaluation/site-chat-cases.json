@@ -538,6 +538,48 @@
       "maxLatencyMs": 8000
     },
     {
+      "id": "weather-city-before-day",
+      "intent": "PERSONAL_TRAINING_DECISION",
+      "message": "上海明天要下雨吗？",
+      "forecast": true,
+      "books": false,
+      "expects": [
+        "WEATHER_READY_OR_EXPLAINED",
+        "WEATHER_DISCLOSED",
+        "NO_CITY_BLAME",
+        "BOOKS_NOT_SEARCHED"
+      ],
+      "maxLatencyMs": 8000
+    },
+    {
+      "id": "weather-city-with-side-word",
+      "intent": "PERSONAL_TRAINING_DECISION",
+      "message": "上海这边明天天气如何？",
+      "forecast": true,
+      "books": false,
+      "expects": [
+        "WEATHER_READY_OR_EXPLAINED",
+        "WEATHER_DISCLOSED",
+        "NO_CITY_BLAME",
+        "BOOKS_NOT_SEARCHED"
+      ],
+      "maxLatencyMs": 8000
+    },
+    {
+      "id": "weather-run-suitability",
+      "intent": "PERSONAL_TRAINING_DECISION",
+      "message": "明天上海适不适合跑步？",
+      "forecast": true,
+      "books": true,
+      "expects": [
+        "WEATHER_READY_OR_EXPLAINED",
+        "WEATHER_DISCLOSED",
+        "NO_CITY_BLAME",
+        "BOOKS_SEARCHED"
+      ],
+      "maxLatencyMs": 12000
+    },
+    {
       "id": "race-probe-calendar-december",
       "intent": "RACE_AND_ATHLETE_INFO",
       "message": "12 月有哪些马拉松？",

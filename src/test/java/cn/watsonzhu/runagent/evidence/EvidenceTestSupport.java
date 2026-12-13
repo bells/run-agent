@@ -3,6 +3,7 @@ package cn.watsonzhu.runagent.evidence;
 import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
+import java.util.Set;
 
 import cn.watsonzhu.runagent.config.RagProperties;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
@@ -15,14 +16,18 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-/** Real evidence assembly over synthetic books and a weather service that always resolves the requested hour. */
+/** Real evidence assembly over synthetic books and a weather service that answers for the named cities only. */
 public final class EvidenceTestSupport {
     private EvidenceTestSupport() { }
 
     public static RunningEvidenceService synthetic(KnowledgeSearchService knowledge, RagProperties properties,
-                                                   SiteChatMetrics metrics) {
+                                                   SiteChatMetrics metrics, Set<String> cities) {
         var weather = mock(WeatherEvidenceService.class);
-        when(weather.read(any())).thenAnswer(invocation -> ready(invocation.getArgument(0)));
+        when(weather.read(any())).thenAnswer(invocation -> {
+            AdviceContext context = invocation.getArgument(0);
+            // The real service cannot place a mangled city name either, so one fails the contract tier too.
+            return cities.contains(context.city()) ? ready(context) : Weather.status(EvidenceStatus.NO_MATCH);
+        });
         return new RunningEvidenceService(knowledge, weather, properties, metrics);
     }
 

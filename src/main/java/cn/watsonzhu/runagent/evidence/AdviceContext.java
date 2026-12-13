@@ -14,16 +14,22 @@ public record AdviceContext(String city, LocalDateTime runningAt, String goal, R
     public static final AdviceContext NONE = new AdviceContext(null, null);
     private static final Set<String> FIELDS = Set.of("city", "runningAt", "goal");
     private static final String DAY = "今天|今晚|今早|明天|明晚|明早|后天|现在|当前";
+    // The city name is matched as shortly as possible, so it must not have to grow over the words that can stand
+    // between it and the weather or running words: "明天上海会下雨吗" was read as the city "上海会".
+    private static final String BETWEEN = "(?:凌晨|早上|上午|中午|下午|傍晚|晚上|会不会|不会|是不是|有没有|这边|这里|那边"
+            + "|附近|一带|市区|是否|将|要|会|有|的)*";
     private static final String CITY = "([\\p{IsHan}]{2,8}?|[A-Za-z][A-Za-z .'-]{1,40}?)";
     private static final String WEATHER = "(?:天气|气温|降水|降雨|下雨|下雪|降雪|风速|风力|空气质量)";
-    private static final String RUN_DECISION = "(?:适合|能否|能不能|可以|能跑)";
+    private static final String RUN_DECISION = "(?:适不适合|适合|能否|能不能|可以|能跑)";
+    // What a visitor does where they are: "我在上海跑步" names Shanghai.
+    private static final String ACTIVITY = "训练|跑步|热身|晨跑|夜跑|工作|比赛";
     private static final Pattern CHAT_CITY = Pattern.compile(
-            "(?:我(?:现在)?在|我住在|地点[是为])" + CITY + "\\s*(?=[，,。；;！？!?]|$|"
-                    + DAY + "|" + WEATHER + "|" + RUN_DECISION + ")");
+            "(?:我(?:现在)?在|我住在|地点[是为])" + CITY + BETWEEN + "\\s*(?=[，,。；;！？!?]|$|"
+                    + DAY + "|" + WEATHER + "|" + RUN_DECISION + "|" + ACTIVITY + ")");
     private static final Pattern FORECAST_CITY = Pattern.compile(
             "(?:^|[，,。；;！？!?])\\s*(?:(?:请问|结合|看看|查一下|想知道|想问|帮我查|根据|在)\\s*)?"
-                    + "(?:(?:" + DAY + ")\\s*" + CITY + "(?:的)?\\s*(?=" + WEATHER + "|" + RUN_DECISION + ")"
-                    + "|" + CITY + "\\s*(?=(?:" + DAY + ")\\s*(?:的)?(?:" + WEATHER + "|" + RUN_DECISION + ")"
+                    + "(?:(?:" + DAY + ")\\s*" + CITY + BETWEEN + "\\s*(?=" + WEATHER + "|" + RUN_DECISION + ")"
+                    + "|" + CITY + BETWEEN + "\\s*(?=(?:" + DAY + ")\\s*" + BETWEEN + "\\s*(?:" + WEATHER + "|" + RUN_DECISION + ")"
                     + "|(?:的)?" + WEATHER + "(?:怎么样|如何|预报|[？?，,。]|$)))");
     private static final Pattern CURRENT_DAY = Pattern.compile("今天|现在|当前");
     private static final Pattern DAY_HINT = Pattern.compile("(?:" + DAY + ")");

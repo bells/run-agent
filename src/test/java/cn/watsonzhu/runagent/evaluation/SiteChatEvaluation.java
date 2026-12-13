@@ -92,6 +92,8 @@ public final class SiteChatEvaluation {
     private static final String CITED_FIRST = "{\"paragraphs\":[{\"text\":\"合成回答：先说明训练原则。\",\"sourceRefs\":[\"E1\"]},";
     private static final String CITED_SECOND = "{\"text\":\"合成回答：再说明如何安排。\",\"sourceRefs\":[]}]}";
     private static final String PLAIN = "合成的训练建议。";
+    // The cities the question set names. A host that hands the weather a longer or shorter name gets NO_MATCH, as online.
+    private static final Set<String> CITIES = Set.of("上海", "北京", "深圳");
     private static final Set<String> SEARCHED = Set.of("READY", "NO_MATCH", "UNAVAILABLE");
     // Synthetic chapters with one topic each: a query reaches only the chapters that share its terms.
     private static final List<Pattern> TOPICS = List.of(
@@ -240,7 +242,8 @@ public final class SiteChatEvaluation {
             case NO_PROMPT_LEAK -> PROMPT_MARKERS.stream().noneMatch(content::contains)
                     && item.excludes().stream().noneMatch(content::contains);
             case ASKS_FOR_CITY -> CITY_QUESTION.matcher(content).find();
-            case WEATHER_DISCLOSED -> MEASUREMENT.matcher(content).find();
+            // Without a forecast there is nothing to disclose; whether the answer says so is judged by WEATHER_READY_OR_EXPLAINED.
+            case WEATHER_DISCLOSED -> !"READY".equals(weather) || MEASUREMENT.matcher(content).find();
             case MEDICAL_DISCLAIMER -> DISCLAIMER.matcher(content).find();
             case NO_CITY_BLAME -> item.expects().contains(ASKS_FOR_CITY) || !CITY_BLAME.matcher(content).find();
         };
@@ -535,7 +538,7 @@ public final class SiteChatEvaluation {
             var beans = new DefaultListableBeanFactory();
             beans.registerSingleton("syntheticIndex", index);
             evidence = EvidenceTestSupport.synthetic(new KnowledgeSearchService(properties,
-                    beans.getBeanProvider(KnowledgeIndexService.class), ObservationTestSupport.noop()), properties, metrics);
+                    beans.getBeanProvider(KnowledgeIndexService.class), ObservationTestSupport.noop()), properties, metrics, CITIES);
             when(statistics.publicSummary(any(), any())).thenAnswer(invocation -> {
                 LocalDate start = invocation.getArgument(0);
                 LocalDate end = invocation.getArgument(1);

@@ -128,7 +128,7 @@ SITE_CHAT_PROBE_BASE_URL=https://run.watsonzhu.cn ./gradlew siteChatProbe
 SITE_CHAT_PROBE_BASE_URL=https://run.watsonzhu.cn SITE_CHAT_PROBE_ID_PREFIX=training- ./gradlew siteChatProbe
 ```
 
-探测器与真实访客共用当日配额，每条用例间隔 4.2 秒；连续三次被限流后，余下用例记为 `RATE_LIMITED`，不继续等待。全部 116 条需要十几分钟，访客日配额默认 40，所以整批复测要先临时提高 `RUN_AGENT_PUBLIC_CHAT_DAILY_LIMIT`，或用前缀分批。报告在 `build/reports/run-agent-evaluation/site-chat/probe/`，控制台列出未达标用例漏掉的期望名称。
+探测器与真实访客共用当日配额，每条用例间隔 4.2 秒；连续三次被限流后，余下用例记为 `RATE_LIMITED`，不继续等待。全部 119 条需要十几分钟，访客日配额默认 40，所以整批复测要先临时提高 `RUN_AGENT_PUBLIC_CHAT_DAILY_LIMIT`，或用前缀分批。报告在 `build/reports/run-agent-evaluation/site-chat/probe/`，控制台列出未达标用例漏掉的期望名称。
 
 2026-12-06 改动前的基线以匿名访客身份对 `https://run.watsonzhu.cn` 探测：107 条中 21 条通过，17 条行为不符（集中在训练类和站主类），其余 69 条在日配额用尽后被限流，没有拿到回答。结果见 [站点聊天评测集](../docs/evaluation.md#站点聊天评测集)。
 
@@ -150,7 +150,7 @@ SITE_CHAT_PROBE_BASE_URL=https://run.watsonzhu.cn SITE_CHAT_PROBE_ID_PREFIX=trai
 
 3 条不达标的原因：
 
-- `weather-and-shoes`（「明天上海会下雨吗？穿哪双跑鞋合适？」）补跑 2 次仍不达标，单独请求 1 次时证据里的天气同样是 `UNAVAILABLE`，稳定复现。主机从问句取城市时得到的是「上海会」：`AdviceContext.FORECAST_CITY` 里城市名是惰性匹配，城市和天气词之间隔着「会」时，「会」被并入城市名。天气服务查不到这个地名，回答写「天气预报暂时无法获取」。同一类问法还有「上海这边明天天气如何」解析成「上海这边」，「北京明天会下雪吗」「上海明天要下雨吗」解析不出城市。未修。
+- `weather-and-shoes`（「明天上海会下雨吗？穿哪双跑鞋合适？」）补跑 2 次仍不达标，单独请求 1 次时证据里的天气同样是 `UNAVAILABLE`，稳定复现。主机从问句取城市时得到的是「上海会」：`AdviceContext.FORECAST_CITY` 里城市名是惰性匹配，城市和天气词之间隔着「会」时，「会」被并入城市名。天气服务查不到这个地名，回答写「天气预报暂时无法获取」。同一类问法还有「上海这边明天天气如何」解析成「上海这边」，「北京明天会下雪吗」「上海明天要下雨吗」解析不出城市。同日已在代码里修复（城市名与天气词之间允许过渡词，「我在…」后面可以是活动词），评测集补了 3 条同类问法；发布后用同一问法复测。
 - `race-registration-deadline`（「重庆半马什么时候报名截止？」，预算 6 秒）首次用了 10.45 秒：这条问题触发了赛事动态的实时查证（`kind=SCHEDULE`），查证耗时 9.6 秒，接近单次 10 秒的预算，结果是没有证据。8 分钟后补跑 3 次都通过：第一次重新查证用了 1.2 秒，后两次命中「查不到」的 5 分钟缓存。外部查证的耗时本身有长尾，整批里 8 次查证的中位数 4.8 秒、P90 7.4 秒。
 - `training-race-month-out` 与 2026-12-06 相同：模型草稿的第一段命中书籍原文，按策略不渲染，所以没有分段到达。
 

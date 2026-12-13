@@ -9,6 +9,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class AdviceContextTest {
     @Test
+    void cityAndForecastHourCanAppearOnEitherSideOfTheDay() {
+        var now = java.time.LocalDateTime.parse("2026-12-13T13:00");
+        for (String message : List.of("今天上海下午5点适合户外轻松跑5公里吗？", "上海今天下午 5 点适合跑步吗？",
+                "今天上海下午五点天气怎么样？")) {
+            var context = AdviceContext.NONE.withChatHints(message);
+            assertThat(context.city()).as(message).isEqualTo("上海");
+            assertThat(context.resolveTime(now)).as(message).isEqualTo(now.withHour(17));
+        }
+        assertThat(AdviceContext.NONE.withChatHints("今天下午5点适合跑步吗？").city()).isNull();
+    }
+
+    @Test
     void keepsTheCityNameWholeWhenWordsStandBetweenItAndTheWeatherWords() {
         // The city name is matched lazily. It used to grow over the words in between ("上海会", "上海这边"),
         // or the question named no city at all, and the forecast could not be looked up.

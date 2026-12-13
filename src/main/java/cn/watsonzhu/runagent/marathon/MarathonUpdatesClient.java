@@ -134,7 +134,7 @@ final class MarathonUpdatesClient {
         } catch (RuntimeException failure) {
             boolean hasStartChange = query.kind() == Kind.BRIEFING
                     && sources.stream().anyMatch(source -> !MarathonUpdates.startChanges(source).isEmpty());
-            if (roster.isEmpty() && !hasStartChange) {
+            if (roster.isEmpty() && !hasStartChange && reportedPlacings(query, sources).isEmpty()) {
                 throw failure;
             }
             metrics.degraded(Stage.RACE_EXTRACT);

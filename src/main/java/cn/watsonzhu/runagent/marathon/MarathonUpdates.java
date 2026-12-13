@@ -41,6 +41,9 @@ final class MarathonUpdates {
             + "|\\b(?!(?:The|Full|Half|Wheelchair|Women|Men)\\b)[A-Z][a-z]+(?: [A-Z][a-z]+){0,3} Marathon\\b");
     private static final Pattern GENERIC_PROJECT = Pattern.compile("(?<![\\p{IsHan}·])(?:全程|半程|竞速轮椅)马拉松");
     private static final Pattern PLAN_SENTENCE = Pattern.compile("[。；;！？!?]");
+    private static final Pattern REPORT_LINE = Pattern.compile(
+            "(?:^|(?<=[\\s。!?]))([0-9]{1,2})月([0-9]{1,2})日,\\s*[\\p{IsHan}]{0,12}([0-9]{4})年?\\s*("
+                    + EVENT_NAME + ")(?:赛场上|赛上|比赛中|赛中)?,[^。;!?]{1,185}(?:[;。]冠军由[^。;!?]{1,65})?(?=[。;!]|$)");
     private static final Pattern NAME = Pattern.compile("[\\p{L}][\\p{L}.'’· -]{1,79}");
     private static final String COUNT_QUALIFIER = "超(?:过)?|约|近|逾|more than|over|about|around|nearly";
     private static final String COUNT_NUMERAL = "(?:[0-9]{1,3}(?:,[0-9]{3}){1,2}|[0-9]{1,9})(?:\\.[0-9]{1,4})?";
@@ -212,6 +215,36 @@ final class MarathonUpdates {
         inFlight = false;
     }
 
+    // A model can shorten a report's quote and lose the date. Recover only explicit podium
+    // statements from dated reports. They still pass the same source, scope and conflict checks.
+    static List<Finding> reportedPlacings(Query query, List<Source> sources) {
+        if (query.kind() != Kind.ATHLETE_RESULT || !query.requested().contains(Fact.RANK)
+                || !query.from().equals(query.to())) return List.of();
+        var day = query.from();
+        var candidates = new ArrayList<Finding>();
+        for (int i = 0; i < sources.size(); i++) {
+            var source = sources.get(i);
+            if (source == null) continue;
+            var match = REPORT_LINE.matcher(normalize(source.text()));
+            while (match.find()) {
+                if (Integer.parseInt(match.group(1)) != day.getMonthValue()
+                        || Integer.parseInt(match.group(2)) != day.getDayOfMonth()
+                        || Integer.parseInt(match.group(3)) != day.getYear()) continue;
+                String quote = match.group().strip();
+                String race = match.group(4);
+                String statement = quote.split(";", 2)[0];
+                if (!statement.contains(query.subject()) || !RESULT_PROJECT.matcher(statement).find()
+                        || project(statement) == null) continue;
+                for (String rank : List.of("1", "2", "3")) {
+                    if (supportsRank(query.subject(), race, statement, rank)) {
+                        candidates.add(new Finding(i, Fact.RANK, rank, race, day, quote));
+                    }
+                }
+            }
+        }
+        return candidates;
+    }
+
     private static List<Supported> select(Query query, Lookup lookup, LocalDate today) {
         var accepted = new ArrayList<Supported>();
         if (query.kind() == Kind.LINEUP) {
@@ -225,6 +258,7 @@ final class MarathonUpdates {
             }
         }
         var findings = new ArrayList<>(lookup.findings().stream().limit(24).toList());
+        findings.addAll(reportedPlacings(query, lookup.sources()));
         if (query.kind() == Kind.BRIEFING) {
             for (int i = 0; i < lookup.sources().size(); i++) {
                 for (String sentence : startChanges(lookup.sources().get(i))) {
@@ -445,8 +479,9 @@ final class MarathonUpdates {
             case "3" -> "季军";
             default -> null;
         };
+        String qualifier = "(?:\\((?:具体)?以官方(?:公布)?为准\\))?\\s*";
         String lead = resultLead(athlete, race) + "(?:(?:以|凭借)\\s*(?:" + TIMING_LABEL + "\\s*[:：]?\\s*)?"
-                + RESULT_TIME_TEXT + "\\s*(?:\\((?:具体)?以官方(?:公布)?为准\\))?\\s*(?:的?(?:" + TIMING_LABEL + "))?\\s*)?";
+                + RESULT_TIME_TEXT + "\\s*" + qualifier + "(?:的?(?:" + TIMING_LABEL + ")\\s*)?" + qualifier + ")?";
         String scope = "(?:" + Pattern.quote(race) + "\\s*)?" + RANK_CATEGORY;
         if (label != null && (Pattern.compile(lead + RANK_VERB + "\\s*" + scope + label).matcher(statement).find()
                 || Pattern.compile(label + "\\s*[:：]?\\s*" + named + "(?![\\p{L}·])").matcher(statement).find()

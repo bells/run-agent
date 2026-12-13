@@ -58,6 +58,25 @@ class AthletePlacingTest {
     }
 
     @Test
+    void aDatedReportStillSuppliesThePlacingWhenTheModelOmitsTheQuote() {
+        String article = "本地体育新闻 12月12日，江北市2026云河马拉松赛场上，来自江北的林小舟，"
+                + "以1小时18分07秒（具体以官方为准）的净成绩获得半程马拉松女子组亚军；冠军由体育教师周小雨夺得，用时1小时17分09秒。";
+        for (String report : List.of(article, article.replace("（具体以官方为准）的净成绩", "的净成绩（具体以官方公布为准）"))) {
+            var updates = new MarathonUpdates(CLOCK, 1, 1, q -> new Lookup(List.of(
+                    new Source("赛报", URI.create("https://sports.example/race"), DAY, report)), List.of()));
+            assertThat(updates.answer(RANK, false)).startsWith("没有夺冠").contains("云河马拉松", "女子半马",
+                    "亚军", "1:18:07", "周小雨", "https://sports.example/race");
+        }
+        for (String report : List.of(article.replace("12月12日", "12月11日"), article.replace("2026", "2025"),
+                article.replace("林小舟", "林小舟的队友周小雨"), article.replace("获得", "有望获得"),
+                article.replace("林小舟", "林小舟在另一场江北马拉松"))) {
+            var updates = new MarathonUpdates(CLOCK, 1, 1, q -> new Lookup(List.of(
+                    new Source("赛报", URI.create("https://sports.example/race"), DAY, report)), List.of()));
+            assertThat(updates.answer(RANK, false)).as(report).contains("无法确认");
+        }
+    }
+
+    @Test
     void conflictingReportsDoNotProduceAVerdict() {
         String other = "2026年12月12日云河马拉松，林小舟获得女子半马冠军。";
         var updates = new MarathonUpdates(CLOCK, 1, 1, q -> new Lookup(List.of(

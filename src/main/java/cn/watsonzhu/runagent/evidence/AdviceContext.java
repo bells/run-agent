@@ -33,9 +33,10 @@ public record AdviceContext(String city, LocalDateTime runningAt, String goal, R
                     + "|(?:的)?" + WEATHER + "(?:怎么样|如何|预报|[？?，,。]|$)))");
     private static final Pattern CURRENT_DAY = Pattern.compile("今天|现在|当前");
     private static final Pattern DAY_HINT = Pattern.compile("(?:" + DAY + ")");
-    private static final Pattern CHAT_TIME = Pattern.compile(
-            "(今天|今晚|今早|明天|明晚|明早|后天)\\s*(凌晨|早上|上午|中午|下午|傍晚|晚上)?\\s*"
-                    + "(\\d{1,2}|[零一二两三四五六七八九十]{1,3})(?:[:：]([0-5]\\d)|点(半)?)");
+    private static final String PERIOD = "(凌晨|早上|上午|中午|下午|傍晚|晚上)?\\s*";
+    private static final String CLOCK = "(\\d{1,2}|[零一二两三四五六七八九十]{1,3})\\s*(?:[:：]([0-5]\\d)|点(半)?)";
+    private static final Pattern CLOCK_HINT = Pattern.compile(PERIOD + CLOCK);
+    private static final Pattern CHAT_TIME = Pattern.compile("(今天|今晚|今早|明天|明晚|明早|后天)\\s*" + PERIOD + CLOCK);
 
     public AdviceContext(String city, LocalDateTime runningAt) {
         this(city, runningAt, null);
@@ -71,12 +72,14 @@ public record AdviceContext(String city, LocalDateTime runningAt, String goal, R
     }
 
     public AdviceContext withChatHints(String message) {
-        var matcher = CHAT_CITY.matcher(message);
-        var forecastCity = FORECAST_CITY.matcher(message);
+        // Parse “今天上海下午五点” as a place and a local time, without consuming either as part of the other.
+        String placeHint = CLOCK_HINT.matcher(message).replaceAll("");
+        var matcher = CHAT_CITY.matcher(placeHint);
+        var forecastCity = FORECAST_CITY.matcher(placeHint);
         String resolvedCity = matcher.find() ? matcher.group(1).strip()
                 : forecastCity.find() ? (forecastCity.group(1) == null ? forecastCity.group(2) : forecastCity.group(1)).strip()
                 : city;
-        RelativeTime explicit = relativeTime(message);
+        RelativeTime explicit = relativeTime(resolvedCity == null ? message : message.replace(resolvedCity, ""));
         boolean requestsCurrentTime = CURRENT_DAY.matcher(message).find();
         return new AdviceContext(resolvedCity, explicit == null && !requestsCurrentTime ? runningAt : null, goal, explicit);
     }

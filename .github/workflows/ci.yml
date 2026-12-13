@@ -22,6 +22,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Build and test
         run: ./gradlew --no-daemon build
+      - name: Evaluate offline quality gates
+        run: ./gradlew --no-daemon evaluation
       - name: Test Python data and content pipelines
         run: python3 -m unittest discover -s scripts
       - name: Test release packaging and rollback

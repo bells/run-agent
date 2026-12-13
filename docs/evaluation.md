@@ -21,7 +21,7 @@ Evaluation 回答“系统做得对不对”；Observability 回答“执行中�
 
 前两项不执行评估任务，不依赖 LLM、8090 Server、公共 Weather、Ollama 或真实书籍。评估工具代码位于 test sources，不打入应用 JAR。JavaExec Runner 使用 test runtime classpath，直接调用 Java 组件，不向本应用 HTTP API 发请求。
 
-`evaluation` 完全离线，输出 `build/reports/run-agent-evaluation/report.json` 与 `report.md`；低于离线门槛会在报告写完后让 task 失败。检索/统计的执行异常也生成安全失败case，覆盖旧报告后再触发gate。`liveEvaluation` 默认输出 `Live evaluation disabled.`，不属于 build；显式打开但缺少 AI_GATEWAY 配置会 SKIPPED，不创建模型请求。
+`evaluation` 完全离线，输出 `build/reports/run-agent-evaluation/report.json` 与 `report.md`；低于离线门槛会在报告写完后让 task 失败。CI 在 `build` 之后运行同一任务（`.github/workflows/ci.yml`），门槛不通过时流水线失败；不需要密钥，也不创建模型请求。检索/统计的执行异常也生成安全失败case，覆盖旧报告后再触发gate。`liveEvaluation` 默认输出 `Live evaluation disabled.`，不属于 build；显式打开但缺少 AI_GATEWAY 配置会 SKIPPED，不创建模型请求。
 
 ```bash
 ./gradlew evaluation -Devaluation.threshold.precisionAtK=0.8
@@ -254,5 +254,18 @@ Performance optimization must pass Evaluation first. Faster ≠ Better。先在�
 重排开关不影响上述判定。线上的 `RAG_RERANK_ENABLED` 是关闭的，而本机检索对比和最初两轮探测开着重排：用最终构建各跑一轮 107 条，重排开 90 条通过、关 89 条通过，判定不同的只有 1 条天气类问题。前文检索表里的数字仍是重排开启时的结果。
 
 两版都不达标的 16 条来自本机环境或既有策略：14 条站主统计需要 Running MCP，1 条天气回答没有披露天气量，同样因为没有 Weather MCP；另 1 条 `training-race-month-out` 是模型草稿的第一段命中书籍原文，按策略整段不渲染，所以没有分段内容。开着重排的那一对结论相同：46 → 88，新增不达标 1 条，也属于天气措辞。
+
+线上整批探测在 2026-12-13 完成（版本 `379b9bf`；访客日配额默认 40，这次临时调到 160，做法和 3 条不达标的原因见 [deploy/README](../deploy/README.md#生产探测)）：
+
+| 指标 | 2026-12-06 线上基线 | 2026-12-06 本机改动后 | 2026-12-13 线上整批 |
+| --- | --- | --- | --- |
+| 未被限流的用例 | 38 / 107 | 107 / 107 | 116 / 116 |
+| 通过 | 21 | 89 | 113 |
+| 回答总耗时（中位数，P90） | — | 1736 毫秒，3135 毫秒 | 1862 毫秒，3358 毫秒 |
+| 流式回答的首字延迟（中位数，P90） | — | 1145 毫秒，1598 毫秒（63 条） | 1326 毫秒，1805 毫秒（65 条） |
+
+线上整批比本机多了 9 条赛果用例，全部通过。相同的 107 条里线上通过 104 条，本机改动后是 89 条；本机不达标的 18 条主要是站主统计和天气，那里没有对应的 MCP。与本机改动前（48/107）逐条比：57 条转为通过，1 条由通过转为不达标（`race-registration-deadline`，首次 10.45 秒超过 6 秒预算，补跑 3 次通过），2 条一直不达标。首字延迟不能直接和 2026-12-06 的线上冒烟比：那次只有 4 个样本，这次 65 条里 62 条在 2 秒内。
+
+3 条不达标里，`weather-and-shoes` 的原因这次查清了，与前面说的措辞波动不同：访客问「明天上海会下雨吗」，主机把城市解析成「上海会」，天气证据因此是 `UNAVAILABLE`，补跑和单独请求都复现。前文「新增不达标的 2 条都是天气类」说的是本机没有 Weather MCP 的分支。它同时说明评测集有一处不合理：预报不可用时没有天气量可披露，`WEATHER_DISCLOSED` 却仍然生效，这条用例只在预报就绪时才可能通过。评测集另有一处缺口：4 条访客自身记录用例都是规则层能直接识别的问法，没有「我昨天跑得怎么样」这类相对日期的问法。
 
 局限：每个构建只探测了一轮，分类器和回答都有随机性，数字说明量级而不是精确值；本机对比不覆盖站主统计和天气就绪两类回答，发布后的线上冒烟各通过了一条，见 [deploy/README](../deploy/README.md#生产探测)；探测以匿名访客身份进行，不覆盖站主会话。改动前的线上基线只跑完 38 条（21 条通过），见 [deploy/README](../deploy/README.md#生产探测)。

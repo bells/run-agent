@@ -291,6 +291,26 @@ class OfficialMarathonResultLookupTest {
     }
 
     @Test
+    void readsTheCanonicalWorldAthleticsResultPageForAnOlderCachedLink() {
+        var series = new Series("sample", "Sample Marathon", List.of(), List.of(), List.of("worldathletics.org"));
+        var cached = "https://worldathletics.org/competition/calendar-results/results/1234567";
+        var canonical = "https://www.worldathletics.org/competition/calendar-results/results/1234567";
+        var seen = new ArrayList<URI>();
+        var result = lookup(seen, Map.of(canonical, page("2025 Sample Marathon — 21 SEP 2025", TABLE)),
+                List.of(), unexpectedModel()).lookup(series, event(), 2025, Distance.MARATHON, deadline(),
+                RaceCountry.CHINA, cached).orElseThrow();
+
+        assertThat(seen).startsWith(URI.create(canonical)).doesNotContain(URI.create(cached));
+        assertThat(result.groups().getFirst().source().organization()).isEqualTo("World Athletics");
+        assertThat(result.groups().getFirst().source().url()).isEqualTo(canonical);
+
+        seen.clear();
+        lookup(seen, Map.of(), List.of(canonical, cached), unexpectedModel())
+                .lookup(SERIES, event(), 2025, Distance.MARATHON, deadline(), RaceCountry.CHINA, cached);
+        assertThat(seen).containsExactly(URI.create(SEARCH));
+    }
+
+    @Test
     void ignoresRedirectsAndUnverifiedSearchSnippets() {
         var seen = new ArrayList<URI>();
         var result = lookup(seen, Map.of(), List.of(SOURCE), unexpectedModel())

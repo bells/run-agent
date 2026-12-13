@@ -50,6 +50,8 @@ import static cn.watsonzhu.runagent.marathon.OfficialMarathonEvidence.*;
 
 public final class OfficialMarathonResultLookup implements MarathonResultLookup {
     private static final URI TAVILY_ENDPOINT = URI.create("https://api.tavily.com/search");
+    private static final java.util.regex.Pattern WORLD_RESULTS = java.util.regex.Pattern.compile(
+            "https://(?:www[.])?worldathletics[.]org(/competition/calendar-results/results/[0-9]+(?:[?]eventId=[0-9]+)?)");
     private static final int MAX_CANDIDATES = 8;
     private static final int MAX_PAGES = 4;
     private static final int MAX_SEARCH_BYTES = 128 * 1024;
@@ -220,7 +222,9 @@ public final class OfficialMarathonResultLookup implements MarathonResultLookup 
                 series, event, year, distance).filter(result -> !result.raceDate().isAfter(today(event)));
         String host = candidate.getHost();
         String organization = event != null && event.source().url().equals(candidate.toASCIIString())
-                ? event.source().organization() : "worldathletics.org".equalsIgnoreCase(host) ? "World Athletics" : host;
+                ? event.source().organization()
+                : "worldathletics.org".equalsIgnoreCase(host) || "www.worldathletics.org".equalsIgnoreCase(host)
+                        ? "World Athletics" : host;
         return page.map(result -> new SourcedPage(result,
                 new Source(candidate.toASCIIString(), organization, clock.instant())));
     }
@@ -421,6 +425,11 @@ public final class OfficialMarathonResultLookup implements MarathonResultLookup 
 
     private static Optional<URI> officialUri(String url, Set<String> hosts) {
         if (url.length() > 2048) return Optional.empty();
+        // The old results host now sends a 302. Construct the known URL without following arbitrary Location headers.
+        var results = WORLD_RESULTS.matcher(url);
+        if (hosts.contains("worldathletics.org") && results.matches()) {
+            return Optional.of(URI.create("https://www.worldathletics.org" + results.group(1)));
+        }
         try {
             var uri = URI.create(url);
             if ("https".equals(uri.getScheme()) && uri.getHost() != null

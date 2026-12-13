@@ -166,18 +166,38 @@ public final class MarathonData {
 
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
     public record Group(Category category, SubCategory subCategory, Source source, List<Rank> results,
-                        List<Withdrawal> withdrawals) {
+                        List<Withdrawal> withdrawals,
+                        @JsonInclude(JsonInclude.Include.NON_EMPTY) List<OverallPlace> otherFinishers) {
+        public Group(Category category, SubCategory subCategory, Source source, List<Rank> results,
+                     List<Withdrawal> withdrawals) {
+            this(category, subCategory, source, results, withdrawals, List.of());
+        }
+
         public Group(Category category, SubCategory subCategory, Source source, List<Rank> results) {
             this(category, subCategory, source, results, List.of());
         }
 
         public Group {
             withdrawals = withdrawals == null ? List.of() : List.copyOf(withdrawals);
+            otherFinishers = otherFinishers == null ? List.of() : List.copyOf(otherFinishers);
+            if (otherFinishers.size() > 40 || !otherFinishers.isEmpty() && subCategory != SubCategory.OVERALL) {
+                throw new IllegalArgumentException("Invalid overall results");
+            }
             if (category == null || subCategory == null || source == null || results == null
-                    || results.isEmpty() && withdrawals.isEmpty() || results.size() > 12 || withdrawals.size() > 24) {
+                    || results.isEmpty() && withdrawals.isEmpty() && otherFinishers.isEmpty() || results.size() > 12 || withdrawals.size() > 24) {
                 throw new IllegalArgumentException("Invalid marathon podium group");
             }
             results = List.copyOf(results);
+        }
+    }
+
+    @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
+    public record OverallPlace(int rank, String athleteName, String nationality, String finishTime) {
+        public OverallPlace {
+            requireText(athleteName, 160);
+            requireText(nationality, 80);
+            if (rank < 4 || rank > 9999 || finishTime == null || !FINISH_TIME.matcher(finishTime).matches()
+                    || "00:00:00".equals(finishTime)) throw new IllegalArgumentException("Invalid overall place");
         }
     }
 

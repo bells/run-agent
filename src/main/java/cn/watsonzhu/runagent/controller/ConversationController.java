@@ -93,7 +93,7 @@ public class ConversationController {
             return trackRequest("conversation-turn", requestId, Mono.just(missing(requestId)));
         }
         var response = body.flatMap(node -> {
-                    var request = TurnRequest.parse(node);
+                    var request = TurnRequest.parse(node, headers);
                     if (request == null) return Mono.just(invalid(requestId));
                     if (ChatStream.requested(headers)) {
                         return Mono.just(ChatStream.response(requestId, stream -> trackRequest("conversation-turn-stream", requestId,
@@ -118,7 +118,8 @@ public class ConversationController {
             if (state == State.ACTIVE && request.create()) {
                 return error(409, requestId, "CONVERSATION_EXISTS", "This conversation already exists.");
             }
-            var chatRequest = new PrivateChatRequest(request.chat().message(), request.chat().context(), store.recent(id));
+            var chatRequest = new PrivateChatRequest(request.chat().message(), request.chat().context(),
+                    store.recent(id), request.chat().countryHint());
             var reply = chat.answer(requestId, chatRequest, true, stream);
             if (!(reply.getBody() instanceof PrivateChatResponse answer)) return reply;
             if (stream != null) stream.checkBeforeSave();
@@ -157,14 +158,14 @@ public class ConversationController {
     }
 
     private record TurnRequest(String turnId, boolean create, PrivateChatRequest chat) {
-        static TurnRequest parse(JsonNode node) {
+        static TurnRequest parse(JsonNode node, HttpHeaders headers) {
             if (!(node instanceof ObjectNode input) || !input.path("clientTurnId").isString()
                     || !ID.matcher(input.path("clientTurnId").asString()).matches()
                     || !input.path("create").isBoolean() || input.has("history")) return null;
             var body = input.deepCopy();
             body.remove("clientTurnId");
             body.remove("create");
-            var chat = PrivateChatRequest.from(body);
+            var chat = PrivateChatRequest.from(body, headers);
             return chat == null ? null : new TurnRequest(input.path("clientTurnId").asString(), input.path("create").asBoolean(), chat);
         }
     }

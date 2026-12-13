@@ -11,6 +11,11 @@ import cn.watsonzhu.runagent.marathon.MarathonData.Series;
 public interface MarathonResultLookup {
     Optional<Podium> lookup(Series series, Event event, int year, Distance distance, long deadlineNanos);
 
+    default Optional<Podium> lookup(Series series, Event event, int year, Distance distance, long deadlineNanos,
+                                    RaceCountry country, String cachedSource) {
+        return lookup(series, event, year, distance, deadlineNanos);
+    }
+
     default boolean hasImageNotice(Event event, Distance distance) {
         return false;
     }

@@ -16,6 +16,9 @@ import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.conversation.ChatHistory;
 import cn.watsonzhu.runagent.conversation.ConversationStore;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.*;
+import cn.watsonzhu.runagent.marathon.MarathonChat;
+import cn.watsonzhu.runagent.marathon.RaceCountry;
+import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.mcp.McpRunningStatistics;
 import cn.watsonzhu.runagent.model.running.RunningSummary;
 import cn.watsonzhu.runagent.service.SiteTrainingChat;
@@ -39,6 +42,27 @@ class ConversationControllerTest {
     private static final String ID = UUID.randomUUID().toString();
     private final RunAgentService agent = mock(RunAgentService.class);
     @TempDir Path directory;
+
+    @Test
+    void ownerTurnAndVisitorUseOnlyTheirOwnRequestCountry() throws Exception {
+        var marathon = mock(MarathonChat.class);
+        when(marathon.query(eq("上马国内成绩"), any(), anyBoolean(), any())).thenAnswer(call -> {
+            RaceCountry country = call.getArgument(3);
+            return Optional.of(new MarathonChat.Reply(country.name(), "", false,
+                    AdviceContext.NONE, "", false, MarathonChat.EvidenceOutcome.SOURCED));
+        });
+        var chat = new PrivateChatController(agent, TOKEN, null, true, 10, marathon);
+        var store = new ConversationStore(directory.toString(), new JsonMapper());
+        var client = WebTestClient.bindToController(chat, new ConversationController(store, chat, TOKEN)).build();
+        client.post().uri(BASE + "/" + ID + "/turns").contentType(MediaType.APPLICATION_JSON)
+                .headers(headers -> headers.setBearerAuth(TOKEN)).header("X-Vercel-IP-Country", "JP")
+                .bodyValue(request(UUID.randomUUID().toString(), "上马国内成绩", true))
+                .exchange().expectStatus().isOk().expectBody().jsonPath("$.answer").isEqualTo("日本");
+        client.post().uri("/api/v1/chat").contentType(MediaType.APPLICATION_JSON).header("X-Vercel-IP-Country", "CN")
+                .bodyValue(java.util.Map.of("message", "上马国内成绩"))
+                .exchange().expectStatus().isOk().expectBody().jsonPath("$.content").isEqualTo("中国");
+        verifyNoInteractions(agent);
+    }
 
     @Test
     void streamCompletesAfterSavingAndReplaysWithTheOriginalRequestId() throws IOException {

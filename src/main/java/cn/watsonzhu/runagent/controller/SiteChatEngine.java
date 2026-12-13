@@ -17,6 +17,7 @@ import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Bundle;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Citation;
 import cn.watsonzhu.runagent.exception.AiRequestException;
 import cn.watsonzhu.runagent.marathon.MarathonChat;
+import cn.watsonzhu.runagent.marathon.RaceCountry;
 import cn.watsonzhu.runagent.model.CitedBookAnswer;
 import cn.watsonzhu.runagent.model.CitedGeneration;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
@@ -199,11 +200,21 @@ final class SiteChatEngine {
         }
 
         public Action race() {
+            var country = RaceCountry.location(request.message(), request.history(), request.countryHint());
+            if (!ruleOwner && marathons != null && !rules.urgentInjury() && !request.history().isEmpty()) {
+                var followUp = metrics.stage(Stage.RACE, () -> marathons.countryFollowUp(request.message(),
+                        request.history(), ownerAuthorized, country));
+                if (followUp.isPresent()) {
+                    var race = followUp.orElseThrow();
+                    turn.race(race.evidenceOutcome());
+                    return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline));
+                }
+            }
             if (early != null && early.intent() == Intent.OUT_OF_SCOPE && rules.intent() == Intent.UNDETERMINED) return outside();
             if (early != null && early.athleteResult() != null) {
                 var candidate = early.athleteResult();
                 var athlete = metrics.stage(Stage.RACE, () -> marathons.query(request.message(), request.context(),
-                        ownerAuthorized, request.history(), requestId, Optional.of(candidate)));
+                        ownerAuthorized, request.history(), requestId, Optional.of(candidate), country));
                 if (athlete.isPresent()) {
                     var race = athlete.orElseThrow();
                     turn.race(race.evidenceOutcome());
@@ -212,7 +223,7 @@ final class SiteChatEngine {
             } else if (athleteLookup && !useIntentModel) {
                 // The site classifier is off for this message, so the athlete-result router decides by itself.
                 var athlete = metrics.stage(Stage.RACE, () -> marathons.query(request.message(), request.context(),
-                        ownerAuthorized, request.history(), requestId));
+                        ownerAuthorized, request.history(), requestId, country));
                 if (athlete.isPresent()) {
                     var race = athlete.orElseThrow();
                     turn.race(race.evidenceOutcome());
@@ -221,7 +232,7 @@ final class SiteChatEngine {
             }
             if (!ruleOwner && marathons != null && !rules.urgentInjury()) {
                 var raceReply = metrics.stage(Stage.RACE,
-                        () -> marathons.query(request.message(), request.context(), ownerAuthorized));
+                        () -> marathons.query(request.message(), request.context(), ownerAuthorized, country));
                 if (raceReply.isPresent()) {
                     var race = raceReply.orElseThrow();
                     turn.race(race.evidenceOutcome());

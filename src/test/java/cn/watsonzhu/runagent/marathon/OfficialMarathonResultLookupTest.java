@@ -79,6 +79,35 @@ class OfficialMarathonResultLookupTest {
     }
 
     @Test
+    void cachedOfficialUrlRecoversFlaggedFinishersBeyondThePodiumWithoutRenumbering() {
+        var seen = new ArrayList<URI>();
+        String table = TABLE.replace("Nat.", "")
+                .replace("<td>CAN</td>", "<td><i class='icon-flag-CAN'></i>CAN</td>")
+                .replace("<td>Dana West</td><td></td>", "<td>Dana West</td><td>CHN<i class='icon-flag-CHN'></i></td>")
+                .replace("</table>", """
+                      <tr><td>5</td><td>Unverified</td><td>CHN<i class="icon-flag-JPN"></i></td><td>2:26:10</td><td></td></tr>
+                      <tr><td>6</td><td>Second Runner</td><td>CHN<i class="icon-flag-CHN"></i></td><td>2:27:10</td><td></td></tr>
+                      </table>
+                      """);
+        var lookup = lookup(seen, Map.of(SOURCE, page("2025 Sample Marathon — 21 SEP 2025", table)), List.of(), unexpectedModel());
+        var result = lookup.lookup(SERIES, event(), 2025, Distance.MARATHON, deadline(), RaceCountry.CHINA, SOURCE)
+                .orElseThrow();
+        assertThat(seen).startsWith(URI.create(SOURCE));
+        assertThat(PodiumSelection.ALL.groups(result)).singleElement().satisfies(group -> {
+            assertThat(group.results()).hasSize(3);
+            assertThat(group.otherFinishers()).isEmpty();
+        });
+        var china = new PodiumSelection(Category.WOMEN, RaceCountry.CHINA);
+        assertThat(china.groups(result)).singleElement().satisfies(group -> {
+            assertThat(group.results()).isEmpty();
+            assertThat(group.subCategory()).isEqualTo(SubCategory.OVERALL);
+            assertThat(group.otherFinishers()).containsExactly(
+                    new OverallPlace(4, "Dana West", "CHN", "02:25:00"),
+                    new OverallPlace(6, "Second Runner", "CHN", "02:27:10"));
+        });
+    }
+
+    @Test
     void rejectsOtherRaceEditionDateAndDistance() {
         var badSources = Map.of(SOURCE, page("2025 Other Marathon — 21 SEP 2025", TABLE),
                 "https://official.example/old", page("2024 Sample Marathon — 29 SEP 2024", TABLE),

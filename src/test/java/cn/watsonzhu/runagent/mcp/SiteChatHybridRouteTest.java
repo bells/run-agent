@@ -280,15 +280,15 @@ class SiteChatHybridRouteTest {
                  "athleteResult":{"athlete":"林向川","race":null,"dateText":"昨天","from":null,"to":null,
                                   "projectText":null,"field":"RANK"}}
                 """));
-        when(marathons.query(eq("林向川昨天夺冠了吗？"), any(), eq(false), anyList(), anyString(), any())).thenReturn(Optional.of(
+        when(marathons.query(eq("林向川昨天夺冠了吗？"), any(), eq(false), anyList(), anyString(), any(), any())).thenReturn(Optional.of(
                 new MarathonChat.Reply("来自已核验的赛果", "", false, AdviceContext.NONE, "", false, MarathonChat.EvidenceOutcome.SOURCED)));
 
         chat(Map.of("message", "林向川昨天夺冠了吗？"), false).jsonPath("$.content").isEqualTo("来自已核验的赛果");
 
         // One classification for both the intent and the athlete result, and no second athlete-result call.
         verify(model, times(1)).call(any(Prompt.class));
-        verify(marathons).query(eq("林向川昨天夺冠了吗？"), any(), eq(false), anyList(), anyString(), any());
-        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString());
+        verify(marathons).query(eq("林向川昨天夺冠了吗？"), any(), eq(false), anyList(), anyString(), any(), any());
+        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString(), any());
     }
 
     @Test
@@ -301,8 +301,8 @@ class SiteChatHybridRouteTest {
 
         chat(Map.of("message", "轻松跑应该跑多快？"), false).jsonPath("$.content").isEqualTo("轻松跑让你能说完整的句子。");
 
-        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString());
         verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString(), any());
+        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString(), any(), any());
     }
 
     @Test
@@ -319,7 +319,7 @@ class SiteChatHybridRouteTest {
 
         // The candidate reaches the lookup and is discarded there, because the question names no runner. The two
         // model calls are the classification and the training answer; none is spent on the athlete-result classifier.
-        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString());
+        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString(), any());
         verify(model, times(2)).call(any(Prompt.class));
     }
 
@@ -332,16 +332,16 @@ class SiteChatHybridRouteTest {
                  "athleteResult":{"athlete":"林晓","race":"青溪马拉松","dateText":"上周","from":null,"to":null,
                                   "projectText":"女子","field":"FINISH_TIME"}}
                 """));
-        when(marathons.query(question, AdviceContext.NONE, false)).thenReturn(Optional.of(raceFacts("赛事总榜")));
-        when(marathons.query(eq(question), eq(AdviceContext.NONE), eq(false), anyList(), anyString(), any()))
+        when(marathons.query(question, AdviceContext.NONE, false, null)).thenReturn(Optional.of(raceFacts("赛事总榜")));
+        when(marathons.query(eq(question), eq(AdviceContext.NONE), eq(false), anyList(), anyString(), any(), any()))
                 .thenReturn(Optional.of(raceFacts("林晓第六名")));
 
         chat(Map.of("message", question), false).jsonPath("$.content").isEqualTo("林晓第六名");
 
         verify(model, times(1)).call(any(Prompt.class));
-        verify(marathons).query(eq(question), eq(AdviceContext.NONE), eq(false), anyList(), anyString(), any());
-        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString());
-        verify(marathons, never()).query(question, AdviceContext.NONE, false);
+        verify(marathons).query(eq(question), eq(AdviceContext.NONE), eq(false), anyList(), anyString(), any(), any());
+        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString(), any());
+        verify(marathons, never()).query(question, AdviceContext.NONE, false, null);
     }
 
     @Test

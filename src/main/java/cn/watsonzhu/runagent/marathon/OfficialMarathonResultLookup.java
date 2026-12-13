@@ -102,6 +102,12 @@ public final class OfficialMarathonResultLookup implements MarathonResultLookup 
 
     @Override
     public Optional<Podium> lookup(Series series, Event event, int year, Distance distance, long deadlineNanos) {
+        return lookup(series, event, year, distance, deadlineNanos, null, null);
+    }
+
+    @Override
+    public Optional<Podium> lookup(Series series, Event event, int year, Distance distance, long deadlineNanos,
+                                   RaceCountry country, String cachedSource) {
         if (!withinDeadline(deadlineNanos)) return Optional.empty();
         var notice = imageNotice.find(event, distance)
                 .filter(value -> event.year() == year && event.seriesId().equals(series.seriesId())
@@ -112,12 +118,13 @@ public final class OfficialMarathonResultLookup implements MarathonResultLookup 
                 .map(host -> host.toLowerCase(Locale.ROOT)).collect(Collectors.toUnmodifiableSet());
 
         var pages = new ArrayList<SourcedPage>();
-        Optional<URI> knownSource = event != null && event.status() == EventStatus.COMPLETED
-                ? officialUri(event.source().url(), hosts) : Optional.empty();
+        Optional<URI> knownSource = Optional.ofNullable(cachedSource).flatMap(url -> officialUri(url, hosts))
+                .or(() -> event != null && event.status() == EventStatus.COMPLETED
+                        ? officialUri(event.source().url(), hosts) : Optional.empty());
         var knownPage = knownSource.flatMap(uri -> fetchPage(uri, series, event, year, distance, textDeadline));
         knownPage.ifPresent(pages::add);
-        if (!apiKey.isEmpty() && !hosts.isEmpty() && (knownPage.isEmpty() || !completeTable(knownPage.get().page()))) {
-            for (URI candidate : candidates(series, year, distance, hosts, textDeadline)) {
+        if (!apiKey.isEmpty() && !hosts.isEmpty() && (knownPage.isEmpty() || !completeTable(knownPage.get().page(), country))) {
+            for (URI candidate : candidates(series, year, distance, hosts, textDeadline, country)) {
                 if (!withinDeadline(textDeadline)) break;
                 if (knownSource.filter(candidate::equals).isPresent()
                         || notice.filter(value -> value.page().equals(candidate)).isPresent()) continue;
@@ -137,6 +144,16 @@ public final class OfficialMarathonResultLookup implements MarathonResultLookup 
         prose.ifPresent(page -> putGroups(groups, disputed, extract(series, year, distance, page.page(), textDeadline)
                 .stream().filter(row -> !groups.containsKey(row.group())).toList(), page.source()));
         pages.forEach(page -> putWithdrawals(groups, page.page().withdrawals(), page.source()));
+        for (var page : pages) {
+            groups.replaceAll((key, group) -> {
+                if (!group.source().equals(page.source()) || !group.withdrawals().isEmpty()) return group;
+                var others = page.page().otherFinishers().stream().filter(row -> row.group().equals(key))
+                        .map(PlacedRunner::place).distinct().sorted(java.util.Comparator.comparingInt(OverallPlace::rank))
+                        .limit(40).toList();
+                return new Group(group.category(), group.subCategory(), group.source(), group.results(),
+                        group.withdrawals(), others);
+            });
+        }
         notice.ifPresent(value -> fillImageGroups(value, groups, disputed,
                 deadlineNanos - TimeUnit.MILLISECONDS.toNanos(350)));
         if (groups.isEmpty() || !withinDeadline(deadlineNanos)) return Optional.empty();
@@ -208,19 +225,32 @@ public final class OfficialMarathonResultLookup implements MarathonResultLookup 
                 new Source(candidate.toASCIIString(), organization, clock.instant())));
     }
 
-    private static boolean completeTable(Page page) {
+    private static boolean completeTable(Page page, RaceCountry country) {
+        if (country != null) {
+            return page.withdrawals().isEmpty() && Arrays.stream(Category.values()).allMatch(category -> {
+                var board = new GroupKey(category, SubCategory.DOMESTIC);
+                if (country.equals(RaceCountry.CHINA) && page.tableRows().stream().filter(row -> row.group().equals(board))
+                        .map(row -> row.rank().rank()).distinct().count() == 3) return true;
+                var overall = new GroupKey(category, SubCategory.OVERALL);
+                return Stream.concat(page.tableRows().stream().filter(row -> row.group().equals(overall))
+                                .map(row -> row.rank().nationality()),
+                        page.otherFinishers().stream().filter(row -> row.group().equals(overall))
+                                .map(row -> row.place().nationality())).filter(country::matches).limit(3).count() == 3;
+            });
+        }
         return page.withdrawals().isEmpty() && Arrays.stream(Category.values()).allMatch(category ->
                 page.tableRows().stream().filter(row -> row.group().category() == category
                                 && row.group().subCategory() == SubCategory.OVERALL)
                         .map(row -> row.rank().rank()).distinct().count() == 3);
     }
 
-    private List<URI> candidates(Series series, int year, Distance distance, Set<String> hosts, long deadline) {
+    private List<URI> candidates(Series series, int year, Distance distance, Set<String> hosts, long deadline, RaceCountry country) {
         String names = Stream.concat(Stream.of(series.name()), series.aliases().stream()
                         .filter(alias -> alias.matches("[A-Za-z][A-Za-z .'-]+")).limit(1))
                 .distinct().collect(Collectors.joining(" "));
         String project = distance == Distance.HALF_MARATHON ? "半程马拉松 half marathon" : "全程马拉松 marathon";
-        var body = Map.of("query", names + " " + year + " " + project + " 官方成绩 official results",
+        String target = country == null ? "" : " " + country.name() + "籍选手";
+        var body = Map.of("query", names + " " + year + " " + project + target + " 官方成绩 official results",
                 "max_results", MAX_CANDIDATES, "include_domains", hosts,
                 "include_answer", false, "include_raw_content", false, "search_depth", "basic");
         var response = request(http.post().uri(TAVILY_ENDPOINT).headers(headers -> headers.setBearerAuth(apiKey))

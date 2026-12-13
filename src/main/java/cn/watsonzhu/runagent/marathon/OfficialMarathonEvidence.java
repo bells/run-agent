@@ -54,7 +54,7 @@ final class OfficialMarathonEvidence {
             + "|年龄组|轮椅|大众组|残疾人组|团体组");
     private static final Pattern NATIONALITY = Pattern.compile("[\\p{L}][\\p{L}.'’ -]{1,35}");
     private static final Pattern NAME = Pattern.compile("[\\p{L}\\p{M}][\\p{L}\\p{M}.'’·・ -]{0,118}[\\p{L}\\p{M}.]|[\\p{L}]");
-    private static final Pattern PLACE = Pattern.compile("(?i)(?:T|=)?([123])[.=]?");
+    private static final Pattern PLACE = Pattern.compile("(?i)(?:T|=)?([1-9][0-9]{0,3})[.=]?");
     private static final Pattern ADJACENT_FINAL = Pattern.compile("(?i)(?:women|men)['’]s (?:half )?marathon final");
     private static final Set<String> WITHDRAWN_STATUS = Set.of("dq", "dsq", "disqualified", "取消成绩", "成绩撤销");
     private static final String FINISH = "(?:[0-9]{1,2}:[0-9]{2}:[0-9]{2}|[0-9]{1,2}小时[0-9]{1,2}分[0-9]{1,2}秒)";
@@ -96,6 +96,7 @@ final class OfficialMarathonEvidence {
             if (date.isEmpty()) return Optional.empty();
 
             var rows = new ArrayList<VerifiedRow>();
+            var otherFinishers = new ArrayList<PlacedRunner>();
             var withdrawals = new ArrayList<WithdrawnRow>();
             var prose = new ArrayList<ProseLine>();
             var headers = new String[6];
@@ -116,6 +117,7 @@ final class OfficialMarathonEvidence {
                                 && matchesEdition(scope.labels(), year, date.get())) {
                             var result = tableRows(block, scope, year, date.get());
                             rows.addAll(result.rows());
+                            otherFinishers.addAll(result.otherFinishers());
                             withdrawals.addAll(result.withdrawals());
                         }
                     }
@@ -129,7 +131,8 @@ final class OfficialMarathonEvidence {
             }
             if (rows.isEmpty() && withdrawals.isEmpty() && prose.isEmpty()) return Optional.empty();
             return Optional.of(new Page(date.get(), rows.stream().limit(MAX_TABLE_ROWS).toList(),
-                    withdrawals.stream().limit(MAX_TABLE_ROWS).toList(), List.copyOf(prose)));
+                    withdrawals.stream().limit(MAX_TABLE_ROWS).toList(), List.copyOf(prose),
+                    List.copyOf(otherFinishers)));
         } catch (IOException | IllegalArgumentException exception) {
             return Optional.empty();
         }
@@ -228,13 +231,14 @@ final class OfficialMarathonEvidence {
     private static TableResults tableRows(Element table, Scope scope, int year, LocalDate date) {
         Header columns = null;
         var verified = new ArrayList<VerifiedRow>();
+        var others = new ArrayList<PlacedRunner>();
         var withdrawals = new ArrayList<WithdrawnRow>();
         for (var row : table.select("tr").stream().limit(MAX_TABLE_ROWS + 1L).toList()) {
             if (row.closest("table") != table) continue;
             var cells = row.children().stream().filter(cell -> cell.normalName().matches("td|th")).toList();
             if (cells.stream().anyMatch(cell -> structuralSpan(cell, "colspan") || structuralSpan(cell, "rowspan"))) {
                 // An embedded heading can change the ranking scope of every following row.
-                return new TableResults(List.of(), List.of());
+                return new TableResults(List.of(), List.of(), List.of());
             }
             if (cells.isEmpty() || cells.size() > 24) continue;
             var values = cells.stream().map(Element::text).map(OfficialMarathonEvidence::clean).toList();
@@ -261,13 +265,30 @@ final class OfficialMarathonEvidence {
             if (!place.matches() || time == null) continue;
 
             String nationality = at(values, columns.nationality());
+            // World Athletics leaves the flag column heading empty. Require both the flag and its visible code.
+            if (columns.nationality() == -1) {
+                for (int index = 0; index < cells.size(); index++) {
+                    String code = values.get(index);
+                    if (code.matches("[A-Z]{3}") && cells.get(index).getElementsByClass("icon-flag-" + code).size() == 1) {
+                        nationality = code;
+                        break;
+                    }
+                }
+            }
             if (!NATIONALITY.matcher(nationality).matches()) nationality = null;
+            int position = Integer.parseInt(place.group(1));
+            if (position > 3) {
+                if (nationality != null && group.subCategory() == SubCategory.OVERALL) {
+                    others.add(new PlacedRunner(group, new OverallPlace(position, name, nationality, time)));
+                }
+                continue;
+            }
             String recordCell = at(values, columns.record());
             Boolean record = COURSE_RECORD.matcher(recordCell).find() || columns.explicitCourseRecord()
                     && Set.of("yes", "true", "cr", "是").contains(recordCell.toLowerCase(Locale.ROOT)) ? Boolean.TRUE : null;
-            verified.add(new VerifiedRow(group, new Rank(Integer.parseInt(place.group(1)), name, nationality, time, record)));
+            verified.add(new VerifiedRow(group, new Rank(position, name, nationality, time, record)));
         }
-        return new TableResults(verified, withdrawals);
+        return new TableResults(verified, withdrawals, others);
     }
 
     private static String adjacentFinalLabel(Element table) {
@@ -455,8 +476,10 @@ final class OfficialMarathonEvidence {
     record VerifiedRow(GroupKey group, Rank rank) {}
     record WithdrawnRow(GroupKey group, String athleteName) {}
     record ProseLine(int number, String text, VerifiedRow row) {}
-    record Page(LocalDate raceDate, List<VerifiedRow> tableRows, List<WithdrawnRow> withdrawals, List<ProseLine> prose) {}
-    private record TableResults(List<VerifiedRow> rows, List<WithdrawnRow> withdrawals) {}
+    record PlacedRunner(GroupKey group, OverallPlace place) {}
+    record Page(LocalDate raceDate, List<VerifiedRow> tableRows, List<WithdrawnRow> withdrawals, List<ProseLine> prose,
+                List<PlacedRunner> otherFinishers) {}
+    private record TableResults(List<VerifiedRow> rows, List<WithdrawnRow> withdrawals, List<PlacedRunner> otherFinishers) {}
     private record Scope(Distance distance, Category category, SubCategory subCategory,
                          boolean unsupportedSubgroup, List<String> labels) {}
 }

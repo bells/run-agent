@@ -107,11 +107,22 @@ final class MarathonAnswerText {
     }
 
     static String podium(PodiumResult result) {
+        return podium(result, null, null);
+    }
+
+    static String podium(PodiumResult result, RaceCountry country, String category) {
         var answer = new StringBuilder();
         if (result.selectedYear() != null) answer.append(result.selectedYear()).append(" 届 ");
         if (result.eventName() != null) answer.append(result.eventName()).append(" ");
+        if (country != null) {
+            if (result.podium() != null) answer.append(distanceName(result.podium().distance())).append(" · ");
+            answer.append(country.name()).append("籍");
+            if (category != null) answer.append("Women".equals(category) ? "女子" : "男子");
+            answer.append("选手成绩");
+            if (result.podium() == null) answer.append("，");
+        }
         if (result.podium() != null) {
-            appendPodium(answer, result);
+            appendPodium(answer, result, country);
         } else {
             // A result missing after the race day reads differently from one for a race not held yet, and a race
             // still ahead is best answered with its date, because the question may assume it already happened.
@@ -137,18 +148,29 @@ final class MarathonAnswerText {
         return date.getMonthValue() + " 月 " + date.getDayOfMonth() + " 日";
     }
 
-    private static void appendPodium(StringBuilder answer, PodiumResult result) {
+    private static void appendPodium(StringBuilder answer, PodiumResult result, RaceCountry country) {
         Podium podium = result.podium();
-        answer.append(distanceName(podium.distance())).append("官方领奖台（")
-                .append(podium.raceDate()).append("）");
+        if (country == null) answer.append(distanceName(podium.distance())).append("官方领奖台");
+        answer.append("（").append(podium.raceDate()).append("）");
+        boolean filtered = false;
         for (var group : podium.groups()) {
-            answer.append("\n").append(groupName(group.category(), group.subCategory()));
-            cite(answer, group.source());
+            boolean overall = country != null && group.subCategory() == SubCategory.OVERALL;
+            filtered |= overall;
+            answer.append("\n\n");
+            if (overall) answer.append(group.category() == Category.WOMEN ? "女子组" : "男子组");
+            else answer.append(groupName(group.category(), group.subCategory()));
+            if (country == null) cite(answer, group.source());
+            else answer.append(" · [").append(linkText(group.source().organization())).append("](")
+                    .append(linkTarget(group.source().url())).append(")");
             for (var rank : group.results()) {
-                answer.append("\n- 第 ").append(rank.rank()).append(" 名 ").append(rank.athleteName())
+                answer.append(overall ? "\n- 总榜第 " : "\n- 第 ").append(rank.rank()).append(" 名 ").append(rank.athleteName())
                         .append(" ").append(rank.finishTime());
-                if (rank.nationality() != null) answer.append(" · ").append(rank.nationality());
+                if (country == null && rank.nationality() != null) answer.append(" · ").append(rank.nationality());
                 if (Boolean.TRUE.equals(rank.isCourseRecord())) answer.append(" · 赛道纪录");
+            }
+            for (var row : group.otherFinishers()) {
+                answer.append("\n- 总榜第 ").append(row.rank()).append(" 名 ").append(row.athleteName())
+                        .append(" ").append(row.finishTime());
             }
             for (var withdrawal : group.withdrawals()) {
                 answer.append("\n- 官方已撤回 ").append(withdrawal.athleteName()).append(" 的该分榜成绩");
@@ -158,12 +180,13 @@ final class MarathonAnswerText {
         if (podium.highlights() != null && podium.groups().stream().allMatch(group -> group.withdrawals().isEmpty())) {
             answer.append("\n").append(podium.highlights());
         }
-        if (podium.groups().stream().allMatch(group -> group.results().isEmpty())) {
+        if (filtered) answer.append("\n\n按国籍从总榜筛选，每组最多列出 3 人。未核验独立分榜的名次。");
+        if (podium.groups().stream().allMatch(group -> group.results().isEmpty() && group.otherFinishers().isEmpty())) {
             answer.append("\n当前无有效领奖台成绩。");
         }
-        if (result.status() == Status.PARTIAL) answer.append("\n官方已核验结果只覆盖部分前三名。");
-        if (podium.groups().stream().noneMatch(group -> group.subCategory() == SubCategory.DOMESTIC)) {
-            answer.append("\n当前无可核验的中国籍分榜。");
+        if (!filtered && result.status() == Status.PARTIAL) answer.append("\n\n官方已核验结果只覆盖部分前三名。");
+        if (country == null && podium.groups().stream().noneMatch(group -> group.subCategory() == SubCategory.DOMESTIC)) {
+            answer.append("\n\n当前无可核验的中国籍分榜。");
         }
     }
 

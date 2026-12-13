@@ -62,8 +62,10 @@ public final class MarathonChat {
     private static final Pattern PODIUM_QUESTION = Pattern.compile("官方成绩|上届成绩|历届成绩|女子组成绩|男子组成绩"
             + "|(?:冠军|亚军|季军|前三).{0,5}(?:是谁|成绩|排名|是哪些)|(?:谁|哪位|哪些人).{0,8}(?:冠军|亚军|季军|前三)");
     private static final Pattern RACE_WIDE_RESULT = Pattern.compile("(?:的)?(?:全马|半马|全程|半程)?"
-            + "(?:女子|男子|中国籍|国内)?(?:组|榜)?(?:官方成绩|成绩|总榜|排名|领奖台|前三名?|冠军|亚军|季军)"
+            + "(?:女子|男子|中国籍|国内|选手|运动员|跑者|组|分榜|榜|的){0,5}(?:官方成绩|成绩|总榜|排名|领奖台|前三名?|冠军|亚军|季军)"
             + "(?:是谁|是谁的|是哪些人|有哪些|多少|呢|吗)?");
+    private static final Pattern COUNTRY_FOLLOW_UP = Pattern.compile(
+            "^(?:那(?:么)?|只看|再看)?(?:国内|中国籍|中国选手)(?:的|男子|女子|组|榜|选手|成绩|前三){0,5}(?:呢|如何|怎么样)?$");
     private static final Pattern REGISTRATION_OPEN_QUESTION = Pattern.compile(
             "开始|开启|开放|什么时候报名|几号报名|报名时间");
     private static final Pattern GUN_TIME_QUESTION = Pattern.compile("几点|起跑时间|开跑时间|发枪时间|发枪|鸣枪");
@@ -89,7 +91,6 @@ public final class MarathonChat {
     private static final Pattern EXPLICIT_CITY = Pattern.compile(
             "(?:^|在|查|看|想了解)([\\p{IsHan}]{2,8}(?:省|市|自治区|特别行政区))(?=.{0,16}(?:什么|哪些|赛事|比赛|马拉松))"
                     + "|在([\\p{IsHan}]{2,8}?)(?=附近|有(?:什么|哪些)|下个?月|这个月|\\d{1,2}\\s*月)");
-    private static final Pattern DOMESTIC = Pattern.compile("国内(?!外)|中国境内|中国大陆");
     private static final Pattern FEATURED = Pattern.compile("热门|重点|重量级|大满贯");
     private static final Pattern ATHLETE = Pattern.compile(
             "^(?:(?:请|帮我(?:查|看)(?:一下)?|查(?:询|一下)?|想知道|选手|运动员)\\s*)*"
@@ -187,12 +188,16 @@ public final class MarathonChat {
     }
 
     public Optional<Reply> query(String message, AdviceContext context, boolean owner) {
-        return query(message, context, owner, null, Optional::empty);
+        return query(message, context, owner, RaceCountry.location(message, List.of(), null));
+    }
+
+    public Optional<Reply> query(String message, AdviceContext context, boolean owner, RaceCountry country) {
+        return query(message, context, owner, country, null, Optional::empty);
     }
 
     public Optional<Reply> query(String message, AdviceContext context, boolean owner,
-                                 List<ChatHistory.Entry> history, String requestId) {
-        return query(message, context, owner, requestId, () -> athleteResults == null || updates == null ? Optional.empty()
+                                 List<ChatHistory.Entry> history, String requestId, RaceCountry country) {
+        return query(message, context, owner, country, requestId, () -> athleteResults == null || updates == null ? Optional.empty()
                 : athleteResults.resolve(message, history, LocalDate.now(clock.withZone(CHINA)), requestId)
                         .map(resolution -> resolution.query() == null ? Reply.facts(resolution.clarification(), NEEDS_DETAILS)
                                 : athleteResult(resolution.query(), owner, requestId)));
@@ -203,13 +208,43 @@ public final class MarathonChat {
      * intent, so no second model round trip is spent before the lookup validates the named runner.
      */
     public Optional<Reply> query(String message, AdviceContext context, boolean owner, List<ChatHistory.Entry> history,
-                                 String requestId, Optional<SiteChatIntentRouter.AthleteResultCandidate> candidate) {
-        return query(message, context, owner, requestId, () -> athleteResults == null || updates == null ? Optional.empty()
+                                 String requestId, Optional<SiteChatIntentRouter.AthleteResultCandidate> candidate,
+                                 RaceCountry country) {
+        return query(message, context, owner, country, requestId, () -> athleteResults == null || updates == null ? Optional.empty()
                 : candidate.map(extracted -> AthleteResultRouter.resolveCandidate(extracted, message, history,
                                 LocalDate.now(clock.withZone(CHINA))))
                         .orElseGet(() -> athleteResults.resolve(message, history, LocalDate.now(clock.withZone(CHINA)), requestId))
                         .map(resolution -> resolution.query() == null ? Reply.facts(resolution.clarification(), NEEDS_DETAILS)
                                 : athleteResult(resolution.query(), owner, requestId)));
+    }
+
+    public Optional<Reply> countryFollowUp(String message, List<ChatHistory.Entry> history, boolean owner, RaceCountry location) {
+        boolean narrow = COUNTRY_FOLLOW_UP.matcher(compact(message)).matches();
+        var answer = narrow ? null : RaceCountry.clarification(message);
+        if (!narrow && answer == null) return Optional.empty();
+        var recent = history.reversed().stream().filter(entry -> entry.role().equals("user"))
+                .limit(2).map(ChatHistory.Entry::content).toList();
+        if (recent.isEmpty()) return Optional.empty();
+        String previous = recent.getFirst();
+        if (answer != null && !RaceCountry.domestic(previous)) return Optional.empty();
+        String qualifier = message;
+        if (answer != null && recent.size() == 2 && COUNTRY_FOLLOW_UP.matcher(compact(previous)).matches()) {
+            qualifier = previous;
+            previous = recent.getLast();
+        }
+        if (answer != null && matches(CALENDAR_LIST, previous) && mentionedRaces(previous).isEmpty()) {
+            return query(previous, AdviceContext.NONE, owner, answer);
+        }
+        var names = mentionedRaces(previous);
+        if (names.size() != 1 || !raceWideResult(previous, names.getFirst())) return Optional.empty();
+        var country = narrow ? RaceCountry.explicit(message) : answer;
+        if (country == null) country = location;
+        if (country == null) return Optional.of(Reply.facts("你说的“国内”是指哪个国家或地区？", NEEDS_DETAILS));
+        String sex = category(qualifier) == null ? category(previous) : category(qualifier);
+        Integer edition = year(previous, LocalDate.now(clock.withZone(CHINA)));
+        var result = marathons.podium(names.getFirst(), edition, sex, distance(previous), owner || updates != null,
+                false, country);
+        return Optional.of(Reply.facts(MarathonAnswerText.podium(result, country, sex), outcome(result.status())));
     }
 
     public Optional<Reply> preparationFollowUp(String question, List<ChatHistory.Entry> history) {
@@ -235,7 +270,8 @@ public final class MarathonChat {
                 "按你提供的日期 " + race.date() + " 准备" + race.race() + "。", race.city()));
     }
 
-    private Optional<Reply> query(String message, AdviceContext context, boolean owner, String requestId, Supplier<Optional<Reply>> unresolved) {
+    private Optional<Reply> query(String message, AdviceContext context, boolean owner, RaceCountry location,
+                                  String requestId, Supplier<Optional<Reply>> unresolved) {
         String text = Normalizer.normalize(message, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
         if (subThree != null && matches(SUB_THREE, text) && matches(SUB_THREE_STATS, text)) {
             if (matches(SUB_THREE_UNSUPPORTED, text)) {
@@ -308,6 +344,11 @@ public final class MarathonChat {
                     : Optional.empty();
         }
 
+        RaceCountry country = RaceCountry.explicit(text);
+        if (country == null && RaceCountry.domestic(text) && (podium || list || schedule)) {
+            if (location == null) return Optional.of(Reply.facts("你说的“国内”是指哪个国家或地区？", NEEDS_DETAILS));
+            country = location;
+        }
         if (race != null && podium && !weather && !advice && !raceWideResult(text, race)) {
             var resolved = unresolved.get();
             if (resolved.isPresent()) return resolved;
@@ -318,9 +359,11 @@ public final class MarathonChat {
         // A visitor asking without a year means the newest finished edition. Its lookup may start too: the first
         // question after a race rarely names the year. The search budget and the failure cooldown still apply.
         boolean fillOfficialResults = podium && (owner || updates != null);
-        var podiumResult = race != null && podium
-                ? marathons.podium(race, year, category(text), distance, fillOfficialResults, owner && text.contains("刷新")) : null;
-        String podiumText = podiumResult == null ? "" : MarathonAnswerText.podium(podiumResult);
+        boolean refresh = owner && text.contains("刷新");
+        var podiumResult = race == null || !podium ? null : country == null
+                ? marathons.podium(race, year, category(text), distance, fillOfficialResults, refresh)
+                : marathons.podium(race, year, category(text), distance, fillOfficialResults, refresh, country);
+        String podiumText = podiumResult == null ? "" : MarathonAnswerText.podium(podiumResult, country, category(text));
         var podiumOutcome = podiumResult == null ? NOT_REQUESTED : outcome(podiumResult.status());
         if (!podiumText.isEmpty() && !(advice || weather || schedule)) {
             return Optional.of(Reply.facts(podiumText, podiumOutcome));
@@ -329,14 +372,16 @@ public final class MarathonChat {
         var providedDate = DATE.matcher(text);
         boolean hasDate = providedDate.find();
         String selectedMonth = race != null && hasDate ? null : month(text, today);
-        String locality = race == null ? locality(text, context) : null;
+        String locality = race == null ? locality(text, country == null ? context : AdviceContext.NONE) : null;
         boolean featured = race == null && matches(FEATURED, text);
-        CalendarResult calendar = marathons.calendar(locality, selectedMonth, distance, null, race, featured,
-                matches(DOMESTIC, text));
+        CalendarResult calendar = country == null
+                ? marathons.calendar(locality, selectedMonth, distance, null, race, featured, false)
+                : marathons.calendar(locality, selectedMonth, distance, null, race, featured, country);
         var entries = calendar.events().stream()
                 .filter(entry -> race == null || year == null || hasDate || podium || entry.event().year() == year)
                 .toList();
         String content = podiumText.isEmpty() ? "" : podiumText + "\n\n";
+        if (country != null && race == null) content += "查询范围为" + country.name() + "。\n\n";
         content += MarathonAnswerText.calendar(calendar, entries, distance, clock.instant());
         var calendarOutcome = outcome(calendar.status());
         var outcome = podiumResult == null
@@ -631,7 +676,7 @@ public final class MarathonChat {
 
     private boolean raceWideResult(String text, String race) {
         String question = compact(text).replaceFirst("^(?:请问|帮我查一下|帮我查|查一下|查询|查|谁是)?"
-                + "(?:今年|去年|本届|上届|" + YEAR_TEXT + "年?)?", "");
+                + "(?:昨天|上周末|上周|今年|去年|本届|上届|" + YEAR_TEXT + "年?)?", "");
         return marathons.series().stream().filter(series -> series.name().equals(race))
                 .flatMap(series -> Stream.concat(Stream.of(series.name()), series.aliases().stream()))
                 .map(MarathonChat::compact).filter(alias -> !alias.isEmpty() && question.startsWith(alias))

@@ -128,7 +128,7 @@ public class PrivateChatController {
             return trackRequest("chat", requestId, Mono.just(PrivateApiAccess.unauthorized(requestId)));
         }
         var response = body.flatMap(node -> {
-                    var request = PrivateChatRequest.from(node);
+                    var request = PrivateChatRequest.from(node, headers);
                     if (request == null || (!anonymous && !request.history().isEmpty())) return Mono.just(invalid(requestId));
                     if (ChatStream.requested(headers)) {
                         return Mono.just(ChatStream.response(requestId, stream -> trackRequest("chat-stream", requestId,
@@ -233,8 +233,12 @@ public class PrivateChatController {
         return error(400, requestId, "INVALID_REQUEST", "Enter a message of at most 4000 characters and valid optional context and history.");
     }
 
-    record PrivateChatRequest(String message, AdviceContext context, List<ChatHistory.Entry> history) {
-        static PrivateChatRequest from(JsonNode node) {
+    record PrivateChatRequest(String message, AdviceContext context, List<ChatHistory.Entry> history, String countryHint) {
+        PrivateChatRequest(String message, AdviceContext context, List<ChatHistory.Entry> history) {
+            this(message, context, history, null);
+        }
+
+        static PrivateChatRequest from(JsonNode node, HttpHeaders headers) {
             int fields = 1 + (node.has("context") ? 1 : 0) + (node.has("history") ? 1 : 0);
             if (!node.isObject() || node.size() != fields || !node.path("message").isString()) {
                 return null;
@@ -244,7 +248,11 @@ public class PrivateChatController {
                 return null;
             }
             try {
-                return new PrivateChatRequest(message, AdviceContext.parse(node.path("context")), ChatHistory.parse(node.path("history")));
+                var hints = headers.get("X-Vercel-IP-Country");
+                String hint = hints != null && hints.size() == 1 && hints.getFirst().matches("[A-Za-z]{2}")
+                        ? hints.getFirst() : null;
+                return new PrivateChatRequest(message, AdviceContext.parse(node.path("context")),
+                        ChatHistory.parse(node.path("history")), hint);
             } catch (IllegalArgumentException exception) {
                 return null;
             }

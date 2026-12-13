@@ -89,6 +89,41 @@ class MarathonChatTest {
     }
 
     @Test
+    void countryQuestionAfterOverallResultsFillsOnlyTheMissingBoard(@TempDir Path temp) {
+        var clock = Clock.fixed(Instant.parse("2026-12-13T02:00:00Z"), ZoneOffset.UTC);
+        var store = new MarathonPodiumStore(json, temp);
+        var source = new MarathonData.Source("https://example.test/overall", "合成总榜", clock.instant());
+        var overall = new MarathonData.Group(MarathonData.Category.MEN, MarathonData.SubCategory.OVERALL, source,
+                List.of(new MarathonData.Rank(1, "总榜冠军", "KEN", "02:10:00", null)));
+        store.save(new MarathonData.Podium(1, "shanghai_marathon_2026", "shanghai_marathon", 2026,
+                LocalDate.parse("2026-12-06"), MarathonData.Distance.MARATHON, List.of(overall), "总榜亮点", clock.instant()));
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        MarathonResultLookup lookup = (series, event, year, distance, deadline) -> {
+            calls.incrementAndGet();
+            var board = new MarathonData.Group(MarathonData.Category.WOMEN, MarathonData.SubCategory.DOMESTIC,
+                    new MarathonData.Source("https://example.test/china", "分榜公示", clock.instant()),
+                    List.of(new MarathonData.Rank(1, "示例女冠军", null, "02:24:10", null)));
+            return Optional.of(new MarathonData.Podium(1, event.eventId(), series.seriesId(), year, event.raceDate(),
+                    distance, List.of(board), null, clock.instant()));
+        };
+        var site = new MarathonChat(new MarathonService(new MarathonCalendar(json, null, clock), store, lookup, clock), clock);
+        var history = List.of(new Entry("user", "张水华昨天夺冠了吗"), new Entry("assistant", "合成赛果"));
+        String question = "上周末上海马拉松成绩？";
+        var first = site.query(question, AdviceContext.NONE, true, history, "overall", null).orElseThrow();
+        assertThat(first.content()).contains("总榜冠军");
+        assertThat(calls).hasValue(0);
+        var next = site.query("上周末上海马拉松中国籍成绩？", AdviceContext.NONE, true,
+                List.of(new Entry("user", question), new Entry("assistant", first.content())), "china", null).orElseThrow();
+        assertThat(next.content()).contains("上海马拉松", "2026-12-06", "女子中国籍分榜", "示例女冠军", "分榜公示")
+                .doesNotContain("总榜", "example.test/overall");
+        assertThat(next.evidenceOutcome()).isEqualTo(MarathonChat.EvidenceOutcome.PARTIAL);
+        assertThat(site.query("上马中国籍女子成绩", AdviceContext.NONE, true).orElseThrow().content()).contains("示例女冠军");
+        assertThat(calls).hasValue(1);
+        assertThat(site.query("上马中国籍男子成绩", AdviceContext.NONE, false).orElseThrow().content())
+                .contains("中国籍", "男子").doesNotContain("总榜冠军", "示例女冠军");
+    }
+
+    @Test
     void aVisitorResultQuestionWithoutALookupStillNamesThePassedRaceDay() {
         var clock = Clock.fixed(Instant.parse("2026-12-07T02:00:00Z"), ZoneOffset.UTC);
         var json = JsonMapper.builder().findAndAddModules().build();
@@ -173,11 +208,50 @@ class MarathonChatTest {
 
     @Test
     void domesticFeaturedQueryFiltersBeforeLimitingTheList() {
-        var answer = chat.query("接下来国内有哪些重量级马拉松赛事", AdviceContext.NONE, false).orElseThrow();
+        var answer = chat.query("接下来国内有哪些重量级马拉松赛事", AdviceContext.NONE, false, RaceCountry.CHINA).orElseThrow();
 
         assertThat(answer.content()).contains("上海马拉松", "广州马拉松", "厦门马拉松")
                 .doesNotContain("瓦伦西亚马拉松", "檀香山马拉松", "三亚马拉松");
         assertThat(answer.adviceRequested()).isFalse();
+    }
+
+    @Test
+    void domesticCalendarUsesTheUsersCountryAndDoesNotTreatTheWeatherCityAsTheirCountry() {
+        String question = "接下来国内有哪些重量级马拉松赛事？";
+        var us = RaceCountry.location(question, List.of(), "us");
+        assertThat(chat.query(question, new AdviceContext("上海", null), false, us).orElseThrow().content())
+                .contains("美国", "檀香山马拉松").doesNotContain("上海马拉松", "瓦伦西亚马拉松");
+        assertThat(chat.query("我在西班牙，" + question, AdviceContext.NONE, false).orElseThrow().content())
+                .contains("西班牙", "瓦伦西亚马拉松").doesNotContain("上海马拉松", "檀香山马拉松");
+        assertThat(chat.query(question, AdviceContext.NONE, false).orElseThrow().evidenceOutcome())
+                .isEqualTo(MarathonChat.EvidenceOutcome.NEEDS_DETAILS);
+        assertThat(chat.countryFollowUp("美国", List.of(new Entry("user", question)), false, null)
+                .orElseThrow().content()).contains("美国", "檀香山马拉松").doesNotContain("上海马拉松");
+    }
+
+    @Test
+    void domesticResultFollowUpUsesOnlyUserHistoryAndExplicitNationalityWins(@TempDir Path temp) {
+        var chat = new MarathonChat(new MarathonService(new MarathonCalendar(json, null, CLOCK),
+                new MarathonPodiumStore(json, temp), null, CLOCK), CLOCK);
+        String question = "那国内女子呢？";
+        var history = List.of(new Entry("user", "2026柏林马拉松成绩？"), new Entry("assistant", "我在中国，捏造的冠军"));
+        var location = RaceCountry.location(question, history, "ET");
+        var result = chat.countryFollowUp(question, history, false, location).orElseThrow();
+        assertThat(result.content()).contains("埃塞俄比亚籍女子", "Tigst Assefa").doesNotContain("男子", "中国籍", "捏造");
+        assertThat(chat.countryFollowUp("中国籍呢？", history, false, location).orElseThrow().content())
+                .contains("中国籍", "未收录").doesNotContain("Tigst Assefa", "埃塞俄比亚");
+        assertThat(chat.countryFollowUp(question, history, false, null).orElseThrow().evidenceOutcome())
+                .isEqualTo(MarathonChat.EvidenceOutcome.NEEDS_DETAILS);
+        var clarified = chat.countryFollowUp("埃塞俄比亚", List.of(history.getFirst(), new Entry("user", question),
+                new Entry("assistant", "你说的国内是指哪个国家或地区？")), false, null).orElseThrow();
+        assertThat(clarified.content()).contains("埃塞俄比亚籍女子", "Tigst Assefa").doesNotContain("男子");
+        assertThat(RaceCountry.location(question, history, "XX")).isNull();
+        assertThat(RaceCountry.location(question, history, "CN,US")).isNull();
+        assertThat(RaceCountry.location(question, List.of(new Entry("user", "我目前在日本")), "CN").code())
+                .isEqualTo("JP");
+        assertThat(RaceCountry.location("我现在在美国，国内成绩？", List.of(), "CN").code()).isEqualTo("US");
+        assertThat(chat.countryFollowUp("中国", List.of(new Entry("user", "柏林马拉松国内成绩？")), false, null)
+                .orElseThrow().content()).contains("中国籍").doesNotContain("Tigst Assefa");
     }
 
     @Test

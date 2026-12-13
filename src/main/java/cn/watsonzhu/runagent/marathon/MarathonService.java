@@ -76,6 +76,11 @@ public final class MarathonService {
         return calendar.query(city, month, distance, limit, raceName, featured, domesticOnly);
     }
 
+    CalendarResult calendar(String city, String month, String distance, Integer limit, String raceName,
+                            boolean featured, RaceCountry country) {
+        return calendar.query(city, month, distance, limit, raceName, featured, country);
+    }
+
     void refreshRecentPodiums() {
         if (lookup == null) {
             log.info("marathon_podium_backfill status=LOOKUP_UNAVAILABLE");
@@ -103,7 +108,7 @@ public final class MarathonService {
             if (Thread.currentThread().isInterrupted()) break;
             checked++;
             var event = target.event();
-            if (fill(seriesById.get(event.seriesId()), event, event.year(), target.key(), null, FillMode.COMPLETE,
+            if (fill(seriesById.get(event.seriesId()), event, event.year(), target.key(), PodiumSelection.ALL, FillMode.COMPLETE,
                     failed::incrementAndGet)
                     .isPresent()) available++;
         }
@@ -120,6 +125,11 @@ public final class MarathonService {
 
     public PodiumResult podium(String raceName, Integer year, String category, String distance, boolean allowFill,
                                boolean refresh) {
+        return podium(raceName, year, category, distance, allowFill, refresh, null);
+    }
+
+    PodiumResult podium(String raceName, Integer year, String category, String distance, boolean allowFill,
+                        boolean refresh, RaceCountry country) {
         if (raceName == null || raceName.isBlank() || raceName.length() > 120
                 || year != null && (year < 1900 || year > 2200)) return status(Status.INVALID, year, null);
         var candidates = MarathonCalendar.matchSeries(series(), raceName);
@@ -130,7 +140,7 @@ public final class MarathonService {
         }
         var series = candidates.getFirst();
         try {
-            return resolvePodium(series, year, category, distance, allowFill && lookup != null, refresh);
+            return resolvePodium(series, year, category, distance, allowFill && lookup != null, refresh, country);
         } catch (IllegalArgumentException exception) {
             return status(Status.INVALID, year, series.name());
         } catch (MarathonPodiumStore.Unavailable exception) {
@@ -139,9 +149,10 @@ public final class MarathonService {
     }
 
     private PodiumResult resolvePodium(Series series, Integer year, String category, String requestedDistance,
-                                       boolean allowFill, boolean refresh) {
-        Category selected = category == null || category.isBlank() || "all".equalsIgnoreCase(category.strip())
+                                       boolean allowFill, boolean refresh, RaceCountry country) {
+        Category sex = category == null || category.isBlank() || "all".equalsIgnoreCase(category.strip())
                 ? null : Category.valueOf(category.strip().toUpperCase(Locale.ROOT));
+        var selected = new PodiumSelection(sex, country);
         var events = calendar.current().events().stream()
                 .filter(event -> event.seriesId().equals(series.seriesId())).toList();
         var supported = events.stream().flatMap(event -> event.distances().stream()).distinct().toList();
@@ -156,7 +167,7 @@ public final class MarathonService {
         return newest(series, eligible, distance, selected, allowFill, refresh);
     }
 
-    private PodiumResult newest(Series series, List<Event> events, Distance distance, Category category,
+    private PodiumResult newest(Series series, List<Event> events, Distance distance, PodiumSelection selection,
                                 boolean allowFill, boolean refresh) {
         var verifiedCache = store.all().stream().filter(podium -> podium.seriesId().equals(series.seriesId())
                 && podium.distance() == distance)
@@ -176,8 +187,8 @@ public final class MarathonService {
         var newestUnverified = newerUnverified(events, distance, confirmedDate);
         if (allowFill && newestUnverified.isPresent()) {
             var event = newestUnverified.get();
-            var result = readEdition(series, event, event.year(), distance, category, true, refresh);
-            if (result.podium() != null || confirmedYear == null) return result;
+            var result = readEdition(series, event, event.year(), distance, selection, true, refresh);
+            if (result.podium() != null || confirmedYear == null || selection.country() != null) return result;
         }
         if (confirmedYear == null) {
             if (newestUnverified.isPresent()) {
@@ -193,7 +204,7 @@ public final class MarathonService {
             if (upcoming.isPresent()) return status(Status.NOT_STARTED, upcoming.get().year(), series.name(), upcoming.get().raceDate());
             return status(Status.NO_MATCH, null, series.name());
         }
-        var result = readEdition(series, edition(events, confirmedYear), confirmedYear, distance, category,
+        var result = readEdition(series, edition(events, confirmedYear), confirmedYear, distance, selection,
                 allowFill && newestUnverified.isEmpty(), refresh);
         return new PodiumResult(result.status(), result.podium(), result.selectedYear(), result.candidates(),
                 result.eventName(), newestUnverified.map(Event::year).orElse(null), result.raceDate());
@@ -206,7 +217,7 @@ public final class MarathonService {
                 .max(Comparator.comparing(Event::raceDate));
     }
 
-    private PodiumResult readEdition(Series series, Event event, int year, Distance distance, Category category,
+    private PodiumResult readEdition(Series series, Event event, int year, Distance distance, PodiumSelection selection,
                                      boolean allowFill, boolean refresh) {
         if (event != null && !canQuery(event, distance)) {
             var state = event.status() == EventStatus.CANCELLED || event.status() == EventStatus.POSTPONED
@@ -216,21 +227,20 @@ public final class MarathonService {
         if (event == null && year > today().getYear()) return status(Status.NOT_STARTED, year, series.name());
         var key = new MarathonPodiumStore.Key(series.seriesId() + "_" + year, distance);
         var cached = readCache(key, event, allowFill).orElse(null);
-        boolean hit = hasGroup(cached, category);
-        if ((hit || hasWithdrawal(cached, category)) && (!allowFill || !refresh)) {
+        if (!selection.groups(cached).isEmpty() && (!allowFill || !refresh)) {
             log.debug("marathon_podium_lookup status=CACHE_HIT");
-            return project(cached, category, series.name());
+            return project(cached, selection, series.name());
         }
         if (!allowFill) return status(cached == null && event != null && event.status() == EventStatus.COMPLETED
                 ? Status.PENDING : Status.NOT_CACHED, year, series.name(), passedRaceDay(event, distance));
 
-        var loaded = fill(series, event, year, key, category, refresh ? FillMode.REFRESH : FillMode.ON_MISS, () -> {})
+        var loaded = fill(series, event, year, key, selection, refresh ? FillMode.REFRESH : FillMode.ON_MISS, () -> {})
                 .orElse(cached);
-        return hasGroup(loaded, category) || hasWithdrawal(loaded, category) ? project(loaded, category, series.name())
+        return !selection.groups(loaded).isEmpty() ? project(loaded, selection, series.name())
                 : status(Status.UNAVAILABLE, year, series.name(), passedRaceDay(event, distance));
     }
 
-    private Optional<Podium> fill(Series series, Event event, int year, MarathonPodiumStore.Key key, Category category,
+    private Optional<Podium> fill(Series series, Event event, int year, MarathonPodiumStore.Key key, PodiumSelection selection,
                                   FillMode mode, Runnable onFailure) {
         long deadline = System.nanoTime() + (lookup.hasImageNotice(event, key.distance())
                 ? IMAGE_LOOKUP_BUDGET : LOOKUP_BUDGET);
@@ -238,7 +248,7 @@ public final class MarathonService {
         var existing = inFlight.putIfAbsent(key, mine);
         if (existing != null) return await(existing, deadline);
         try {
-            var loaded = attemptFill(series, event, year, key, category, mode, deadline, onFailure);
+            var loaded = attemptFill(series, event, year, key, selection, mode, deadline, onFailure);
             mine.complete(loaded);
             return loaded;
         } finally {
@@ -248,10 +258,10 @@ public final class MarathonService {
     }
 
     private Optional<Podium> attemptFill(Series series, Event event, int year, MarathonPodiumStore.Key key,
-                                         Category category, FillMode mode, long deadline, Runnable onFailure) {
+                                         PodiumSelection selection, FillMode mode, long deadline, Runnable onFailure) {
         var previous = readCache(key, event, true).orElse(null);
         boolean cacheSatisfiesQuery = switch (mode) {
-            case ON_MISS -> hasGroup(previous, category);
+            case ON_MISS -> !selection.groups(previous).isEmpty();
             case COMPLETE -> completeForBackfill(previous, event, key.distance());
             case REFRESH -> false;
         };
@@ -260,12 +270,16 @@ public final class MarathonService {
         long started = System.nanoTime();
         try {
             if (!admit(key, mode == FillMode.REFRESH)) return Optional.empty();
-            var result = lookup.lookup(series, event, year, key.distance(), deadline);
+            String cachedSource = previous == null || selection.country() == null ? null : previous.groups().stream()
+                    .filter(group -> group.subCategory() == SubCategory.OVERALL)
+                    .filter(group -> selection.category() == null || group.category() == selection.category())
+                    .map(group -> group.source().url()).findFirst().orElse(null);
+            var result = lookup.lookup(series, event, year, key.distance(), deadline, selection.country(), cachedSource);
             if (result.isPresent() && consistent(result.get(), key, series, event, year)
                     && System.nanoTime() < deadline && !Thread.currentThread().isInterrupted()) {
                 var verified = merge(previous, result.get());
                 store.save(verified);
-                if (!hasGroup(verified, category)) failed(key);
+                if (selection.groups(verified).isEmpty()) failed(key);
                 log.info("marathon_podium_lookup status=VERIFIED elapsedMs={}", elapsedMillis(started));
                 return Optional.of(verified);
             }
@@ -333,8 +347,11 @@ public final class MarathonService {
                         && rank.finishTime().equals(existing.finishTime())));
         boolean replace = update.source().url().equals(previous.source().url()) && conflicting
                 || !conflicting && revised.size() >= retained.size();
-        return new Group(update.category(), update.subCategory(), replace ? update.source() : previous.source(),
-                replace ? revised : retained, withdrawals.values().stream().skip(Math.max(0, withdrawals.size() - 24)).toList());
+        var chosen = replace ? update : previous;
+        var others = chosen.otherFinishers().stream()
+                .filter(row -> !withdrawals.containsKey(normalized(row.athleteName()))).toList();
+        return new Group(update.category(), update.subCategory(), chosen.source(), replace ? revised : retained,
+                withdrawals.values().stream().skip(Math.max(0, withdrawals.size() - 24)).toList(), others);
     }
 
     private synchronized boolean admit(MarathonPodiumStore.Key key, boolean refresh) {
@@ -410,38 +427,19 @@ public final class MarathonService {
                 .replaceAll("[\\p{Z}\\p{P}\\s]+", "");
     }
 
-    private static boolean hasGroup(Podium podium, Category category) {
-        return podium != null && podium.groups().stream()
-                .anyMatch(group -> (category == null || category == group.category()) && !group.results().isEmpty());
-    }
-
-    private static boolean hasWithdrawal(Podium podium, Category category) {
-        return podium != null && podium.groups().stream()
-                .anyMatch(group -> (category == null || category == group.category()) && !group.withdrawals().isEmpty());
-    }
-
-    private static boolean completeOverall(Podium podium, Category category) {
-        return podium != null && podium.groups().stream()
-                .filter(group -> (category == null || category == group.category())
-                        && group.subCategory() == SubCategory.OVERALL
-                        && group.results().stream().map(Rank::rank).distinct().count() == 3)
-                .count() == (category == null ? 2 : 1);
-    }
-
     private boolean completeForBackfill(Podium podium, Event event, Distance distance) {
-        return completeOverall(podium, null) && (!lookup.hasImageNotice(event, distance) || podium.groups().stream()
+        return podium != null && PodiumSelection.ALL.complete(podium.groups()) && (!lookup.hasImageNotice(event, distance) || podium.groups().stream()
                 .filter(group -> group.subCategory() == SubCategory.DOMESTIC
                         && group.results().stream().map(Rank::rank).distinct().count() == 3)
                 .count() == 2);
     }
 
-    private static PodiumResult project(Podium source, Category category, String name) {
-        var groups = source.groups().stream()
-                .filter(group -> category == null || category == group.category()).toList();
-        Status state = groups.stream().allMatch(group -> group.results().isEmpty()) ? Status.PENDING
-                : completeOverall(source, category) ? Status.READY : Status.PARTIAL;
+    private static PodiumResult project(Podium source, PodiumSelection selection, String name) {
+        var groups = selection.groups(source);
+        Status state = groups.stream().allMatch(group -> group.results().isEmpty() && group.otherFinishers().isEmpty())
+                ? Status.PENDING : selection.complete(groups) ? Status.READY : Status.PARTIAL;
         var podium = new Podium(source.schemaVersion(), source.eventId(), source.seriesId(), source.year(),
-                source.raceDate(), source.distance(), groups, category == null ? source.highlights() : null,
+                source.raceDate(), source.distance(), groups, selection.equals(PodiumSelection.ALL) ? source.highlights() : null,
                 source.updatedAt());
         return new PodiumResult(state, podium, source.year(), List.of(), name);
     }

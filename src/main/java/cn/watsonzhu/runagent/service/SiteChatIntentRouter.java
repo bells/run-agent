@@ -113,7 +113,8 @@ public class SiteChatIntentRouter {
     private Decision classify(String message, String context) {
         if (!permits.tryAcquire()) return null;
         try {
-            var options = OpenAiChatOptions.builder().maxTokens(480);
+            // Wide enough for the intent plus the athlete-result object, still far below a long answer.
+            var options = OpenAiChatOptions.builder().maxTokens(640);
             if (disableThinking) options.extraBody(Map.of("thinking", Map.of("type", "disabled")));
             var response = client.prompt().system(prompts.siteChatRoutingPrompt() + "\n" + FORMAT.getFormat())
                     .user("Previous user questions:\n" + context + "\n\nCurrent question:\n" + message)
@@ -122,7 +123,7 @@ public class SiteChatIntentRouter {
             if (response == null || response.getResult() == null) return null;
             var output = response.getResult().getOutput();
             String text = output.getText();
-            return output.hasToolCalls() || text == null || text.isBlank() || text.length() > 3000 ? null : FORMAT.convert(text);
+            return output.hasToolCalls() || text == null || text.isBlank() || text.length() > 4000 ? null : FORMAT.convert(text);
         } finally {
             permits.release();
         }
@@ -140,7 +141,8 @@ public class SiteChatIntentRouter {
                 && activity.endDate() == null && activity.distanceType() == null;
         boolean otherIntent = decision.intent() != Intent.OWNER_ACTIVITY;
         if (!(otherIntent ? activity != null || decision.trainingAdvice() : empty)) return decision;
-        return new Decision(decision.intent(), null, false, decision.forecast(), decision.publicRaceNeed());
+        return new Decision(decision.intent(), null, false, decision.forecast(), decision.publicRaceNeed(),
+                decision.athleteResult());
     }
 
     /**
@@ -154,7 +156,8 @@ public class SiteChatIntentRouter {
         Intent intent = decision.intent();
         if (need == null || intent != Intent.RACE_AND_ATHLETE_INFO && intent != Intent.PERSONAL_TRAINING_DECISION
                 || intent == need.intent()) return decision;
-        return new Decision(need.intent(), decision.activity(), decision.trainingAdvice(), decision.forecast(), need);
+        return new Decision(need.intent(), decision.activity(), decision.trainingAdvice(), decision.forecast(), need,
+                decision.athleteResult());
     }
 
     private static boolean valid(Decision decision, String message, List<String> previous) {
@@ -190,7 +193,8 @@ public class SiteChatIntentRouter {
         if (!location) return decision;
         var locationQuery = new Activity(activity.subject(), Metric.LOCATION, activity.period(), activity.periodText(),
                 activity.days(), activity.startDate(), activity.endDate(), null);
-        return new Decision(decision.intent(), locationQuery, decision.trainingAdvice(), decision.forecast(), null);
+        return new Decision(decision.intent(), locationQuery, decision.trainingAdvice(), decision.forecast(), null,
+                decision.athleteResult());
     }
 
     private static String previousSubject(List<String> previous) {
@@ -314,6 +318,16 @@ public class SiteChatIntentRouter {
         Intent intent() { return intent; }
     }
 
+    /** What a question about a public runner's past race asks for. */
+    public enum ResultField { RANK, FINISH_TIME, GUN_TIME, NET_TIME, SUMMARY }
+
+    /**
+     * A public-athlete-result question the classifier spotted beside the site intent. The fields mirror the
+     * athlete-result router's extraction, and the router validates them before anything is searched.
+     */
+    public record AthleteResultCandidate(String athlete, String race, String dateText, String from, String to,
+                                         String projectText, ResultField field) {}
+
     public record Decision(Intent intent, Activity activity, boolean trainingAdvice, boolean forecast,
-                           PublicRaceNeed publicRaceNeed) {}
+                           PublicRaceNeed publicRaceNeed, AthleteResultCandidate athleteResult) {}
 }

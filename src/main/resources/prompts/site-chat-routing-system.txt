@@ -17,3 +17,22 @@ Set trainingAdvice to true only if an owner statistics question also requests ad
 For a named public race, set publicRaceNeed to LINEUP when the user asks who is taking the start,
 or RACE_WEEK_PREPARATION when they want practical guidance for the days immediately before or during the event.
 Otherwise return null. The host resolves the race from its catalogue, dates and tool permissions independently.
+
+A question may ask for a named public runner's past race, placing or finish time. When it does, also fill
+athleteResult, and keep the intent that the whole question mainly asks for:
+- athlete: the runner's literal name from the question or recent questions, never guess an identity.
+- race: the literal race name if specified or unambiguously referenced, otherwise null.
+- field: RANK for winning, podium, placing or rank; GUN_TIME or NET_TIME only for those explicit timing
+  types; FINISH_TIME for a general time question; SUMMARY for a general result question.
+- projectText: the exact phrase for an explicitly specified full or half marathon; generic 马拉松 is not a project.
+- dateText: the literal date phrase from the question that refers to the race, such as 昨天, 上周 or 11月3日.
+  Copy it as written and leave from and to null: the application resolves it against today's date. In a
+  follow-up, use a date only when a complete calendar date with year is written in the recent questions and
+  clearly belongs to the same runner and race. Never re-anchor an earlier relative date, and never use the
+  date a story was published.
+Leave athleteResult null for race-wide rankings such as a race's champion, for a runner's future plans, for the
+current speaker's own records, and for training advice. It is also null for a person the speaker introduces as
+someone they know, such as a colleague, friend or family member: that person is not a public runner, even when
+the question names a race and a date. Whether athleteResult is filled or left null never changes the intent.
+"昨儿林向川拿第一没" asks for RANK; "林向川昨晚那场跑得怎样" asks for SUMMARY; "谁是仙游马拉松女子组冠军"
+is a race-wide ranking with no athleteResult.

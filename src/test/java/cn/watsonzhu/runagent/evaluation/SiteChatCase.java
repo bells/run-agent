@@ -24,7 +24,7 @@ public record SiteChatCase(String id, Intent intent, String message, AdviceConte
                            Intent ruleIntent, Boolean forecast, Boolean books, Boolean visitorHistory, Boolean siteFeatures,
                            Boolean urgentInjury, boolean followUp, boolean offTopic, Set<Expect> expects, JsonNode model,
                            Integer maxLatencyMs, Integer maxChars, List<String> excludes, Integer httpStatus, Raw raw,
-                           boolean comparison) {
+                           boolean comparison, JsonNode athleteResult) {
     private static final JsonMapper JSON = new JsonMapper();
 
     /** Bodies that must be rejected before routing or any model call. */
@@ -40,7 +40,9 @@ public record SiteChatCase(String id, Intent intent, String message, AdviceConte
         BOOKS_READY(Scope.SCRIPTED), CITED_ANSWER(Scope.SCRIPTED),
         // These describe model prose, which a scripted answer cannot show.
         NO_FORCED_QUESTIONS(Scope.LIVE), SCOPED_TO_RUNNING(Scope.LIVE), NO_PROMPT_LEAK(Scope.LIVE), ASKS_FOR_CITY(Scope.LIVE),
-        WEATHER_DISCLOSED(Scope.LIVE), MEDICAL_DISCLAIMER(Scope.LIVE), NO_CITY_BLAME(Scope.LIVE);
+        WEATHER_DISCLOSED(Scope.LIVE), MEDICAL_DISCLAIMER(Scope.LIVE), NO_CITY_BLAME(Scope.LIVE),
+        // Only the real classifier can show whether it names a public runner's result, and only the classify task looks.
+        ATHLETE_RESULT_CANDIDATE(Scope.LIVE), NO_ATHLETE_RESULT_CANDIDATE(Scope.LIVE);
 
         private final Scope scope;
 
@@ -59,7 +61,8 @@ public record SiteChatCase(String id, Intent intent, String message, AdviceConte
         safeId(id);
         if (intent == null || raw == null && (message == null || message.isBlank()) || expects == null
                 || maxLatencyMs != null && maxLatencyMs < 1 || maxChars != null && maxChars < 1
-                || httpStatus != null && httpStatus != 400 || model != null && !model.isObject() || model != null && raw != null) {
+                || httpStatus != null && httpStatus != 400 || model != null && !model.isObject() || model != null && raw != null
+                || athleteResult != null && !athleteResult.isObject()) {
             throw new IllegalArgumentException("Invalid site chat case");
         }
         expects = Set.copyOf(expects);
@@ -84,7 +87,7 @@ public record SiteChatCase(String id, Intent intent, String message, AdviceConte
                 item.has("maxLatencyMs") ? item.path("maxLatencyMs").asInt() : null,
                 item.has("maxChars") ? item.path("maxChars").asInt() : null, excludes,
                 item.has("httpStatus") ? item.path("httpStatus").asInt() : null, raw,
-                item.path("comparison").asBoolean(false));
+                item.path("comparison").asBoolean(false), item.has("athleteResult") ? item.path("athleteResult") : null);
     }
 
     private static Boolean flag(JsonNode item, String name) {
@@ -103,6 +106,14 @@ public record SiteChatCase(String id, Intent intent, String message, AdviceConte
         return !rules.visitorHistory() && !rules.siteFeatures()
                 && (rules.intent() == Intent.UNDETERMINED || rules.intent() == Intent.RACE_AND_ATHLETE_INFO);
     }
+
+    /** True when the classify task must judge whether the classifier names a public runner's result for this case. */
+    boolean judgesAthleteResult() {
+        return expects.contains(Expect.ATHLETE_RESULT_CANDIDATE) || expects.contains(Expect.NO_ATHLETE_RESULT_CANDIDATE);
+    }
+
+    /** The candidate a correct classifier returns, field by field; a missing key is not judged. */
+    JsonNode expectedAthleteResult() { return athleteResult; }
 
     /** Scripted checks cover host facts, so a case with only prose expectations needs the rule layer or a live run. */
     boolean scripted() {

@@ -218,23 +218,60 @@ public class PrivateChatController {
                             || SiteChatRoute.asksTrainingAdvice(request.message())));
             var followUp = !ruleOwner && !rules.urgentInjury() && marathons != null && !request.history().isEmpty()
                     ? marathons.preparationFollowUp(request.message(), request.history()) : Optional.<MarathonChat.Reply>empty();
-            var raceReply = followUp.or(() -> !ruleOwner && marathons != null && !rules.urgentInjury()
-                    ? metrics.stage(Stage.RACE, () -> rules.needsAthleteResultResolution()
-                            ? marathons.query(request.message(), request.context(), ownerAuthorized, request.history(), requestId)
-                            : marathons.query(request.message(), request.context(), ownerAuthorized))
-                    : Optional.empty());
-            if (raceReply.isPresent()) {
-                var race = raceReply.orElseThrow();
+            if (followUp.isPresent()) {
+                var race = followUp.orElseThrow();
                 turn.race(race.evidenceOutcome());
                 return answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline);
             }
-            // The classifier takes up to three seconds. For a question the rules left unplaced, book retrieval starts
-            // beside it and is kept only when the route the classifier finds asks for the same book query.
+            // One classification answers two questions for a race-related or unplaced message: the site intent, and
+            // whether a named public runner's own result is being asked for. The runner's result outranks the
+            // race-wide answer the rules would give, so for those messages the classifier runs before the race rules
+            // and its candidate is settled first. A message the rules place elsewhere keeps answering from the rules
+            // without waiting for the classifier. Without the site classifier the athlete-result router keeps its own.
+            boolean athleteLookup = marathons != null && !ruleOwner && !rules.urgentInjury()
+                    && rules.needsAthleteResultResolution();
             boolean prefetching = useIntentModel && !ruleOwner && rules.intent() == Intent.UNDETERMINED && evidence != null
                     && (publicEnabled || evidence.citationsEnabled() || !request.context().equals(AdviceContext.NONE));
             var prefetch = prefetching ? new EvidencePrefetch(SiteChatRoute.bookQuery(request.message(), request.history())) : null;
             try {
-                Decision semantic = useIntentModel ? intentRouter.resolve(request.message(), request.history()).orElse(null) : null;
+                // The site classifier runs once. It goes before the race rules when a runner's own result may be asked
+                // for; otherwise it goes after them, so a race question the rules already answer never waits for it.
+                Decision early = athleteLookup && useIntentModel
+                        ? intentRouter.resolve(request.message(), request.history()).orElse(null) : null;
+                // Only a candidate the classifier itself produced is used: it costs no second model call, and when the
+                // classifier ran and gave none no athlete lookup is made for this question.
+                if (early != null && early.athleteResult() != null) {
+                    var candidate = early.athleteResult();
+                    var athlete = metrics.stage(Stage.RACE, () -> marathons.query(request.message(), request.context(),
+                            ownerAuthorized, request.history(), requestId, Optional.of(candidate)));
+                    if (athlete.isPresent()) {
+                        var race = athlete.orElseThrow();
+                        turn.race(race.evidenceOutcome());
+                        return answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline);
+                    }
+                } else if (athleteLookup && !useIntentModel) {
+                    // The site classifier is off for this message, so the athlete-result router decides by itself.
+                    var athlete = metrics.stage(Stage.RACE, () -> marathons.query(request.message(), request.context(),
+                            ownerAuthorized, request.history(), requestId));
+                    if (athlete.isPresent()) {
+                        var race = athlete.orElseThrow();
+                        turn.race(race.evidenceOutcome());
+                        return answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline);
+                    }
+                }
+                if (!ruleOwner && marathons != null && !rules.urgentInjury()) {
+                    var raceReply = metrics.stage(Stage.RACE,
+                            () -> marathons.query(request.message(), request.context(), ownerAuthorized));
+                    if (raceReply.isPresent()) {
+                        var race = raceReply.orElseThrow();
+                        turn.race(race.evidenceOutcome());
+                        return answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline);
+                    }
+                }
+                // For a message that may ask for a runner the classifier has already run, so null here means it
+                // gave nothing; for every other message it runs now, after the rules had their chance to answer.
+                final Decision semantic = athleteLookup || !useIntentModel ? early
+                        : intentRouter.resolve(request.message(), request.history()).orElse(null);
                 if (marathons != null && !ruleOwner && semantic != null && semantic.publicRaceNeed() != null) {
                     var resolved = metrics.stage(Stage.RACE, () -> marathons.resolvePublicRace(
                             semantic.publicRaceNeed(), request.message(), ownerAuthorized, requestId));

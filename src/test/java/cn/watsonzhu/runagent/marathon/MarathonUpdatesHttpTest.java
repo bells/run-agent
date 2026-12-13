@@ -306,6 +306,35 @@ class MarathonUpdatesHttpTest {
     }
 
     @Test
+    void theStandaloneClassifierKeepsARunnersResultAheadOfTheRaceWidePodium() {
+        // No site classifier is wired here, so the athlete-result router decides on its own. It runs ahead of the
+        // race rules, so the runner's own result wins over the race-wide podium the rules would answer with.
+        var searched = new AtomicReference<Query>();
+        var updates = new MarathonUpdates(CLOCK, 12, 24, query -> {
+            searched.set(query);
+            var day = query.from();
+            String quote = "11月27日，青溪马拉松，林晓以2:48:10获得女子组第六名。";
+            return new Lookup(List.of(new Source("2026青溪马拉松", URI.create("https://sport.example/runner"), day, quote)),
+                    List.of(new Finding(0, Fact.RANK, "6", "青溪马拉松", day, quote)));
+        });
+        ChatModel router = prompt -> completion("""
+                {"intent":"ATHLETE_RESULT","athlete":"林晓","race":"青溪马拉松","dateText":"上周","from":"2026-11-23",
+                 "to":"2026-11-29","projectText":"女子","field":"FINISH_TIME"}
+                """);
+        // The race rules read the calendar and the podiums. Nothing there may be read for this question.
+        when(calendar.calendar(any(), any(), any(), any(), anyString(), anyBoolean(), anyBoolean()))
+                .thenAnswer(call -> { throw new AssertionError("the race-wide rules must not answer a runner's result"); });
+        when(calendar.podium(anyString(), any(), any(), any(), anyBoolean(), anyBoolean()))
+                .thenAnswer(call -> { throw new AssertionError("the race-wide rules must not answer a runner's result"); });
+
+        post(updates, CLOCK, Map.of("message", "上周青溪马拉松林晓的女子成绩？"), router).expectStatus().isOk().expectBody()
+                .jsonPath("$.content").value((String reply) -> assertThat(reply).contains("林晓").doesNotContain("总榜"));
+
+        assertThat(searched.get().subject()).isEqualTo("林晓");
+        assertThat(searched.get().kind()).isEqualTo(Kind.ATHLETE_RESULT);
+    }
+
+    @Test
     void retainsTrainingFlowWhenTheClassifierDeclinesOrIsUnavailable() {
         var updates = new MarathonUpdates(CLOCK, 12, 24, query -> {
             throw new AssertionError("general training must not trigger a race search");

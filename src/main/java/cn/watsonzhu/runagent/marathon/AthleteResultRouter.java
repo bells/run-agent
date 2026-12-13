@@ -18,6 +18,7 @@ import cn.watsonzhu.runagent.conversation.ChatHistory;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics.Stage;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
+import cn.watsonzhu.runagent.service.SiteChatIntentRouter;
 import io.micrometer.observation.ObservationRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,8 +68,7 @@ final class AthleteResultRouter {
 
     Optional<Resolution> resolve(String message, List<ChatHistory.Entry> history, LocalDate today, String requestId) {
         if (PRIVATE_SUBJECT.matcher(message).find()) return Optional.empty();
-        var recent = STANDALONE_DATE.matcher(message).find() && !FOLLOW_UP.matcher(message).find()
-                ? List.<ChatHistory.Entry>of() : history.subList(Math.max(0, history.size() - 4), history.size());
+        var recent = recentDialogue(message, history);
         long started = System.nanoTime();
         try {
             var result = metrics.stage(Stage.INTENT_MODEL, () -> Mono.fromCallable(() -> classify(message, recent, today))
@@ -196,6 +196,89 @@ final class AthleteResultRouter {
 
     private static boolean contains(String text, String value) {
         return MarathonUpdates.normalize(text).toLowerCase(Locale.ROOT).contains(value.toLowerCase(Locale.ROOT));
+    }
+
+    private static List<ChatHistory.Entry> recentDialogue(String message, List<ChatHistory.Entry> history) {
+        return STANDALONE_DATE.matcher(message).find() && !FOLLOW_UP.matcher(message).find()
+                ? List.<ChatHistory.Entry>of() : history.subList(Math.max(0, history.size() - 4), history.size());
+    }
+
+    /**
+     * Validates a candidate the site intent classifier produced in the same call as the site intent. The classifier
+     * may fill the object on any kind of question, so anything here that the question itself does not support is
+     * dropped silently and the question takes its normal route: a runner, race or date the classifier read out of
+     * an earlier turn must not turn a fresh question into a lookup. Only a runner the question names, whose date or
+     * result field is genuinely missing, is asked about. A follow-up may take those details from the dialogue.
+     */
+    static Optional<Resolution> resolveCandidate(SiteChatIntentRouter.AthleteResultCandidate candidate, String message,
+                                                 List<ChatHistory.Entry> history, LocalDate today) {
+        if (candidate == null || PRIVATE_SUBJECT.matcher(message).find()) return Optional.empty();
+        try {
+            boolean followUp = FOLLOW_UP.matcher(message).find();
+            String athlete = MarathonUpdates.normalize(candidate.athlete());
+            if (!ATHLETE_NAME.matcher(athlete).matches() || !grounded(athlete, message, history, followUp)) {
+                return Optional.empty();
+            }
+            String race = MarathonUpdates.normalize(candidate.race());
+            if (!race.isEmpty() && (!RACE_NAME.matcher(race).matches() || !grounded(race, message, history, followUp))) {
+                return Optional.empty();
+            }
+            Dates dates = candidateDates(candidate, message, history, today, followUp);
+            if (dates == MISSING) return Optional.empty();
+            if (dates == null) return Optional.of(Resolution.ask("你想查哪天的比赛？请补充比赛日期或一个月内的日期范围。"));
+            if (candidate.field() == null) return Optional.of(Resolution.ask("你想查名次还是完赛时间？"));
+            String projectText = MarathonUpdates.normalize(candidate.projectText());
+            // A project narrows a result, so it is honoured only when the question states it.
+            String project = projectText.isEmpty() || !grounded(projectText, message, List.of(), false)
+                    ? null : MarathonChat.project(projectText);
+            return Optional.of(new Resolution(new Request(athlete, dates.from(), dates.to(),
+                    race.isEmpty() ? null : race, project, Field.valueOf(candidate.field().name())), null));
+        } catch (RuntimeException failure) {
+            // A malformed candidate must never break the chat; the question falls through to the normal route.
+            return Optional.empty();
+        }
+    }
+
+    /** Whether the value is written in the latest question, or in the dialogue a follow-up continues. */
+    private static boolean grounded(String value, String message, List<ChatHistory.Entry> history, boolean followUp) {
+        return contains(message, value) || followUp && history.stream().anyMatch(entry -> contains(entry.content(), value));
+    }
+
+    /** Stands for a date the question does not support, as opposed to a date it still has to be asked for. */
+    private static final Dates MISSING = new Dates(LocalDate.of(1900, 1, 1), LocalDate.of(1900, 1, 1));
+
+    private static Dates candidateDates(SiteChatIntentRouter.AthleteResultCandidate candidate, String message,
+                                        List<ChatHistory.Entry> history, LocalDate today, boolean followUp) {
+        var from = parseDate(candidate.from());
+        var to = parseDate(candidate.to());
+        String phrase = MarathonUpdates.normalize(candidate.dateText());
+        if (from != null && to != null) {
+            if (phrase.isEmpty() || !grounded(phrase, message, history, followUp)) return MISSING;
+            return from.isAfter(to) || to.isAfter(today) || ChronoUnit.DAYS.between(from, to) >= 31
+                    ? MISSING : new Dates(from, to);
+        }
+        if (phrase.isEmpty()) return null;
+        if (phrase.length() > 48 || !DATE_PHRASE.matcher(phrase).find() || !grounded(phrase, message, history, followUp)) {
+            return MISSING;
+        }
+        Dates period;
+        try {
+            period = currentDates(phrase.replace(" ", ""), today);
+        } catch (DateTimeException invalidDate) {
+            return MISSING;
+        }
+        // The phrase is written in the question but resolves to no day this host understands, or to a day still
+        // ahead such as 明天 or 下周: a race that has not been run is not a reason to ask which day was meant.
+        return period == null || period.to().isAfter(today) ? MISSING : period;
+    }
+
+    private static LocalDate parseDate(String value) {
+        if (value == null || value.isBlank()) return null;
+        try {
+            return LocalDate.parse(value.strip());
+        } catch (DateTimeException invalidDate) {
+            return null;
+        }
     }
 
     private static void log(String requestId, String status, long started) {

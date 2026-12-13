@@ -219,6 +219,8 @@ public final class SiteChatEvaluation {
         String knowledge = status(outcome.evidence(), "knowledge");
         String weather = status(outcome.evidence(), "weather");
         return switch (expect) {
+            // The probe sees a finished answer, not the classifier's output; the classify task judges these.
+            case ATHLETE_RESULT_CANDIDATE, NO_ATHLETE_RESULT_CANDIDATE -> true;
             case BOOKS_SEARCHED -> SEARCHED.contains(knowledge);
             case BOOKS_NOT_SEARCHED -> knowledge.isEmpty() || "NOT_REQUESTED".equals(knowledge);
             case BOOKS_READY -> "READY".equals(knowledge);
@@ -302,11 +304,39 @@ public final class SiteChatEvaluation {
             var decision = router.resolve(item.message(), item.history());
             double millis = (System.nanoTime() - started) / 1_000_000.0;
             boolean pass = decision.isPresent() && decision.get().intent() == item.intent() && sameSubject(item, decision.orElseThrow());
-            results.add(new CaseResult(item.id(), Category.SITE_CHAT, Evidence.LIVE_MODEL, pass ? Status.PASS : Status.FAIL,
-                    Map.of("siteChatIntentAccuracy", pass ? 1.0 : 0, "siteChatClassifyLatencyMs", millis),
-                    decision.isEmpty() ? Reason.CLASSIFIER_UNAVAILABLE : pass ? Reason.OK : Reason.INTENT_MISMATCH));
+            boolean athlete = !item.judgesAthleteResult() || namesAthleteResult(item, decision.orElse(null));
+            results.add(new CaseResult(item.id(), Category.SITE_CHAT, Evidence.LIVE_MODEL, pass && athlete ? Status.PASS : Status.FAIL,
+                    Map.of("siteChatIntentAccuracy", pass ? 1.0 : 0, "siteChatAthleteResultAccuracy", athlete ? 1.0 : 0,
+                            "siteChatClassifyLatencyMs", millis),
+                    decision.isEmpty() ? Reason.CLASSIFIER_UNAVAILABLE : !athlete ? Reason.ATHLETE_RESULT_MISMATCH
+                            : pass ? Reason.OK : Reason.INTENT_MISMATCH));
         }
         return results;
+    }
+
+    /**
+     * Whether the classifier's athlete-result candidate matches the case. A case that expects none passes only when
+     * there is none; a case that expects one compares the fields it names and ignores the rest.
+     */
+    private static boolean namesAthleteResult(SiteChatCase item, Decision decision) {
+        var actual = decision == null ? null : decision.athleteResult();
+        var expected = item.expectedAthleteResult();
+        if (expected == null) return actual == null;
+        if (actual == null) return false;
+        var fields = expected.properties();
+        for (var field : fields) {
+            String value = switch (field.getKey()) {
+                case "athlete" -> actual.athlete();
+                case "race" -> actual.race();
+                case "dateText" -> actual.dateText();
+                case "projectText" -> actual.projectText();
+                case "field" -> actual.field() == null ? null : actual.field().name();
+                default -> throw new IllegalArgumentException("Unknown athleteResult field: " + field.getKey());
+            };
+            String wanted = field.getValue().isNull() ? null : field.getValue().asString();
+            if (!java.util.Objects.equals(wanted, value)) return false;
+        }
+        return true;
     }
 
     private static boolean sameSubject(SiteChatCase item, Decision decision) {

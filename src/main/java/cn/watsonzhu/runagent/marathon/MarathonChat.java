@@ -23,6 +23,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import cn.watsonzhu.runagent.conversation.ChatHistory;
+import cn.watsonzhu.runagent.service.SiteChatIntentRouter;
 import cn.watsonzhu.runagent.service.SiteChatIntentRouter.PublicRaceNeed;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Weather;
@@ -190,6 +191,20 @@ public final class MarathonChat {
                                  List<ChatHistory.Entry> history, String requestId) {
         return query(message, context, owner, requestId, () -> athleteResults == null || updates == null ? Optional.empty()
                 : athleteResults.resolve(message, history, LocalDate.now(clock.withZone(CHINA)), requestId)
+                        .map(resolution -> resolution.query() == null ? Reply.facts(resolution.clarification(), NEEDS_DETAILS)
+                                : athleteResult(resolution.query(), owner, requestId)));
+    }
+
+    /**
+     * The site intent classifier has already extracted an athlete-result candidate in the same call as the site
+     * intent, so no second model round trip is spent before the lookup validates the named runner.
+     */
+    public Optional<Reply> query(String message, AdviceContext context, boolean owner, List<ChatHistory.Entry> history,
+                                 String requestId, Optional<SiteChatIntentRouter.AthleteResultCandidate> candidate) {
+        return query(message, context, owner, requestId, () -> athleteResults == null || updates == null ? Optional.empty()
+                : candidate.map(extracted -> AthleteResultRouter.resolveCandidate(extracted, message, history,
+                                LocalDate.now(clock.withZone(CHINA))))
+                        .orElseGet(() -> athleteResults.resolve(message, history, LocalDate.now(clock.withZone(CHINA)), requestId))
                         .map(resolution -> resolution.query() == null ? Reply.facts(resolution.clarification(), NEEDS_DETAILS)
                                 : athleteResult(resolution.query(), owner, requestId)));
     }

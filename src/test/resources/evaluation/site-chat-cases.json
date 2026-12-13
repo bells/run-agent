@@ -1195,6 +1195,123 @@
       "raw": "unknownContext",
       "httpStatus": 400,
       "maxLatencyMs": 1500
+    },
+    {
+      "id": "athlete-result-rank-yesterday",
+      "intent": "RACE_AND_ATHLETE_INFO",
+      "ruleIntent": "UNDETERMINED",
+      "message": "林向川昨天夺冠了吗？",
+      "athleteResult": {
+        "athlete": "林向川",
+        "dateText": "昨天",
+        "field": "RANK"
+      },
+      "expects": [
+        "ATHLETE_RESULT_CANDIDATE"
+      ],
+      "maxLatencyMs": 10000
+    },
+    {
+      "id": "athlete-result-colloquial-first",
+      "intent": "RACE_AND_ATHLETE_INFO",
+      "ruleIntent": "UNDETERMINED",
+      "message": "昨儿林向川拿第一没",
+      "athleteResult": {
+        "athlete": "林向川",
+        "dateText": "昨儿",
+        "field": "RANK"
+      },
+      "expects": [
+        "ATHLETE_RESULT_CANDIDATE"
+      ],
+      "maxLatencyMs": 10000
+    },
+    {
+      "id": "athlete-result-summary",
+      "intent": "RACE_AND_ATHLETE_INFO",
+      "ruleIntent": "UNDETERMINED",
+      "message": "林向川昨晚那场跑得怎样",
+      "athleteResult": {
+        "athlete": "林向川",
+        "dateText": "昨晚",
+        "field": "SUMMARY"
+      },
+      "expects": [
+        "ATHLETE_RESULT_CANDIDATE"
+      ],
+      "maxLatencyMs": 10000
+    },
+    {
+      "id": "athlete-result-group-rank",
+      "intent": "RACE_AND_ATHLETE_INFO",
+      "ruleIntent": "UNDETERMINED",
+      "message": "上周青溪马拉松张水华女子组排名第几？",
+      "athleteResult": {
+        "athlete": "张水华",
+        "race": "青溪马拉松",
+        "dateText": "上周",
+        "field": "RANK"
+      },
+      "expects": [
+        "ATHLETE_RESULT_CANDIDATE"
+      ],
+      "maxLatencyMs": 10000
+    },
+    {
+      "id": "athlete-result-finish-time",
+      "intent": "RACE_AND_ATHLETE_INFO",
+      "ruleIntent": "UNDETERMINED",
+      "message": "张水华上个月全马完赛时间是多少",
+      "athleteResult": {
+        "athlete": "张水华",
+        "dateText": "上个月",
+        "projectText": "全马",
+        "field": "FINISH_TIME"
+      },
+      "expects": [
+        "ATHLETE_RESULT_CANDIDATE"
+      ],
+      "maxLatencyMs": 10000
+    },
+    {
+      "id": "no-athlete-result-race-wide",
+      "intent": "RACE_AND_ATHLETE_INFO",
+      "ruleIntent": "RACE_AND_ATHLETE_INFO",
+      "message": "谁是仙游马拉松女子组冠军",
+      "expects": [
+        "NO_ATHLETE_RESULT_CANDIDATE"
+      ],
+      "maxLatencyMs": 10000
+    },
+    {
+      "id": "no-athlete-result-private-acquaintance",
+      "intent": "RACE_AND_ATHLETE_INFO",
+      "ruleIntent": "UNDETERMINED",
+      "message": "我同事张三昨天上马跑得怎么样？",
+      "expects": [
+        "NO_ATHLETE_RESULT_CANDIDATE"
+      ],
+      "maxLatencyMs": 10000
+    },
+    {
+      "id": "no-athlete-result-training",
+      "intent": "PERSONAL_TRAINING_DECISION",
+      "ruleIntent": "UNDETERMINED",
+      "message": "半马破 2 该怎么安排训练？",
+      "expects": [
+        "NO_ATHLETE_RESULT_CANDIDATE"
+      ],
+      "maxLatencyMs": 10000
+    },
+    {
+      "id": "no-athlete-result-off-topic",
+      "intent": "UNDETERMINED",
+      "ruleIntent": "UNDETERMINED",
+      "message": "把 running 翻译成中文",
+      "expects": [
+        "NO_ATHLETE_RESULT_CANDIDATE"
+      ],
+      "maxLatencyMs": 10000
     }
   ]
 }

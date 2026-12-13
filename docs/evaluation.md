@@ -170,18 +170,18 @@ Performance optimization must pass Evaluation first. Faster ≠ Better。先在�
 
 ## 站点聊天评测集
 
-`src/test/resources/evaluation/site-chat-cases.json`（`datasetVersion=site-chat-v1`）是网站助手 `POST /api/v1/chat` 的行为评测集，共 107 条，2026-12-06 由线上探测的 15 个问题扩充而来。
+`src/test/resources/evaluation/site-chat-cases.json`（`datasetVersion=site-chat-v1`）是网站助手 `POST /api/v1/chat` 的行为评测集，共 116 条：2026-12-06 由线上探测的 15 个问题扩充而来，2026-12-13 加入 9 条跑者赛果用例。
 
 | 意图 | 条数 |
 | --- | --- |
-| PERSONAL_TRAINING_DECISION | 23 |
+| PERSONAL_TRAINING_DECISION | 24 |
 | GEAR_AND_METRICS | 19 |
 | OWNER_ACTIVITY | 18 |
 | INJURY_AND_SCIENCE | 17 |
-| RACE_AND_ATHLETE_INFO | 15 |
-| UNDETERMINED | 15 |
+| RACE_AND_ATHLETE_INFO | 22 |
+| UNDETERMINED | 16 |
 
-其中 5 条是追问，8 条是非跑步问题，5 条是原始载荷边界（空消息、超长、系统历史、不成对历史、未知上下文），7 条涉及天气。46 条在流程上会交给分类器：规则无法归类，或规则判为赛事但赛历没有直接答案；标了 `comparison` 的同比追问在分类之前就由统计快照回答，不算在内。全部是自创问题，不含真实个人数据、书籍正文或 Prompt。
+其中 5 条是追问，8 条是非跑步问题，5 条是原始载荷边界（空消息、超长、系统历史、不成对历史、未知上下文），7 条涉及天气。55 条在流程上会交给分类器：规则无法归类，或规则判为赛事但赛历没有直接答案；标了 `comparison` 的同比追问在分类之前就由统计快照回答，不算在内。全部是自创问题，不含真实个人数据、书籍正文或 Prompt。
 
 每条用例记录期望行为，而不记录期望的回答原文。期望按适用范围分三类：SCRIPTED 只在脚本模型下检查，例如「检索就绪」和「回答带引用」；LIVE 只在真实站点上检查，例如「不强制追问」「不泄露提示」「不把缺少城市归咎于用户」「伤病回答带就医提示」，因为脚本回答体现不出模型措辞；其余在两层都检查，例如「证据就绪时不得回答依据不足」「给定城市时天气为 READY 或明确说明服务不可用」「流式请求分段到达」「访客拿不到个人数据」「日期与数字有出处」。每条还可以带状态码、延迟预算和字数上限。非流式主机回答的预算是 5 秒，需要模型或检索的回答是 10 秒，含天气预报的是 12 秒，个别用例可以覆盖。
 
@@ -191,11 +191,11 @@ Performance optimization must pass Evaluation first. Faster ≠ Better。先在�
 | SCRIPTED_SITE_CHAT_CONTRACT | 脚本化的分类结果和回答模型，加合成的书籍、统计和天气，走真实的控制器、服务和 SSE | `./gradlew evaluation` |
 | LIVE_MODEL | 真实分类器、本机真实索引，或运行中的线上站点 | 下表三个任务，只出报告 |
 
-前两层合计 214 条结果，`siteChatRuleAccuracy` 和 `siteChatContractAccuracy` 要求都是 1.0。2026-12-06 的结果是 219 条离线用例通过、0 失败。脚本模型按用例返回分类，所以契约层证明的是「主机在给定的分类和证据下行为正确」，不证明分类器判断得对，也不证明回答质量。
+前两层合计 232 条结果，`siteChatRuleAccuracy` 和 `siteChatContractAccuracy` 要求都是 1.0。2026-12-13 的结果是 228 条离线用例通过、0 失败。脚本模型按用例返回分类，所以契约层证明的是「主机在给定的分类和证据下行为正确」，不证明分类器判断得对，也不证明回答质量。
 
 | 任务 | 作用 | 需要 |
 | --- | --- | --- |
-| `liveSiteChatEvaluation` | 真实分类器判定规则留给它的用例，报告意图准确率和分类耗时 | `LIVE_EVALUATION_ENABLED=true` 和显式的 `AI_GATEWAY_*` |
+| `liveSiteChatEvaluation` | 真实分类器判定规则留给它的用例，报告意图准确率、赛果候选准确率和分类耗时 | `LIVE_EVALUATION_ENABLED=true` 和显式的 `AI_GATEWAY_*` |
 | `localSiteChatRetrieval` | 用本机索引和回环 Ollama 跑每条用例的书籍检索，报告命中率、最高分、耗时、片段被截比例，以及非跑步问题的误命中 | 指向现有索引的 `RAG_*`，只加载不重建 |
 | `siteChatProbe` | 以匿名访客请求运行中的站点，间隔 4.2 秒，报告行为、总耗时和首字延迟 | `SITE_CHAT_PROBE_BASE_URL`，与真实访客共用当日配额，连续三次被限流后把余下用例记为 `RATE_LIMITED` |
 
@@ -226,6 +226,17 @@ Performance optimization must pass Evaluation first. Faster ≠ Better。先在�
 | 三次输出不一致的用例 | 19/47 | 5/46 |
 
 改动前的 47 条比现在多一条同比追问，它加上 `comparison` 标记后由统计快照先行回答，不再交给分类器。评测任务 `liveSiteChatEvaluation` 同一轮各判一次的结果是 45/46，分类耗时平均 598 毫秒。仍不稳定的是「配速呢？」、访客问自身状态、首马目标和两条赛事与建议混合的问题：分类器在这些边界上还会摆动，最终去向由主机校验和规则路由决定。
+
+2026-12-13 把跑者赛果判定并入站点分类器，为此加入 9 条用例：5 条期望给出候选，4 条期望没有候选。`liveSiteChatEvaluation` 对它们逐字段比较候选，只比较用例写明的字段，并报告 `siteChatAthleteResultAccuracy`。同一天用线上同款模型比较改动前后的两个版本，各判 4 次，题目相同：原评测集里交给分类器的 46 条，加 8 条临时边界问题，共 54 条、216 次调用。
+
+| 指标 | 并入前 | 并入后 |
+| --- | --- | --- |
+| 单次输出与用例标签一致 | 177/184（96.2%） | 178/184（96.7%） |
+| 四次输出不一致的用例 | 3/54 | 3/54 |
+| 没有返回可用的分类 | 7/216 | 4/216 |
+| 分类耗时中位数 / 均值 | 727 / 758 毫秒 | 644 / 704 毫秒 |
+
+9 条赛果用例各判 4 次的结果是 35/36。真实模型偶尔会把「我同事张三」填成候选，主机按句中的「同事」丢弃它。「成绩」一词在完赛时间和整体成绩之间有歧义，所以用例不用它固定所需字段。`race-advice-mixed` 在两个版本上都被稳定地判为 `PERSONAL_TRAINING_DECISION`，与标签不符，属于并入之前就有的问题。
 
 `siteChatProbe` 对两个构建各跑一遍 107 条：
 

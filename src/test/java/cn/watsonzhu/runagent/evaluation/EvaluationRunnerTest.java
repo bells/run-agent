@@ -17,8 +17,10 @@ class EvaluationRunnerTest {
             .containsEntry("workflowRouteAccuracy", 1.0).containsEntry("recallAtK", 1.0).containsEntry("mrr", 1.0);
         assertThat(report.metrics().get("precisionAtK")).isCloseTo(5.0 / 6, within(1e-9));
         assertThat(report.datasets()).hasSize(9);
-        // Every site chat case yields one rule result and one scripted result.
-        assertThat(report.caseCounts()).containsEntry("SITE_CHAT", 214);
+        // Every site chat case yields one rule result and one scripted result, whatever the set's size.
+        try (var fixture = new EvaluationFixtures()) {
+            assertThat(report.caseCounts()).containsEntry("SITE_CHAT", 2 * SiteChatEvaluation.cases(fixture).size());
+        }
         assertThat(report.metrics()).containsEntry("siteChatRuleAccuracy", 1.0).containsEntry("siteChatContractAccuracy", 1.0);
         assertThat(report.metrics()).containsEntry("multiAgentDelegationAccuracy", 1.0).containsEntry("multiAgentCapabilityIsolationAccuracy", 1.0).containsEntry("multiAgentCompletionAccuracy", 1.0);
         assertThat(Files.readString(directory.resolve("report.md"))).contains("SCRIPTED_MODEL_CONTRACT", "FAKE_EMBEDDING", "DETERMINISTIC_GRAPH", "SCRIPTED_MULTI_AGENT_CONTRACT",

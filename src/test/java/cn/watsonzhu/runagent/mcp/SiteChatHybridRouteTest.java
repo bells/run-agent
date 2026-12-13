@@ -32,6 +32,7 @@ import org.springframework.test.web.reactive.server.WebTestClient;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -269,6 +270,78 @@ class SiteChatHybridRouteTest {
 
         verify(evidence).collect(question, AdviceContext.NONE);
         verify(evidence).collectForUndetermined(null, AdviceContext.NONE);
+    }
+
+    @Test
+    void anAthleteResultSpottedByTheSiteClassifierIsAnsweredWithASingleModelCall() {
+        // The classifier names the runner in the same call that it classifies the site intent.
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"RACE_AND_ATHLETE_INFO","activity":null,"trainingAdvice":false,"forecast":false,
+                 "athleteResult":{"athlete":"林向川","race":null,"dateText":"昨天","from":null,"to":null,
+                                  "projectText":null,"field":"RANK"}}
+                """));
+        when(marathons.query(eq("林向川昨天夺冠了吗？"), any(), eq(false), anyList(), anyString(), any())).thenReturn(Optional.of(
+                new MarathonChat.Reply("来自已核验的赛果", "", false, AdviceContext.NONE, "", false, MarathonChat.EvidenceOutcome.SOURCED)));
+
+        chat(Map.of("message", "林向川昨天夺冠了吗？"), false).jsonPath("$.content").isEqualTo("来自已核验的赛果");
+
+        // One classification for both the intent and the athlete result, and no second athlete-result call.
+        verify(model, times(1)).call(any(Prompt.class));
+        verify(marathons).query(eq("林向川昨天夺冠了吗？"), any(), eq(false), anyList(), anyString(), any());
+        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString());
+    }
+
+    @Test
+    void aQuestionWithoutACandidateMakesNoAthleteLookupAtAll() {
+        // Nothing here names a public runner, so the classifier leaves athleteResult out and no lookup is started.
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"PERSONAL_TRAINING_DECISION","activity":null,"trainingAdvice":false,"forecast":false}
+                """)).thenReturn(reply("轻松跑让你能说完整的句子。"));
+        when(evidence.collect(anyString(), eq(AdviceContext.NONE))).thenReturn(RunningEvidenceService.Bundle.empty());
+
+        chat(Map.of("message", "轻松跑应该跑多快？"), false).jsonPath("$.content").isEqualTo("轻松跑让你能说完整的句子。");
+
+        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString());
+        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString(), any());
+    }
+
+    @Test
+    void aCandidateForARunnerTheQuestionDoesNotNameIsIgnored() {
+        // A classifier that fills athleteResult on a training question must not send it to the athlete lookup.
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"PERSONAL_TRAINING_DECISION","activity":null,"trainingAdvice":false,"forecast":false,
+                 "athleteResult":{"athlete":"李四","race":null,"dateText":"昨天","from":null,"to":null,
+                                  "projectText":null,"field":"RANK"}}
+                """)).thenReturn(reply("按你的当前能力安排训练。"));
+        when(evidence.collect(anyString(), eq(AdviceContext.NONE))).thenReturn(RunningEvidenceService.Bundle.empty());
+
+        chat(Map.of("message", "半马破 2 该怎么安排训练？"), false).jsonPath("$.content").isEqualTo("按你的当前能力安排训练。");
+
+        // The candidate reaches the lookup and is discarded there, because the question names no runner. The two
+        // model calls are the classification and the training answer; none is spent on the athlete-result classifier.
+        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString());
+        verify(model, times(2)).call(any(Prompt.class));
+    }
+
+    @Test
+    void aRunnerNamedByTheSiteClassifierOutranksTheRaceWideAnswer() {
+        // With the site classifier on, its one call settles the runner's result before the race rules can answer.
+        String question = "上周青溪马拉松林晓的女子成绩？";
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"RACE_AND_ATHLETE_INFO","activity":null,"trainingAdvice":false,"forecast":false,
+                 "athleteResult":{"athlete":"林晓","race":"青溪马拉松","dateText":"上周","from":null,"to":null,
+                                  "projectText":"女子","field":"FINISH_TIME"}}
+                """));
+        when(marathons.query(question, AdviceContext.NONE, false)).thenReturn(Optional.of(raceFacts("赛事总榜")));
+        when(marathons.query(eq(question), eq(AdviceContext.NONE), eq(false), anyList(), anyString(), any()))
+                .thenReturn(Optional.of(raceFacts("林晓第六名")));
+
+        chat(Map.of("message", question), false).jsonPath("$.content").isEqualTo("林晓第六名");
+
+        verify(model, times(1)).call(any(Prompt.class));
+        verify(marathons).query(eq(question), eq(AdviceContext.NONE), eq(false), anyList(), anyString(), any());
+        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString());
+        verify(marathons, never()).query(question, AdviceContext.NONE, false);
     }
 
     @Test
@@ -536,18 +609,6 @@ class SiteChatHybridRouteTest {
 
         verify(statistics).publicSummary(yearStart.minusYears(1), yearStart.minusDays(1));
         verifyNoMoreInteractions(statistics);
-    }
-
-    @Test
-    void givesTheDedicatedAthleteResolverPriorityOverARaceWidePodium() {
-        String question = "上周青溪马拉松林晓的女子成绩？";
-        when(marathons.query(question, AdviceContext.NONE, false)).thenReturn(Optional.of(raceFacts("赛事总榜")));
-        when(marathons.query(eq(question), eq(AdviceContext.NONE), eq(false), anyList(), anyString()))
-                .thenReturn(Optional.of(raceFacts("林晓第六名")));
-
-        chat(Map.of("message", question), false).jsonPath("$.content").isEqualTo("林晓第六名");
-
-        verify(model, never()).call(any(Prompt.class));
     }
 
     @Test

@@ -70,13 +70,15 @@ class ConversationControllerTest {
         var store = new ConversationStore(directory.toString(), mapper);
         var client = client(store);
         String turnId = UUID.randomUUID().toString();
-        String body = request(turnId, "你好", true);
+        String body = request(turnId, "你好", true).replace("{", "{\"askedAt\":1700000000000,");
         when(agent.privateChatStream(eq("你好"), eq(""), eq(List.of()), any())).thenReturn(Flux.just("合成", "回答"));
 
         var saved = sendStream(client, body).filter(event -> "done".equals(event.event())).single().block(Duration.ofSeconds(5));
         var answer = mapper.readTree(saved.data());
         assertThat(answer.path("answer").asString()).isEqualTo("合成回答");
         var stored = store.findTurn(ID, turnId);
+        assertThat(answer.path("askedAt").longValue()).isEqualTo(1700000000000L);
+        assertThat(stored.askedAt()).isEqualTo(1700000000000L);
         assertThat(stored.requestId()).isEqualTo(answer.path("requestId").asString());
 
         StepVerifier.create(sendStream(client, body).filter(event -> event.event() != null))
@@ -143,7 +145,10 @@ class ConversationControllerTest {
         var store = new ConversationStore(directory.toString(), new JsonMapper());
         var client = client(store);
         String firstTurn = UUID.randomUUID().toString();
-        String first = request(firstTurn, "半马目标", true);
+        String first = request(firstTurn, "半马目标", true).replace("{", "{\"askedAt\":1700000000000,");
+        for (String invalid : List.of("0", "-1", "1.5", "null", "\"123\"", "99999999999999999999")) {
+            send(client, first.replace("1700000000000", invalid)).expectStatus().isBadRequest();
+        }
         client.get().uri(BASE).exchange().expectStatus().isUnauthorized();
         client.get().uri(BASE + "/" + ID).exchange().expectStatus().isUnauthorized();
         client.delete().uri(BASE + "/" + ID).exchange().expectStatus().isUnauthorized();
@@ -157,8 +162,9 @@ class ConversationControllerTest {
                 .jsonPath("$.requestId").isNotEmpty().returnResult();
         String requestId = firstResponse.getResponseHeaders().getFirst("X-Request-Id");
         assertThat(requestId).matches("[a-f0-9-]{36}");
-        send(client, first).expectStatus().isOk().expectHeader().valueEquals("X-Request-Id", requestId)
-                .expectBody().jsonPath("$.requestId").isEqualTo(requestId);
+        send(client, first.replace("1700000000000", "1700000000001")).expectStatus().isOk()
+                .expectHeader().valueEquals("X-Request-Id", requestId)
+                .expectBody().jsonPath("$.askedAt").isEqualTo(1700000000000L).jsonPath("$.requestId").isEqualTo(requestId);
         send(client, request(firstTurn, "另一个问题", true)).expectStatus().isEqualTo(409);
         verify(agent, times(1)).privateChat("半马目标");
 
@@ -167,6 +173,7 @@ class ConversationControllerTest {
                 .exchange().expectStatus().isOk().expectBody().jsonPath("$[0].title").isEqualTo("半马目标");
         restarted.get().uri(BASE + "/" + ID).headers(headers -> headers.setBearerAuth(TOKEN))
                 .exchange().expectStatus().isOk().expectBody().jsonPath("$[0].answer").isEqualTo("每周训练三次")
+                .jsonPath("$[0].askedAt").isEqualTo(1700000000000L)
                 .jsonPath("$[0].requestId").isEqualTo(requestId);
         var history = List.of(new ChatHistory.Entry("user", "半马目标"),
                 new ChatHistory.Entry("assistant", "每周训练三次"));
@@ -217,8 +224,8 @@ class ConversationControllerTest {
         var source = new Source("合成指南", "配速");
         var evidence = new Evidence(new Knowledge(EvidenceStatus.READY, List.of(source)), Bundle.empty().evidence().weather());
         var citation = new Citation(1, "original-chunk", source.title(), source.chapter());
-        var old = new ConversationStore.Turn(UUID.randomUUID().toString(), "旧问题", "旧回答", evidence, null);
-        var newer = new ConversationStore.Turn(UUID.randomUUID().toString(), "新问题", "新回答 [1]", evidence.withCitations(List.of(citation)), UUID.randomUUID().toString());
+        var old = new ConversationStore.Turn(UUID.randomUUID().toString(), "旧问题", "旧回答", evidence, null, null);
+        var newer = new ConversationStore.Turn(UUID.randomUUID().toString(), "新问题", "新回答 [1]", evidence.withCitations(List.of(citation)), UUID.randomUUID().toString(), null);
         assertThat(store.append(ID, true, old)).isTrue();
         assertThat(store.append(ID, false, newer)).isTrue();
 
@@ -248,7 +255,7 @@ class ConversationControllerTest {
         var client = client(new ConversationStore(directory.toString(), new JsonMapper()));
         client.get().uri(BASE + "/" + ID).headers(headers -> headers.setBearerAuth(TOKEN))
                 .exchange().expectStatus().isOk().expectBody().jsonPath("$[0].answer").isEqualTo("旧回答")
-                .jsonPath("$[0].requestId").doesNotHaveJsonPath();
+                .jsonPath("$[0].askedAt").doesNotHaveJsonPath().jsonPath("$[0].requestId").doesNotHaveJsonPath();
         when(agent.privateChat(eq("新问题"), eq(""), anyList())).thenReturn("新回答");
         send(client, request(UUID.randomUUID().toString(), "新问题", false))
                 .expectStatus().isOk().expectBody().jsonPath("$.requestId").isNotEmpty();

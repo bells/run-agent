@@ -123,7 +123,8 @@ public class ConversationController {
             var reply = chat.answer(requestId, chatRequest, true, stream);
             if (!(reply.getBody() instanceof PrivateChatResponse answer)) return reply;
             if (stream != null) stream.checkBeforeSave();
-            var saved = new Turn(request.turnId(), chatRequest.message(), answer.content(), answer.evidence(), answer.requestId());
+            var saved = new Turn(request.turnId(), chatRequest.message(), answer.content(),
+                    answer.evidence(), answer.requestId(), request.askedAt());
             return store.append(id, request.create(), saved, answer.privateAnswer()) ? success(saved) : missing(requestId);
         } finally {
             writing.release();
@@ -157,7 +158,7 @@ public class ConversationController {
         return error(400, requestId, "INVALID_REQUEST", "Enter a valid question and turn ID.");
     }
 
-    private record TurnRequest(String turnId, boolean create, PrivateChatRequest chat) {
+    private record TurnRequest(String turnId, boolean create, Long askedAt, PrivateChatRequest chat) {
         static TurnRequest parse(JsonNode node, HttpHeaders headers) {
             if (!(node instanceof ObjectNode input) || !input.path("clientTurnId").isString()
                     || !ID.matcher(input.path("clientTurnId").asString()).matches()
@@ -165,8 +166,16 @@ public class ConversationController {
             var body = input.deepCopy();
             body.remove("clientTurnId");
             body.remove("create");
+            var time = body.remove("askedAt");
+            Long askedAt = null;
+            if (time != null) {
+                if (!time.isIntegralNumber() || !time.canConvertToLong()) return null;
+                askedAt = time.longValue();
+                if (askedAt <= 0 || askedAt > 253402300799999L) return null;
+            }
             var chat = PrivateChatRequest.from(body, headers);
-            return chat == null ? null : new TurnRequest(input.path("clientTurnId").asString(), input.path("create").asBoolean(), chat);
+            return chat == null ? null : new TurnRequest(input.path("clientTurnId").asString(),
+                    input.path("create").asBoolean(), askedAt, chat);
         }
     }
 }

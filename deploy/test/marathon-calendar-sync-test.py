@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from zoneinfo import ZoneInfo
 
 
@@ -160,6 +161,41 @@ class CalendarSyncTest(unittest.TestCase):
                 self.job.refresh(fetch=self.fetch)
         self.assertEqual(before, self.active.read_bytes())
         self.assertFalse(self.previous.exists())
+
+    def test_forbidden_list_or_all_details_skip_without_rotating_prior_snapshots(self):
+        self.job.refresh(fetch=self.fetch)
+        self.job.refresh(fetch=self.fetch)
+        before = [(path.read_bytes(), path.stat().st_ino) for path in (self.active, self.previous)]
+        for blocked in (LIST_URL, EVENT_URL):
+            def forbidden(url):
+                if url == blocked:
+                    raise HTTPError(url, 403, "Forbidden", {}, None)
+                return self.fetch(url)
+
+            self.assertIsNone(self.job.refresh(fetch=forbidden))
+            self.assertIn("SKIPPED", self.console.getvalue())
+            self.assertIn("403", self.console.getvalue())
+            self.assertEqual(before, [(path.read_bytes(), path.stat().st_ino)
+                                      for path in (self.active, self.previous)])
+            with self.assertRaisesRegex(ValueError, "403"):
+                self.job.refresh(dry_run=True, fetch=forbidden)
+
+    def test_access_denial_needs_a_valid_live_file_and_other_http_errors_still_fail(self):
+        def fail(url):
+            raise HTTPError(url, status, "Unavailable", {}, None)
+
+        status = 403
+        with self.assertRaisesRegex(ValueError, "403"):
+            self.job.refresh(fetch=fail)
+        self.assertFalse(self.active.exists())
+        self.job.refresh(fetch=self.fetch)
+        for status in (401, 429, 503):
+            with self.assertRaises(HTTPError):
+                self.job.refresh(fetch=fail)
+        self.active.write_bytes(b"invalid")
+        status = 403
+        with self.assertRaises(ValueError):
+            self.job.refresh(fetch=fail)
 
     def test_rejects_symlink_snapshot_and_relative_release_root(self):
         unrelated = self.data.parent / "unrelated.json"

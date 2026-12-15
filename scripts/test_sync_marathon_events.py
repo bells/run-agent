@@ -1,9 +1,12 @@
+import io
 import json
 import os
 import tempfile
 import unittest
 from datetime import date, datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 from sync_marathon_events import sync, validate_snapshot
 
@@ -13,6 +16,13 @@ TODAY = date(2026, 11, 21)
 NOW = datetime(2026, 11, 21, 5, 30, tzinfo=timezone.utc)
 LIST_URL = "https://calendar.example/"
 EVENT_URL = "https://calendar.example/events/123"
+AIMS_INDEX = "https://aims-worldrunning.org/countries/22.html"
+AIMS_RACE = "https://aims-worldrunning.org/races/123.html"
+AIMS_LIST = f"""<h3><a href="{AIMS_RACE}">Example Marathon</a></h3>
+    <p><em>Next confirmed event: Sun 6 December 2026 <i><a href="/events/1.ics">icon</a></i></em></p>"""
+AIMS_DETAIL = f"""<h1>Example Marathon</h1><h2><a href="{AIMS_INDEX}">China</a> | M | Full member</h2>
+    <h3>Forthcoming events</h3><time datetime="2026-12-06">Sun 6 December 2026</time>
+    <h3>Past events</h3><time datetime="2025-12-07">Sun 7 December 2025</time>"""
 
 
 def listing(day=6):
@@ -89,6 +99,57 @@ class SyncMarathonEventsTest(unittest.TestCase):
                 self.sync(cards, page)
             self.assertEqual(self.output.read_bytes(), before)
 
+    def test_forbidden_page_keeps_verified_editions_without_extending_coverage(self):
+        config = json.loads(self.config.read_text())
+        config["max_pages"] = 2
+        self.config.write_text(json.dumps(config))
+        seed = json.loads(self.seed.read_text())
+        seed["coverage_through"] = "2026-12-06"
+        self.seed.write_text(json.dumps(seed))
+        for blocked in (LIST_URL, LIST_URL + "?page=2"):
+            def fetch(url):
+                if url == blocked:
+                    raise HTTPError(url, 403, "Forbidden", {}, None)
+                return details(9) if url == EVENT_URL else listing(9)
+
+            result = sync(self.config, self.output, TODAY, NOW, True, fetch)
+            self.assertEqual(result["events"][0]["race_date"], "2026-12-09")
+            self.assertEqual(result["coverage_through"], "2026-12-06")
+
+    def test_cloudflare_ip_denial_stops_before_fanout_and_does_not_echo_body(self):
+        config = json.loads(self.config.read_text())
+        config["max_pages"] = 7
+        self.config.write_text(json.dumps(config))
+        calls = []
+
+        def deny(request, timeout):
+            calls.append(request.full_url)
+            body = b'<span class="cf-error-code">1008</span> The owner has banned your IP address (private-marker)'
+            raise HTTPError(request.full_url, 403, "Forbidden", {"Server": "cloudflare"}, io.BytesIO(body))
+
+        with patch("urllib.request.OpenerDirector.open", side_effect=deny):
+            with self.assertRaisesRegex(ValueError, "1008") as error:
+                sync(self.config, self.output, TODAY, NOW, False)
+        self.assertEqual(calls, [LIST_URL])
+        self.assertNotIn("private-marker", str(error.exception))
+        self.assertFalse(self.output.exists())
+
+    def test_one_denied_detail_keeps_other_verified_results_and_cannot_mask_bad_data(self):
+        def fetch(url):
+            if url == LIST_URL:
+                return listing(9) + listing(9).replace("/123", "/456")
+            if url == LIST_URL + "events/456":
+                raise HTTPError(url, 403, "Forbidden", {"Server": "cloudflare"},
+                                io.BytesIO(b"Reference 1008"))
+            return other_detail
+
+        other_detail = details(9)
+        result = sync(self.config, self.output, TODAY, NOW, True, fetch)
+        self.assertEqual(result["events"][0]["race_date"], "2026-12-09")
+        other_detail = details(8)
+        with self.assertRaisesRegex(ValueError, "No selected calendar details"):
+            sync(self.config, self.output, TODAY, NOW, True, fetch)
+
     def test_calendar_conflict_retains_verified_official_date(self):
         self.output.write_bytes(FIXTURE.read_bytes())
         before = self.output.read_bytes()
@@ -116,6 +177,79 @@ class SyncMarathonEventsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.sync(listing(), details())
         self.assertEqual(self.output.read_bytes(), before)
+
+    def configure_aims(self, mode="aims_only"):
+        config = json.loads(self.config.read_text())
+        config["source_mode"] = mode
+        config["matches"][0].update(aims_id=123, aims_name="Example Marathon", distances=["MARATHON"])
+        self.config.write_text(json.dumps(config))
+
+    def test_aims_only_uses_both_public_pages_and_attributes_new_edition(self):
+        self.configure_aims()
+        seed = json.loads(self.seed.read_text())
+        seed["events"][0].update(year=2025, event_id="fixture_half_2025", race_date="2025-12-07",
+                                 reg_deadline=None)
+        self.seed.write_text(json.dumps(seed))
+        pages = {AIMS_INDEX: AIMS_LIST, AIMS_RACE: AIMS_DETAIL}
+        result = sync(self.config, self.output, TODAY, NOW, True, pages.__getitem__)
+        self.assertEqual(len(result["events"]), 2)
+        event = result["events"][1]
+        self.assertEqual(event["race_date"], "2026-12-06")
+        self.assertEqual(event["status"], "PLANNED")
+        self.assertEqual(event["source"], {"organization": "AIMS", "url": AIMS_RACE,
+                                           "verified_at": "2026-11-21T05:30:00Z"})
+
+    def test_fallback_after_denial_or_timeout_but_not_after_primary_success(self):
+        self.configure_aims("primary_with_aims")
+        self.sync(listing(), details())
+        before = self.output.read_bytes()
+        for failure in [HTTPError(LIST_URL, 403, "Forbidden", {}, None), TimeoutError()]:
+            def fetch(url):
+                if url == LIST_URL:
+                    raise failure
+                return {AIMS_INDEX: AIMS_LIST, AIMS_RACE: AIMS_DETAIL}[url]
+
+            result = sync(self.config, self.output, TODAY, NOW, True, fetch)
+            self.assertEqual(result["events"], json.loads(before)["events"])
+
+    def test_aims_cannot_refresh_snapshot_from_conflict_past_event_or_wrong_identity(self):
+        self.configure_aims()
+        self.output.write_bytes(FIXTURE.read_bytes())
+        for index, detail in [
+            (AIMS_LIST.replace("6 December", "13 December"), AIMS_DETAIL.replace("12-06", "12-13")
+             .replace("6 December", "13 December")),
+            (AIMS_LIST.replace("/123.html", "/999.html"), AIMS_DETAIL),
+            (AIMS_LIST.replace("confirmed", "provisional"), AIMS_DETAIL),
+            (AIMS_LIST, AIMS_DETAIL.replace("Forthcoming events", "Past events")),
+            (AIMS_LIST, AIMS_DETAIL.replace("Example", "Other")),
+            (AIMS_LIST, AIMS_DETAIL.replace("China", "Elsewhere")),
+            (AIMS_LIST, AIMS_DETAIL.replace("| M |", "| H |")),
+            (AIMS_LIST, AIMS_DETAIL.replace("2026-12-06", "2026-12-13")),
+        ]:
+            with self.subTest(index=index, detail=detail):
+                with self.assertRaises(ValueError):
+                    sync(self.config, self.output, TODAY, NOW, False,
+                         {AIMS_INDEX: index, AIMS_RACE: detail}.__getitem__)
+                self.assertEqual(self.output.read_bytes(), FIXTURE.read_bytes())
+
+    def test_aims_invalid_config_or_unavailable_detail_never_publishes(self):
+        self.configure_aims()
+        config = json.loads(self.config.read_text())
+        for invalid in ["https://other.example/", True, -1]:
+            config["matches"][0]["aims_id"] = invalid
+            self.config.write_text(json.dumps(config))
+            with self.assertRaises(ValueError):
+                sync(self.config, self.output, TODAY, NOW, False, lambda _: self.fail("unexpected fetch"))
+        self.configure_aims()
+
+        def unavailable(url):
+            if url == AIMS_INDEX:
+                return AIMS_LIST
+            raise TimeoutError()
+
+        with self.assertRaises(ValueError):
+            sync(self.config, self.output, TODAY, NOW, False, unavailable)
+        self.assertFalse(self.output.exists())
 
 
 if __name__ == "__main__":

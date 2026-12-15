@@ -27,7 +27,7 @@ RUN_AGENT_MARATHON_ENABLED=true ./gradlew bootRun --args='--spring.profiles.acti
 
 ## 同步和配置
 
-`scripts/sync_marathon_events.py` 同步公开赛历及已核验的配置条目，可在本机或服务器定时运行。保留上一份有效快照直到新文件通过校验并完成原子替换。脚本用法见 `python3 scripts/sync_marathon_events.py --help`。
+`scripts/sync_marathon_events.py` 同步公开赛历及已核验的配置条目，可在本机或服务器定时运行。当前只访问 AIMS，核对北京、上海、广州、厦门和重庆全马。其余已收录赛事沿用原记录。来源选择和切换条件见[赛历来源配置](marathon-calendar-schedule.md#选择赛历来源)。保留上一份有效快照直到新文件通过校验并完成原子替换。脚本用法见 `python3 scripts/sync_marathon_events.py --help`。
 
 ```bash
 python3 scripts/sync_marathon_events.py --output .run-agent/marathon_events.json --dry-run

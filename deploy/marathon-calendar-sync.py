@@ -13,8 +13,9 @@ import sys
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from sync_marathon_events import (CONFIG_PATH, MAX_BYTES, SHANGHAI, atomic_publish, build_snapshot, fetch_html,
-                                  reject_duplicate_properties, require, validate_snapshot, write_lock)
+from sync_marathon_events import (CONFIG_PATH, MAX_BYTES, SHANGHAI, CalendarAccessDenied, atomic_publish,
+                                  build_snapshot, fetch_html, reject_duplicate_properties, require,
+                                  validate_snapshot, write_lock)
 
 
 SNAPSHOT_NAME = "marathon_events.json"
@@ -78,7 +79,13 @@ def refresh(dry_run=False, rollback=False, fetch=fetch_html):
 
         old = read_snapshot(output) if output.is_file() else None
         now = datetime.now(timezone.utc)
-        candidate = build_snapshot(CONFIG_PATH, output, now.astimezone(SHANGHAI).date(), now, fetch)
+        try:
+            candidate = build_snapshot(CONFIG_PATH, output, now.astimezone(SHANGHAI).date(), now, fetch)
+        except CalendarAccessDenied as error:
+            if dry_run or old is None:
+                raise
+            print(f"SKIPPED: {error}; keeping the validated calendar snapshot unchanged.")
+            return None
         data = validate((json.dumps(candidate, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
         if dry_run:
             print(f"Validated {len(candidate['events'])} editions through {candidate['coverage_through']}.")

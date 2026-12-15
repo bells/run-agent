@@ -109,7 +109,7 @@ sudo journalctl -u run-agent-logs.service
 
 站点聊天的流式回答用 `runagent_chat_stream_first_delta_seconds` 记录从请求开始到第一个 `delta` 的耗时，按 `intent` 区分，直方图桶为 1、2、3、5 秒；目标是在 2 秒内发出第一段文字。
 
-启用赛事模块后，`runagent_marathon_calendar_snapshot_age_seconds` 是应用当前使用的赛历快照的年龄，`runagent_marathon_calendar_snapshot_file_loaded` 为 `1` 表示读到的是同步文件而不是随 JAR 发布的内置赛历。两项都没有标签。安装与排查见 [赛历快照定时同步](../docs/marathon-calendar-schedule.md)。
+启用赛事模块后，`runagent_marathon_calendar_snapshot_age_seconds` 是应用当前使用的赛历快照的年龄，`runagent_marathon_calendar_snapshot_file_loaded` 为 `1` 表示读到的是同步文件而不是随 JAR 发布的内置赛历。两项都没有标签。上游 HTTP 403 导致无法采集且当前快照有效时，任务记录 `SKIPPED` 并正常结束，快照年龄继续增长。安装与排查见 [赛历快照定时同步](../docs/marathon-calendar-schedule.md)。
 
 把 `monitoring/run-agent.rules.yml` 的规则组加入现有 Prometheus 配置，保留 Alertmanager 的已有路由。`runagent_job_last_result` 的 `1` 表示成功，`0` 表示失败，`-1` 表示没有观察到历史完成。失败持续两分钟触发告警，最近成功超过 26 小时持续十分钟触发超期告警。候选数为零、快照校验后无需更新都算成功。`RunAgentMarathonCalendarStale` 在赛历快照年龄超过 26 小时持续十分钟后触发，它由应用上报，不依赖任务是否安装。发布前用 `promtool test rules monitoring/run-agent.rules.test.yml` 验证规则。上线后核对两条目标为 `UP`，并检查每项任务的最近成功时间与告警健康状态。
 

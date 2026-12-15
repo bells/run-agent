@@ -16,6 +16,7 @@ import re
 import sys
 import tempfile
 import unicodedata
+from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
@@ -28,6 +29,9 @@ HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
 CHINESE_DATE = re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日")
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 CONFIG_PATH = Path(__file__).with_name("marathon_sources.json")
+AIMS_ORIGIN = "https://aims-worldrunning.org"
+AIMS_CHINA = AIMS_ORIGIN + "/countries/22.html"
+MONTHS = "January February March April May June July August September October November December".split()
 
 
 def require(condition, message):
@@ -139,8 +143,8 @@ class CalendarHtml(HTMLParser):
         self.close()
 
     def handle_starttag(self, tag, attrs):
-        if tag in {"h1", "h3", "p", "a"}:
-            self.active[tag] = (dict(attrs).get("href"), [])
+        if tag in {"h1", "h2", "h3", "p", "a", "time"}:
+            self.active[tag] = (dict(attrs).get("datetime" if tag == "time" else "href"), [])
 
     def handle_data(self, data):
         for _, texts in self.active.values():
@@ -221,6 +225,11 @@ def parse_detail(html, card, organization, now):
             and any(part.strip().startswith(rule["city"]) for part in location)
             and (not rule.get("province") or location[0].strip().startswith(rule["province"])),
             "Calendar detail location disagrees with the configured series")
+    return planned_edition(card, organization, now)
+
+
+def planned_edition(card, organization, now):
+    rule = card.match
     slug = rule["series_id"]
     return {
         "event_id": f"{slug}_{card.year}", "series_id": slug, "year": card.year,
@@ -262,33 +271,176 @@ def warn(message):
     print(f"Warning: {message}", file=sys.stderr)
 
 
-def collect(config, today, now, fetch):
+class CalendarAccessDenied(ValueError):
+    """The calendar could not supply any verifiable editions because access was denied."""
+
+
+def fetch_page(fetch, url):
+    try:
+        return fetch(url)
+    except HTTPError as error:
+        with error:
+            if error.code != 403:
+                raise
+            if (error.headers or {}).get("Server", "").lower() == "cloudflare":
+                body = error.read(16384).lower()
+                if (re.search(rb"\b1008\b", body) and b"has banned your ip address" in body):
+                    raise CalendarAccessDenied("HTTP 403 Cloudflare 1008") from None
+        return None
+
+
+def collect_primary(config, today, now, fetch):
     url = config["calendar_url"]
-    parsed = https_url(url)
-    require(not parsed.query and not parsed.fragment, "Calendar list URL must be a base page")
     max_pages = config["max_pages"]
-    require(type(max_pages) is int and 1 <= max_pages <= 12, "Invalid calendar page cap")
-    require(string(config["organization"], 160), "Invalid calendar organization")
     through = three_month_end(today)
     pages = [url] + [f"{url}?page={number}" for number in range(2, max_pages + 1)]
+
+    def listing(page):
+        html = fetch_page(fetch, page)
+        return None if html is None else list_cards(html, url, config["matches"], today, through)
+
+    # An explicit IP denial applies to the whole site. Check the first page before submitting the rest.
+    first = listing(url)
     with ThreadPoolExecutor(max_workers=4) as pool:
-        groups = pool.map(lambda page: list_cards(fetch(page), url, config["matches"], today, through), pages)
-        cards = {card.url: card for group in groups for card in group}
+        groups = [first, *pool.map(listing, pages[1:])]
+        blocked = groups.count(None)
+        cards = {card.url: card for group in groups if group is not None for card in group}
+        if blocked and not cards:
+            raise CalendarAccessDenied("HTTP 403 on calendar listings")
+        if blocked:
+            warn(f"HTTP 403 on {blocked} calendar listing(s); coverage incomplete")
         require(0 < len(cards) <= 60, "Empty or excessive selected calendar results")
 
         def detail(card):
-            return parse_detail(fetch(card.url), card, config["organization"], now)
+            html = fetch_page(fetch, card.url)
+            return None if html is None else parse_detail(html, card, config["organization"], now)
 
         futures = {pool.submit(detail, card): card for card in cards.values()}
         events = []
+        denied_details = 0
         for future, card in futures.items():
             try:
-                events.append(future.result())
+                event = future.result()
+            except CalendarAccessDenied:
+                raise
             except (OSError, ValueError, LookupError) as error:
                 warn(f"Detail unavailable for {card.match['series_id']}_{card.year} "
                      f"({type(error).__name__}); retaining previous entry")
+                continue
+            if event is None:
+                denied_details += 1
+            else:
+                events.append(event)
+    if denied_details == len(cards):
+        raise CalendarAccessDenied("HTTP 403 on all calendar details")
+    if denied_details:
+        warn(f"HTTP 403 on {denied_details} calendar detail(s); retaining previous entries")
     require(events, "No selected calendar details could be verified")
-    return events, len(events) == len(cards)
+    return events, not blocked and len(events) == len(cards)
+
+
+def aims_cards(html, rules, today):
+    through = three_month_end(today)
+    link = current = None
+    for tag, href, text in CalendarHtml(html).elements:
+        if tag == "a":
+            link = href if href in rules and text == rules[href]["aims_name"] else None
+        elif tag == "h3":
+            current = link if link and text == rules[link]["aims_name"] else None
+            link = None
+        elif tag == "p" and current:
+            url = current
+            current = None
+            match = re.match(r"Next confirmed event:\s+[A-Za-z]{3} (\d{1,2}) ([A-Za-z]+) (\d{4})\b", text)
+            if match:
+                day, month, year = match.groups()
+                race_date = date(int(year), MONTHS.index(month) + 1, int(day))
+                if today <= race_date <= through:
+                    yield Card(url, rules[url], race_date.year, race_date)
+
+
+def verify_aims_detail(html, card):
+    elements = CalendarHtml(html).elements
+    require([text for tag, _, text in elements if tag == "h1"] == [card.match["aims_name"]],
+            "AIMS race name mismatch")
+    require(("a", AIMS_CHINA, "China") in elements, "AIMS country mismatch")
+    require(any(tag == "h2" and re.match(r"China\s*\|\s*M\b", text) for tag, _, text in elements),
+            "AIMS marathon distance missing")
+    forthcoming = False
+    for tag, value, text in elements:
+        if tag == "h3":
+            forthcoming = text == "Forthcoming events"
+        elif forthcoming and tag == "time" and value == card.race_date.isoformat():
+            return
+    raise ValueError("AIMS date missing or inconsistent")
+
+
+def collect_aims(rules, today, now, fetch, existing):
+    index = fetch_page(fetch, AIMS_CHINA)
+    if index is None:
+        raise CalendarAccessDenied("HTTP 403 on AIMS directory")
+    cards = list(aims_cards(index, rules, today))
+    require(cards and len({card.url for card in cards}) == len(cards), "No unique upcoming AIMS listings")
+    accepted = []
+    denied = 0
+    for card in cards:
+        try:
+            page = fetch_page(fetch, card.url)
+            if page is None:
+                denied += 1
+                continue
+            verify_aims_detail(page, card)
+        except CalendarAccessDenied:
+            raise
+        except (OSError, ValueError, LookupError) as error:
+            warn(f"AIMS detail unavailable for {card.match['series_id']} ({type(error).__name__})")
+            continue
+        candidate = planned_edition(card, "AIMS", now)
+        old = existing.get(candidate["event_id"])
+        if old and (old["race_date"] != candidate["race_date"] or old["status"] not in {"PLANNED", "CONFIRMED"}):
+            warn(f"AIMS conflicts with {candidate['event_id']}; retaining previous entry")
+            continue
+        accepted.append(candidate)
+    if denied == len(cards):
+        raise CalendarAccessDenied("HTTP 403 on all AIMS details")
+    require(accepted, "No consistent upcoming AIMS editions verified")
+    print(f"Calendar source=AIMS verified={len(accepted)} selected={len(cards)}", file=sys.stderr)
+    # AIMS only covers selected full marathons. It cannot certify coverage of the wider calendar.
+    return accepted, False
+
+
+def aims_rules(matches):
+    rules = {}
+    for rule in matches:
+        if "aims_id" not in rule:
+            continue
+        number = rule["aims_id"]
+        require(type(number) is int and 1 <= number <= 999999 and string(rule.get("aims_name"), 120)
+                and rule["distances"] == ["MARATHON"], "Invalid AIMS series mapping")
+        url = f"{AIMS_ORIGIN}/races/{number}.html"
+        require(url not in rules, "Duplicate AIMS race")
+        rules[url] = rule
+    require(1 <= len(rules) <= 12 and len({r["series_id"] for r in rules.values()}) == len(rules),
+            "Invalid or repeated AIMS series")
+    return rules
+
+
+def collect(config, today, now, fetch, existing=None):
+    mode = config.get("source_mode", "primary_only")
+    require(mode in {"primary_only", "primary_with_aims", "aims_only"}, "Unknown calendar source mode")
+    rules = aims_rules(config["matches"]) if mode != "primary_only" else {}
+    if mode != "aims_only":
+        parsed = https_url(config["calendar_url"])
+        require(not parsed.query and not parsed.fragment, "Calendar list URL must be a base page")
+        require(type(config["max_pages"]) is int and 1 <= config["max_pages"] <= 12, "Invalid calendar page cap")
+        require(string(config["organization"], 160), "Invalid calendar organization")
+        try:
+            return collect_primary(config, today, now, fetch)
+        except (OSError, ValueError, LookupError) as error:
+            if mode == "primary_only":
+                raise
+            warn(f"Primary calendar unavailable ({type(error).__name__}); checking AIMS")
+    return collect_aims(rules, today, now, fetch, existing or {})
 
 
 def merge_events(previous, curated, candidates):
@@ -374,8 +526,9 @@ def build_snapshot(config_path, output, today, now, fetch):
         require(rule["series_id"] in series and string(rule["city"], 80)
                 and optional_text(rule.get("province"), 80) and valid_distances(rule["distances"])
                 and "year" in re.compile(rule["name_pattern"]).groupindex, "Invalid calendar match rule")
-    candidates, complete = collect(config, today, now, fetch)
-    events = merge_events(previous["events"], seed["events"], candidates)
+    baseline = merge_events(previous["events"], seed["events"], [])
+    candidates, complete = collect(config, today, now, fetch, {event["event_id"]: event for event in baseline})
+    events = merge_events(baseline, [], candidates)
     coverage = max(previous["coverage_through"], seed["coverage_through"])
     if complete:
         coverage = max(coverage, max(event["race_date"] for event in events

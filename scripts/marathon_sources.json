@@ -1,5 +1,6 @@
 {
   "seed": "../src/main/resources/marathon/marathon_events.json",
+  "source_mode": "aims_only",
   "calendar_url": "https://chinamarathon.com/",
   "organization": "中国马拉松赛历",
   "max_pages": 7,
@@ -27,6 +28,8 @@
     },
     {
       "series_id": "guangzhou_marathon",
+      "aims_id": 10397,
+      "aims_name": "Guangzhou Marathon",
       "name_pattern": "(?P<year>[0-9]{4})(?:广汽丰田)?广州马拉松(?:赛)?",
       "city": "广州",
       "province": "广东",
@@ -48,6 +51,8 @@
     },
     {
       "series_id": "shanghai_marathon",
+      "aims_id": 933,
+      "aims_name": "Shanghai Marathon",
       "name_pattern": "(?P<year>[0-9]{4})上海马拉松",
       "city": "上海",
       "province": null,
@@ -55,6 +60,8 @@
     },
     {
       "series_id": "chongqing_marathon",
+      "aims_id": 10305,
+      "aims_name": "Chongqing International Marathon",
       "name_pattern": "(?P<year>[0-9]{4})重庆马拉松",
       "city": "重庆",
       "province": null,
@@ -62,6 +69,8 @@
     },
     {
       "series_id": "xiamen_marathon",
+      "aims_id": 632,
+      "aims_name": "C&D Xiamen Marathon",
       "name_pattern": "(?P<year>[0-9]{4})(?:建发)?厦门马拉松(?:赛)?",
       "city": "厦门",
       "province": "福建",
@@ -69,6 +78,8 @@
     },
     {
       "series_id": "beijing_marathon",
+      "aims_id": 852,
+      "aims_name": "Beijing Marathon",
       "name_pattern": "(?P<year>[0-9]{4})(?:中国银行)?北京马拉松(?:暨全国马拉松锦标赛)?",
       "city": "北京",
       "province": null,

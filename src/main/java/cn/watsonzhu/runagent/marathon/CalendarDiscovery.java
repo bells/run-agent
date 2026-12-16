@@ -29,9 +29,11 @@ final class CalendarDiscovery {
     private static final Pattern DATE = Pattern.compile(
             "(?<!\\d)(?:(20\\d{2})\\s*[年./-]\\s*)?(\\d{1,2})\\s*[月./-]\\s*(\\d{1,2})(?:[日号]|(?!\\d))");
     private static final Pattern RACE = Pattern.compile("([\\p{IsHan}·]{2,18}?(?:马拉松|半马|全马))");
-    private static final Pattern BOUNDARY = Pattern.compile("[。!?;]|(?=\\s+20\\d{2}年?\\s*[\\p{IsHan}]{2,12}马拉松)");
+    // Headlines can lead with registration, and the following clause can switch to a different calendar year.
+    private static final Pattern BOUNDARY = Pattern.compile("[。!?;]|,(?=(?:赛事|本届|本次|比赛)?(?:预?报名|抽签|领物))"
+            + "|(?<=报名开启)\\s+|(?<=开始报名)\\s+|(?<=报名启动)\\s+|(?=\\s+20\\d{2}年?\\s*[\\p{IsHan}]{2,12}马拉松)");
     private static final Pattern UNCERTAIN = Pattern.compile(
-            "取消|延期|暂停|推迟|原定|待定|拟于|预计|暂定|或将|有望|往届|去年|上届|未定|辟谣|尚未|未公布|传闻|线上赛|发布会|启动仪式");
+            "取消|延期|暂停|推迟|原定|待定|拟于|预计|暂定|或将|有望|往届|去年|上届|未定|辟谣|尚未|未公布|传闻|线上赛|发布会|通气会|推介会|说明会|启动仪式|签约仪式|抽签仪式|发布仪式");
     private static final Pattern START = Pattern.compile("举行|举办|鸣枪|起跑|开跑|开赛|发枪|比赛时间|比赛日期|赛事日期|定档");
     private static final Pattern ENTRY = Pattern.compile("报名|中签|抽签|领物|截止|发布会|公布|开通|启动");
     private static final Pattern FEATURED = Pattern.compile("大满贯|白金标|金标|金牌赛事|重点赛事|热门赛事");
@@ -114,7 +116,8 @@ final class CalendarDiscovery {
         if (line.isBlank() || line.length() > 350 || UNCERTAIN.matcher(line).find()) return null;
         var race = RACE.matcher(line);
         if (!race.find()) return null;
-        String name = race.group(1).replaceFirst("^(?:年|日|号|中国·|将于|举办的)", "");
+        String name = race.group(1).replaceFirst("^(?:年|日|号|中国·|将于|举办的)", "")
+                .replaceFirst("^[\\p{IsHan}]{2,8}银行(?=[\\p{IsHan}]{2,}(?:马拉松|半马|全马))", "");
         if (race.find() || GENERIC.matcher(name).find() || !name.matches(MarathonUpdates.EVENT_NAME)
                 || name.matches("(?:全程|半程|城市|国际|路跑)马拉松")) return null;
         var scope = query.calendar();

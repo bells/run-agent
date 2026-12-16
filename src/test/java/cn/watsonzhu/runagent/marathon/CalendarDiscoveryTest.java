@@ -207,4 +207,19 @@ class CalendarDiscoveryTest {
                         .doesNotContain("event:error", "private", "未来三个月"));
         verifyNoInteractions(agent);
     }
+
+    @Test
+    void separatesBriefingAndRegistrationDatesFromTheStartAndMergesBankSponsoredNames() {
+        var news = new Source("今日14时报名开启 春湖马拉松2027年3月21日7点半鸣枪",
+                URI.create("https://news.example/announcement"), LocalDate.parse("2026-12-14"),
+                "12月14日上午，2027示例银行春湖马拉松（以下简称“春马”）新闻通气会举行。"
+                        + "组委会宣布：2027示例银行春湖马拉松将于2027年3月21日7点30分鸣枪起跑，"
+                        + "赛事报名通道将于2026年12月14日下午2点开启。");
+        var chat = chat(new MarathonUpdates(NOW, 1, 1, query -> new Lookup(List.of(news,
+                page("2027年春湖马拉松获世界田联金标认证。12月15日，2027江城马拉松新闻通气会举行。"
+                        + "2027示例银行晚湖马拉松将于2027年4月18日鸣枪，报名将于2026年12月16日启动。")), List.of())));
+        assertThat(chat.query(QUESTION, AdviceContext.NONE, false).orElseThrow().content())
+                .containsOnlyOnce("春湖马拉松").contains("2027-03-21", "2027-04-18", "世界田联金标", "晚湖马拉松")
+                .doesNotContain("江城马拉松", "2027-12-14", "2027-12-15", "示例银行");
+    }
 }

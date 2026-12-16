@@ -103,6 +103,17 @@ public final class MarathonCalendar {
 
     CalendarResult query(String city, String month, String distance, Integer limit, String raceName,
                          boolean featured, RaceCountry country) {
+        return query(city, month, distance, limit, raceName, featured, country, null);
+    }
+
+    record Window(LocalDate from, LocalDate to) {
+        boolean contains(LocalDate date) {
+            return !date.isBefore(from) && !date.isAfter(to);
+        }
+    }
+
+    CalendarResult query(String city, String month, String distance, Integer limit, String raceName,
+                         boolean featured, RaceCountry country, Window window) {
         CalendarSnapshot data = current();
         if (limit != null && limit < 1 || tooLong(city, 80) || tooLong(raceName, 160)
                 || tooLong(distance, 40) || tooLong(month, 7)) {
@@ -132,12 +143,12 @@ public final class MarathonCalendar {
                 .filter(event -> selectedDistance == null || event.distances().contains(selectedDistance))
                 .filter(event -> locality.isEmpty() || locality.equals(normalizePlace(event.city()))
                         || locality.equals(normalizePlace(event.province())))
-                .filter(event -> inWindow(event, selectedMonth, now))
+                .filter(event -> inWindow(event, selectedMonth, now, window))
                 .sorted(Comparator.comparing(Event::raceDate).thenComparing(Event::eventId))
                 .map(event -> entry(event, bySeriesId.get(event.seriesId()), now))
                 .toList();
         LocalDate today = LocalDate.ofInstant(now, DOMESTIC_ZONE);
-        LocalDate through = windowEnd(today, selectedMonth);
+        LocalDate through = window == null ? windowEnd(today, selectedMonth) : window.to();
         boolean overlapsWindow = !through.isBefore(today)
                 && (selectedMonth == null || !selectedMonth.atDay(1).isAfter(through));
         Status status = entries.isEmpty() ? Status.NO_MATCH : Status.READY;
@@ -149,9 +160,10 @@ public final class MarathonCalendar {
         return result(status, entries.stream().limit(maxResults).toList(), data);
     }
 
-    private static boolean inWindow(Event event, YearMonth month, Instant now) {
+    private static boolean inWindow(Event event, YearMonth month, Instant now, Window window) {
         if (event.status() != EventStatus.CONFIRMED && event.status() != EventStatus.PLANNED) return false;
         LocalDate today = LocalDate.ofInstant(now, ZoneId.of(event.timezone()));
+        if (window != null) return !event.raceDate().isBefore(today) && window.contains(event.raceDate());
         return !event.raceDate().isBefore(today) && !event.raceDate().isAfter(windowEnd(today, month))
                 && (month == null || YearMonth.from(event.raceDate()).equals(month));
     }

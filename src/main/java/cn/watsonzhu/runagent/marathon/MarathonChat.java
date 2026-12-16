@@ -48,7 +48,9 @@ public final class MarathonChat {
     private static final Pattern RACE_WORD = Pattern.compile("马拉松|半马|全马|跑步赛事|marathon");
     private static final String EVENT_WORD = "(?:路跑|跑步)?(?:比赛|赛事|马拉松|全马|半马)";
     private static final Pattern CALENDAR_LIST = Pattern.compile(
-            "(?:有(?:哪些|什么|啥)|哪几场|有哪些热门|推荐.{0,8}|列出|查一下)\\s*" + EVENT_WORD
+            "(?:明年|今年|后年|20[0-9]{2}年?).{0,12}(?:赛历|(?:哪些|有什么|推荐).{0,8}" + EVENT_WORD + ")"
+                    + "|" + EVENT_WORD + "(?:赛事)?(?:值得报名|值得参加|推荐哪些|有哪些(?:值得|可以|适合|能))"
+                    + "|(?:有(?:哪些|什么|啥)|哪几场|有哪些热门|推荐.{0,8}|列出|查一下)\\s*" + EVENT_WORD
                     + "|(?:比赛|赛事)(?:日历|赛历)|(?:热门|重点|重量级)(?:的)?(?:比赛|赛事|马拉松|半马|全马)"
                     + "|(?:最近|接下来|近三个月|未来三个月|下个?月|本月|\\d{1,2}\\s*月).{0,18}"
                     + "(?:有|有哪些|有什么).{0,8}" + EVENT_WORD);
@@ -349,7 +351,8 @@ public final class MarathonChat {
             if (location == null) return Optional.of(Reply.facts("你说的“国内”是指哪个国家或地区？", NEEDS_DETAILS));
             country = location;
         }
-        if (race != null && podium && !weather && !advice && !raceWideResult(text, race)) {
+        if (race == null) return Optional.of(calendarList(text, owner, requestId, today, country, context));
+        if (podium && !weather && !advice && !raceWideResult(text, race)) {
             var resolved = unresolved.get();
             if (resolved.isPresent()) return resolved;
         }
@@ -360,7 +363,7 @@ public final class MarathonChat {
         // question after a race rarely names the year. The search budget and the failure cooldown still apply.
         boolean fillOfficialResults = podium && (owner || updates != null);
         boolean refresh = owner && text.contains("刷新");
-        var podiumResult = race == null || !podium ? null : country == null
+        var podiumResult = !podium ? null : country == null
                 ? marathons.podium(race, year, category(text), distance, fillOfficialResults, refresh)
                 : marathons.podium(race, year, category(text), distance, fillOfficialResults, refresh, country);
         String podiumText = podiumResult == null ? "" : MarathonAnswerText.podium(podiumResult, country, category(text));
@@ -371,22 +374,19 @@ public final class MarathonChat {
 
         var providedDate = DATE.matcher(text);
         boolean hasDate = providedDate.find();
-        String selectedMonth = race != null && hasDate ? null : month(text, today);
-        String locality = race == null ? locality(text, country == null ? context : AdviceContext.NONE) : null;
-        boolean featured = race == null && matches(FEATURED, text);
+        String selectedMonth = hasDate ? null : month(text, today);
         CalendarResult calendar = country == null
-                ? marathons.calendar(locality, selectedMonth, distance, null, race, featured, false)
-                : marathons.calendar(locality, selectedMonth, distance, null, race, featured, country);
+                ? marathons.calendar(null, selectedMonth, distance, null, race, false, false)
+                : marathons.calendar(null, selectedMonth, distance, null, race, false, country);
         var entries = calendar.events().stream()
-                .filter(entry -> race == null || year == null || hasDate || podium || entry.event().year() == year)
+                .filter(entry -> year == null || hasDate || podium || entry.event().year() == year)
                 .toList();
         String content = podiumText.isEmpty() ? "" : podiumText + "\n\n";
-        if (country != null && race == null) content += "查询范围为" + country.name() + "。\n\n";
         content += MarathonAnswerText.calendar(calendar, entries, distance, clock.instant());
         var calendarOutcome = outcome(calendar.status());
         var outcome = podiumResult == null
                 ? (entries.isEmpty() && calendarOutcome == SOURCED ? NO_EVIDENCE : calendarOutcome) : podiumOutcome;
-        if (updates != null && race != null && schedule && !podium) {
+        if (updates != null && schedule && !podium) {
             var fallback = scheduleFallback(text, race, year, distance, entries, owner);
             if (fallback != null) {
                 content += "\n\n" + fallback.content();
@@ -395,7 +395,7 @@ public final class MarathonChat {
         }
 
         AdviceContext planned = context.withChatHints(message);
-        CalendarEntry raceEntry = race != null && entries.size() == 1 ? entries.getFirst() : null;
+        CalendarEntry raceEntry = entries.size() == 1 ? entries.getFirst() : null;
         if (statedRace != null && raceEntry == null) {
             return Optional.of(new RacePreparation(race, statedRace.date())
                     .reply(content + "\n按你提供的日期准备比赛。", statedRace.city()));
@@ -426,6 +426,53 @@ public final class MarathonChat {
                 + "; schedule status: " + event.status() + "; days until event: " + raceEntry.daysUntilRace()
                 + "; distances: " + event.distances() + ".";
         return Optional.of(new Reply(content, modelContext, advice, weatherPlan.context(), weatherPlan.note(), false, outcome));
+    }
+
+    private Reply calendarList(String text, boolean owner, String requestId, LocalDate today,
+                               RaceCountry country, AdviceContext context) {
+        String month = month(text, today);
+        Integer year = year(text, today);
+        String distance = distance(text);
+        boolean featured = matches(FEATURED, text);
+        // The UI sends its weather city on every turn, even for a worldwide calendar question.
+        boolean nearby = text.contains("附近") || text.contains("本地") || text.contains("同城") || text.contains("周边");
+        String place = locality(text);
+        String locality = place == null && nearby && country == null ? context.city() : place;
+        if (nearby && locality == null) return Reply.facts("想查哪个城市附近的比赛？", NEEDS_DETAILS);
+        if ("invalid".equals(month)) return Reply.facts("请提供有效的比赛月份。", NEEDS_DETAILS);
+        LocalDate from = today;
+        LocalDate to = today.plusMonths(3).minusDays(1);
+        if (month != null) {
+            var selected = YearMonth.parse(month);
+            from = selected.atDay(1);
+            to = selected.atEndOfMonth();
+        } else if (year != null) {
+            from = LocalDate.of(year, 1, 1);
+            to = LocalDate.of(year, 12, 31);
+        }
+        if (to.isBefore(today)) return Reply.facts("该时段已经结束，请指定未来的比赛月份或年份。", NEEDS_DETAILS);
+        if (from.isBefore(today)) from = today;
+        var window = new MarathonCalendar.Window(from, to);
+        var calendar = marathons.calendarList(locality, distance, featured, country, window);
+        var entries = calendar.events();
+        var now = clock.instant();
+        boolean recommend = text.contains("值得") || text.contains("推荐") || text.contains("报名");
+        boolean gap = entries.isEmpty() || calendar.status() == Status.PARTIAL || MarathonAnswerText.stale(calendar, now)
+                || recommend && entries.stream().noneMatch(entry -> entry.daysUntilRegistrationDeadline() != null
+                        && entry.daysUntilRegistrationDeadline() >= 0);
+        var outcome = outcome(calendar.status());
+        MarathonUpdates.Answer supplement = null;
+        if (gap && updates != null && outcome != NEEDS_DETAILS) {
+            // A weather/profile location or free-form address must never become an external query.
+            if (locality == null || locality.equals(place) && marathons.locations().contains(place)) {
+                var query = CalendarDiscovery.query(window, place, country, featured, project(text), entries, recommend);
+                supplement = updates.answerWithEvidence(query, owner, requestId);
+                outcome = entries.isEmpty() ? supplement.outcome() : PARTIAL;
+            }
+        }
+        String content = MarathonAnswerText.calendarList(window, calendar, distance, country, now, recommend, supplement);
+        var plan = weatherPlan(text, matches(WEATHER, text), distance, context.withChatHints(text), null);
+        return new Reply(content, "", matches(ADVICE, text), plan.context(), plan.note(), false, outcome);
     }
 
     private static EvidenceOutcome outcome(Status status) {
@@ -713,7 +760,7 @@ public final class MarathonChat {
         return names.stream().limit(8).toList();
     }
 
-    private String locality(String text, AdviceContext context) {
+    private String locality(String text) {
         String compact = compact(text);
         var known = marathons.locations().stream().filter(value -> {
             String alias = compact(value).replaceFirst("(省|市|自治区|特别行政区)$", "");
@@ -722,7 +769,7 @@ public final class MarathonChat {
         if (known.isPresent()) return known.get();
         var explicit = EXPLICIT_CITY.matcher(text);
         if (explicit.find()) return explicit.group(1) == null ? explicit.group(2) : explicit.group(1);
-        return context.city();
+        return null;
     }
 
     private static WeatherPlan weatherPlan(String text, boolean requested, String distance, AdviceContext planned,
@@ -783,6 +830,7 @@ public final class MarathonChat {
         if (matcher.find()) return Integer.valueOf(matcher.group(1));
         if (text.contains("去年")) return today.getYear() - 1;
         if (text.contains("今年")) return today.getYear();
+        if (text.contains("后年")) return today.getYear() + 2;
         return text.contains("明年") ? today.getYear() + 1 : null;
     }
 

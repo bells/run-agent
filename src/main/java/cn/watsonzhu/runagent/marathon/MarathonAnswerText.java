@@ -25,7 +25,36 @@ final class MarathonAnswerText {
     // The calendar is synced once a day. Three days without a new snapshot is no longer a fresh calendar.
     private static final long STALE_AFTER_DAYS = 3;
 
+    static String calendarList(MarathonCalendar.Window window, CalendarResult calendar, String distance,
+                               RaceCountry country, Instant now, boolean recommend, MarathonUpdates.Answer supplement) {
+        var entries = calendar.events();
+        String heading = "**" + CalendarDiscovery.period(window.from(), window.to()) + (country == null ? "" : " · " + country.name())
+                + (recommend ? " · 报名选赛" : " · 赛事日历") + "**";
+        String local = calendar(calendar, entries, distance, now,
+                supplement == null ? "本地赛历暂无该时段的匹配记录。" : "");
+        var sections = new ArrayList<String>();
+        sections.add(heading);
+        boolean leads = supplement != null && supplement.outcome() == MarathonChat.EvidenceOutcome.SOURCED;
+        if (leads && recommend) sections.add(supplement.content());
+        if (!entries.isEmpty() && recommend) {
+            long closed = entries.stream().filter(entry -> entry.daysUntilRegistrationDeadline() != null
+                    && entry.daysUntilRegistrationDeadline() < 0).count();
+            sections.add("**本地赛历**" + (closed == 0 ? "" : " · " + closed + " 场已截止报名，仅供参考"));
+        }
+        if (!local.isBlank()) sections.add(local);
+        if (supplement != null && !(leads && recommend)) sections.add(supplement.content());
+        if (recommend && (!entries.isEmpty() || leads)) {
+            sections.add("报名之前，请先核对组委会的报名窗口、抽签和资格要求。已公布赛期的比赛也可能已经截止报名。");
+        }
+        return String.join("\n\n", sections);
+    }
+
     static String calendar(CalendarResult calendar, List<CalendarEntry> events, String project, Instant now) {
+        return calendar(calendar, events, project, now, "在现有赛历和未来三个月的查询范围内没有匹配的赛事。");
+    }
+
+    private static String calendar(CalendarResult calendar, List<CalendarEntry> events, String project, Instant now,
+                           String emptyMessage) {
         // A rejected or unavailable request says nothing about the calendar, so it gets no coverage or age notes.
         if (calendar.status() == Status.INVALID) return "赛事查询条件有误。请使用有效的月份、地点及全马或半马项目。";
         if (calendar.status() == Status.UNAVAILABLE) return "赛事日历暂不可用。";
@@ -35,7 +64,7 @@ final class MarathonAnswerText {
                     .append(events.stream().map(CalendarEntry::name).distinct().collect(Collectors.joining("、")))
                     .append("。");
         } else {
-            if (events.isEmpty()) answer.append("在现有赛历和未来三个月的查询范围内没有匹配的赛事。");
+            if (events.isEmpty()) answer.append(emptyMessage);
             if (events.size() > 1) answer.append("共 ").append(events.size()).append(" 场赛事，按比赛日期排列。\n");
             for (var entry : events) appendEvent(answer, entry, project);
         }
@@ -50,13 +79,18 @@ final class MarathonAnswerText {
             LocalDate published = LocalDate.ofInstant(calendar.updatedAt(), BEIJING);
             long age = ChronoUnit.DAYS.between(published, LocalDate.ofInstant(now, BEIJING));
             notes.add("数据更新于 " + published + "。");
-            if (age >= STALE_AFTER_DAYS) {
+            if (stale(calendar, now)) {
                 notes.add("赛历已 " + age + " 天未更新，比赛日期和报名信息请以赛事官网为准。");
             }
         }
         // In Markdown a paragraph that follows a list without a blank line belongs to the last item.
         if (!notes.isEmpty()) answer.append("\n\n").append(String.join("", notes));
         return answer.toString().strip();
+    }
+
+    static boolean stale(CalendarResult calendar, Instant now) {
+        return calendar.updatedAt() == null || ChronoUnit.DAYS.between(LocalDate.ofInstant(calendar.updatedAt(), BEIJING),
+                LocalDate.ofInstant(now, BEIJING)) >= STALE_AFTER_DAYS;
     }
 
     private static void appendEvent(StringBuilder answer, CalendarEntry entry, String project) {

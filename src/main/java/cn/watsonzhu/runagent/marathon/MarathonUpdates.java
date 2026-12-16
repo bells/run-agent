@@ -148,7 +148,15 @@ final class MarathonUpdates {
         long started = System.nanoTime();
         try {
             Query search = missing.isEmpty() ? query : query.withRequested(missing);
-            var fetched = select(query, lookup.apply(search), today);
+            var result = lookup.apply(search);
+            if (query.kind() == Kind.CALENDAR) {
+                Answer answer = CalendarDiscovery.answer(query, result.sources(), today);
+                boolean found = answer.outcome() == SOURCED;
+                remember(query, answer, found ? POSITIVE_TTL : NEGATIVE_TTL);
+                logOutcome(query, answer.outcome().name(), requestId, started);
+                return answer;
+            }
+            var fetched = select(query, result, today);
             if (store != null && query.persistFacts() && !fetched.isEmpty()) store.remember(query, fetched);
             var evidence = Stream.concat(local.stream(), fetched.stream()).distinct()
                     .sorted(Comparator.comparing(Supported::official).reversed()).toList();
@@ -737,6 +745,7 @@ final class MarathonUpdates {
         ATHLETE("参赛计划", "马拉松 参赛 下一站"),
         ATHLETE_RESULT("近期比赛成绩", "马拉松 最新比赛成绩 完赛 战报"),
         COURSE("赛道公开资料", "赛道 路线 爬升 竞赛规程"),
+        CALENDAR("公开赛历", "马拉松 赛历 比赛日期 报名 组委会"),
         SCHEDULE("赛事时间", "比赛日期 起跑时间 报名开始 报名截止");
 
         final String label;
@@ -781,7 +790,13 @@ final class MarathonUpdates {
     }
 
     record Query(Kind kind, String subject, int year, LocalDate from, LocalDate to, String project,
-                 List<String> aliases, List<String> officialHosts, Set<Fact> requested, String race) {
+                 List<String> aliases, List<String> officialHosts, Set<Fact> requested, String race,
+                 CalendarDiscovery.Filter calendar) {
+        Query(Kind kind, String subject, int year, LocalDate from, LocalDate to, String project,
+              List<String> aliases, List<String> officialHosts, Set<Fact> requested, String race) {
+            this(kind, subject, year, from, to, project, aliases, officialHosts, requested, race, null);
+        }
+
         Query(Kind kind, String subject, int year, LocalDate from, LocalDate to, String project,
               List<String> aliases, List<String> officialHosts) {
             this(kind, subject, year, from, to, project, aliases, officialHosts, Set.of());
@@ -807,7 +822,7 @@ final class MarathonUpdates {
 
         boolean persistFacts() {
             // A short stored quote omits roster headings and can outlive an amended race-week notice.
-            return kind != Kind.BRIEFING && kind != Kind.LINEUP;
+            return kind != Kind.BRIEFING && kind != Kind.LINEUP && kind != Kind.CALENDAR;
         }
 
         String storageKey() { return storageKey(project); }
@@ -826,6 +841,10 @@ final class MarathonUpdates {
         }
 
         String searchText() {
+            if (kind == Kind.CALENDAR) {
+                return CalendarDiscovery.period(from, to) + " " + subject + " "
+                        + (project == null ? "" : project + " ") + kind.searchTerms;
+            }
             boolean athleteQuery = kind == Kind.ATHLETE || kind == Kind.ATHLETE_RESULT;
             String dateOrEdition = athleteQuery && from.equals(to)
                     ? from.format(DateTimeFormatter.ofPattern("uuuu年M月d日")) : Integer.toString(year);

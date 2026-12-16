@@ -81,6 +81,11 @@ public final class MarathonService {
         return calendar.query(city, month, distance, limit, raceName, featured, country);
     }
 
+    CalendarResult calendarList(String city, String distance, boolean featured, RaceCountry country,
+                                MarathonCalendar.Window window) {
+        return calendar.query(city, null, distance, null, null, featured, country, window);
+    }
+
     void refreshRecentPodiums() {
         if (lookup == null) {
             log.info("marathon_podium_backfill status=LOOKUP_UNAVAILABLE");

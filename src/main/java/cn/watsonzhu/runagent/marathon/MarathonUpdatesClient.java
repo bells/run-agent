@@ -26,6 +26,7 @@ import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.openai.OpenAiChatOptions;
 import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import tools.jackson.databind.JsonNode;
@@ -108,7 +109,8 @@ final class MarathonUpdatesClient {
     Lookup lookup(Query query) {
         if (apiKey.isEmpty()) throw new IllegalStateException("Marathon updates search is not configured");
         List<Source> sources = metrics.stage(Stage.RACE_SEARCH, () -> search(query));
-        if (sources.isEmpty()) return new Lookup(sources, List.of());
+        // Calendar rows are matched against the excerpts directly. No generative step can add a date or a link.
+        if (sources.isEmpty() || query.kind() == Kind.CALENDAR) return new Lookup(sources, List.of());
         var roster = sources.stream().flatMap(source -> MarathonEntryList.read(query, source).stream())
                 .map(MarathonEntryList.Entry::name).distinct().limit(24).toList();
         String excerpts = IntStream.range(0, sources.size()).mapToObj(index -> {
@@ -143,6 +145,7 @@ final class MarathonUpdatesClient {
     }
 
     private List<Source> search(Query query) {
+        if (query.kind() == Kind.CALENDAR) return calendarSources(query);
         var general = search(query, query.searchText(), false);
         if (query.kind() == Kind.ATHLETE_RESULT) {
             // News and general search index different publishers. Share one extraction and one deadline.
@@ -187,6 +190,27 @@ final class MarathonUpdatesClient {
         }).block();
     }
 
+    private List<Source> calendarSources(Query query) {
+        // A single wall-clock budget covers the entire fan-out, including queued searches.
+        var searches = CalendarDiscovery.searches(query);
+        var results = Flux.fromIterable(searches).flatMap(terms ->
+                        TavilySearch.request(http, apiKey, terms, "general", 6, 2, List.of(), SEARCH_TIMEOUT)
+                                .map(response -> readSources(query, response)).materialize(), 3)
+                .take(SEARCH_TIMEOUT).collectList().block();
+        var unique = new LinkedHashMap<URI, Source>();
+        for (var result : results) {
+            if (!result.hasValue()) continue;
+            for (Source source : result.get()) {
+                unique.merge(source.url(), source, (a, b) -> a.text().length() >= b.text().length() ? a : b);
+            }
+        }
+        if (results.size() < searches.size() || results.stream().anyMatch(r -> r.isOnError())) {
+            if (unique.isEmpty()) throw new IllegalStateException("Calendar search unavailable");
+            metrics.degraded(Stage.RACE_SEARCH);
+        }
+        return List.copyOf(unique.values());
+    }
+
     private Mono<List<Source>> search(Query query, String searchText, boolean officialLineup) {
         return search(query, searchText, officialLineup,
                 query.kind() == Kind.ATHLETE_RESULT || query.kind() == Kind.BRIEFING ? "news" : "general");
@@ -203,9 +227,11 @@ final class MarathonUpdatesClient {
             throw new IllegalStateException("Invalid marathon updates search response");
         }
         var sources = new LinkedHashMap<URI, Source>();
-        response.path("results").valueStream().limit(MAX_RESULTS).forEach(node -> {
+        response.path("results").valueStream().limit(query.kind() == Kind.CALENDAR ? 6 : MAX_RESULTS).forEach(node -> {
             URI url = sourceUrl(node.path("url").asString(""));
-            String text = normalize(node.path("content").asString(""));
+            String body = node.path("content").asString("");
+            // Preserve row boundaries before whitespace normalization joins unrelated races and dates.
+            String text = normalize(query.kind() == Kind.CALENDAR ? body.replaceAll("\\R+", "。") : body);
             if (url == null || text.isBlank()) return;
             String excerpt = clip(text, 1500);
             var source = new Source(clip(node.path("title").asString(""), 180), url,

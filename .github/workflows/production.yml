@@ -1,0 +1,143 @@
+name: Hong Kong production
+
+on:
+  workflow_run:
+    workflows: [RunAgent CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: 'check 查状态，deploy 指定版本，rollback 回退，mcp 供跨仓库通知使用'
+        type: choice
+        options: [check, deploy, rollback, mcp]
+        default: check
+        required: true
+      run_agent_sha:
+        description: 'RunAgent 完整提交 SHA，留空保留线上版本'
+        type: string
+      mcp_sha:
+        description: 'Running MCP 完整提交 SHA，留空保留线上版本'
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  release:
+    if: >-
+      github.repository == 'bells/run-agent' && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' &&
+        (inputs.operation != 'mcp' || vars.PRODUCTION_AUTO_DEPLOY == 'true') &&
+        (inputs.operation != 'rollback' || github.run_attempt == 1)) ||
+       (github.event_name == 'workflow_run' && vars.PRODUCTION_AUTO_DEPLOY == 'true' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.conclusion == 'success'))
+    environment: production
+    concurrency:
+      group: hong-kong-production
+      queue: max
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      OPERATION: ${{ inputs.operation || 'agent' }}
+      AGENT_SHA: ${{ github.event.workflow_run.head_sha || inputs.run_agent_sha }}
+      MCP_SHA: ${{ inputs.mcp_sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read active release
+        env: &ssh
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: bash deploy/production-ssh.sh status-mcp > "$RUNNER_TEMP/before"
+      - name: Verify main push CI and select versions
+        id: plan
+        env: &access
+          AGENT_TOKEN: ${{ github.token }}
+          MCP_TOKEN: ${{ secrets.MCP_READ_TOKEN }}
+        run: |
+          export ACTIVE_STATE="$(cat "$RUNNER_TEMP/before")"
+          bash deploy/production-plan.sh > "$RUNNER_TEMP/plan"
+          cat "$RUNNER_TEMP/plan" >> "$GITHUB_OUTPUT"
+          if [[ $OPERATION == check ]]; then
+            GH_TOKEN="$MCP_TOKEN" gh api repos/bells/running-mcp-server/commits/main --silent
+            GH_TOKEN="$MCP_TOKEN" gh api repos/bells/running-mcp-server/actions/workflows/ci.yml --silent
+          fi
+      - name: Fetch private MCP main history without persisting credentials
+        if: steps.plan.outputs.action == 'deploy'
+        env:
+          GH_TOKEN: ${{ secrets.MCP_READ_TOKEN }}
+        run: |
+          git -c 'credential.helper=!gh auth git-credential' clone --quiet --single-branch \
+            --branch main --no-tags --no-checkout https://github.com/bells/running-mcp-server.git "$RUNNER_TEMP/mcp"
+      - uses: actions/setup-java@v5
+        if: steps.plan.outputs.action == 'deploy'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build both pinned JARs without SSH credentials or shared caches
+        if: steps.plan.outputs.action == 'deploy'
+        env:
+          AGENT: ${{ steps.plan.outputs.agent }}
+          MCP: ${{ steps.plan.outputs.mcp }}
+        run: |
+          umask 077
+          if ! ./deploy/deploy.sh bundle-mcp "$RUNNER_TEMP/release.tar" "$RUNNER_TEMP/mcp" "$AGENT" "$MCP" \
+              > "$RUNNER_TEMP/build.log" 2>&1; then
+            echo 'Release build failed. Reproduce the selected commits in the respective repositories.' >&2
+            exit 1
+          fi
+      - name: Recheck CI and head after building
+        if: steps.plan.outputs.action == 'deploy'
+        env: *access
+        run: |
+          export ACTIVE_STATE="$(cat "$RUNNER_TEMP/before")"
+          bash deploy/production-plan.sh | cmp - "$RUNNER_TEMP/plan"
+      - name: Activate or roll back under the server lock
+        id: switch
+        if: steps.plan.outputs.action == 'deploy' || steps.plan.outputs.action == 'rollback'
+        env: *ssh
+        run: |
+          active="${{ steps.plan.outputs.active }}"
+          if [[ $OPERATION == rollback ]]; then
+            bash deploy/production-ssh.sh rollback-mcp "$active"
+          else
+            bash deploy/production-ssh.sh publish-mcp "$active" "$RUNNER_TEMP/release.tar"
+          fi
+      - name: Report actual release and verify activation
+        if: "!cancelled() && steps.plan.outcome == 'success'"
+        env: *ssh
+        run: |
+          state=$(bash deploy/production-ssh.sh status-mcp)
+          ACTIVE_STATE="$state" OPERATION=check AGENT_SHA='' MCP_SHA='' bash deploy/production-plan.sh >/dev/null
+          read -r active agent mcp previous <<< "$state"
+          {
+            echo "### Hong Kong · ${{ steps.plan.outputs.action }} · $(date -u +%FT%TZ)"
+            echo "- Active: $active · Previous: $previous"
+            echo "- RunAgent: $agent"
+            echo "- Running MCP: $mcp"
+            echo "- Compose switch and health checks: ${{ steps.switch.outcome }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ $OPERATION == rollback ]]; then
+            [[ $active == "${{ steps.plan.outputs.previous }}" ]]
+          else
+            [[ $agent == "${{ steps.plan.outputs.agent }}" && $mcp == "${{ steps.plan.outputs.mcp }}" ]]
+          fi
+      - name: Verify public routes without model calls
+        id: smoke
+        env:
+          RUN_AGENT_PUBLIC_API_ENABLED: ${{ vars.RUN_AGENT_PUBLIC_API_ENABLED || 'false' }}
+        run: bash deploy/smoke-public.sh
+      - name: Report smoke result
+        if: "!cancelled() && steps.plan.outcome == 'success'"
+        run: echo "- Public smoke — ${{ steps.smoke.outcome }}" >> "$GITHUB_STEP_SUMMARY"

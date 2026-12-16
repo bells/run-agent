@@ -152,8 +152,33 @@ grep -Fx "RUN_AGENT_MCP_IMAGE=running-mcp-server:$release_mcp" "$state/releases/
 mcp_revision=$(cat "$mcp_stage/mcp-revision")
 [[ $(cat "$state/releases/$release_mcp/mcp-revision") == "$mcp_revision" ]]
 grep -q "org.opencontainers.image.revision=$mcp_revision" "$RUN_AGENT_TEST_LOG.build"
+remote() { bash "$deploy_dir/remote-release.sh" "$@"; }
+status=$(remote status-mcp)
+[[ $status == "$release_mcp $(cat "$mcp_stage/run-agent-revision") $mcp_revision $release_a" ]]
+if remote rollback-mcp "$release_mcp"; then
+  echo "CI rollback accepted a single-service target" >&2
+  exit 1
+fi
+next=ffffffffffff-001122334455
+bundle "$next"
+cp "$mcp_stage"/{mcp-revision,compose.mcp.yaml,running-mcp.jar} "$workspace/$next/"
+tar -C "$workspace/$next" -cf "$workspace/next.tar" release-id run-agent-revision compose.yaml \
+  Dockerfile run-agent.jar compose.mcp.yaml running-mcp.jar mcp-revision
+if remote deploy-mcp "$release_a" < "$workspace/next.tar"; then
+  echo "Stale release overwrote production" >&2
+  exit 1
+fi
+assert_state "$release_mcp" "$release_a"
+remote deploy-mcp "$release_mcp" < "$workspace/next.tar"
+assert_state "$next" "$release_mcp"
+if remote rollback-mcp "$release_mcp"; then exit 1; fi
+remote rollback-mcp "$next"
+assert_state "$release_mcp" "$next"
+# Restore the legacy rollback fixture.
+printf '%s\n' "$release_mcp" "$release_a" > "$state/active"
 bash "$deploy_dir/remote-release.sh" rollback
 assert_state "$release_a" "$release_mcp"
+if remote status-mcp; then exit 1; fi
 [[ $(tail -n 1 "$RUN_AGENT_TEST_LOG.compose") == *"-f $RUN_AGENT_HOST_LOG_CONFIG_DIR/compose.run-agent.yaml up"* ]]
 [[ $(tail -n 1 "$RUN_AGENT_TEST_LOG.mount") == "$state/data" ]]
 [[ ! -e "$state/data/activities.json" ]]

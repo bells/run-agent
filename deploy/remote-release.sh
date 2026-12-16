@@ -44,6 +44,17 @@ valid_release() {
   [[ $1 =~ ^[a-f0-9]{12}-[a-f0-9]{12}$ ]]
 }
 
+dual_revisions() {
+  local id=$1 agent mcp
+  valid_release "$id" && [[ -f $releases/$id/compose.mcp.yaml ]] \
+    || fail "Expected a dual-service release."
+  agent=$(cat "$releases/$id/run-agent-revision") || return 1
+  mcp=$(cat "$releases/$id/mcp-revision") || return 1
+  [[ $agent =~ ^[a-f0-9]{40}$ && $mcp =~ ^[a-f0-9]{40}$ && $id == "${agent:0:12}-"* ]] \
+    || fail "Invalid release metadata."
+  printf '%s %s\n' "$agent" "$mcp"
+}
+
 compose() {
   local release=$1
   shift
@@ -234,8 +245,8 @@ case "${1:-}" in
   platform)
     docker_platform
     exit ;;
-  deploy|deploy-mcp|rollback) ;;
-  *) fail "Expected check, platform, deploy, deploy-mcp or rollback." ;;
+  deploy|deploy-mcp|rollback|status-mcp|rollback-mcp) ;;
+  *) fail "Unknown release operation." ;;
 esac
 
 unset RUN_AGENT_IMAGE RUN_AGENT_MCP_IMAGE
@@ -255,6 +266,22 @@ if [[ -f $release_root/active ]]; then
     read -r previous
   } < "$release_root/active"
   valid_release "$current" || fail "Invalid active release state."
+fi
+if [[ $1 == status-mcp ]]; then
+  revisions=$(dual_revisions "$current")
+  [[ -z $previous ]] || valid_release "$previous" || fail "Invalid previous release."
+  printf '%s %s %s\n' "$current" "$revisions" "${previous:--}"
+  exit
+fi
+
+# An operator may have deployed locally while Actions was building the two JARs.
+if [[ $1 == rollback-mcp || ( $1 == deploy-mcp && $# -gt 1 ) ]]; then
+  [[ -n $current && $current == "${2:-}" ]] || fail "Active release changed. Re-plan deployment."
+  dual_revisions "$current" >/dev/null
+  if [[ $1 == rollback-mcp ]]; then
+    dual_revisions "$previous" >/dev/null
+    set -- rollback
+  fi
 fi
 if [[ -f $release_root/pending ]]; then
   printf 'Recovering an interrupted activation.\n' >&2

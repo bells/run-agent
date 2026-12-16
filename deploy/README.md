@@ -1,6 +1,8 @@
 # RunAgent 私有部署
 
-Mac 构建 Git 提交对应的 Java 21 JAR。Linux 主机基于固定的 Temurin 镜像组装容器。RunAgent 的 HTTP 端口只发布到宿主机的 `127.0.0.1:18080`。服务器需要 Docker Engine、支持 `--wait` 的 Compose、Bash 和 `flock`。发布账号通过 Docker 权限或已有的非交互 sudo 操作容器。
+[GitHub Actions 自动部署与回滚](production.md)和本地部署共用双服务发布包与服务器锁。自动部署默认关闭。
+
+本地工作站或 GitHub Runner 构建 Git 提交对应的 Java 21 JAR。Linux 主机基于固定的 Temurin 镜像组装容器。RunAgent 的 HTTP 端口只发布到宿主机的 `127.0.0.1:18080`。服务器需要 Docker Engine、支持 `--wait` 的 Compose、Bash 和 `flock`。发布账号通过 Docker 权限或已有的非交互 sudo 操作容器。
 
 ## 首次准备
 

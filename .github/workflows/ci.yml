@@ -30,6 +30,7 @@ jobs:
         run: |
           bash deploy/test/bundle-test.sh
           bash deploy/test/release-test.sh
+          bash deploy/test/production-test.sh
           bash deploy/test/snapshot-test.sh
           python3 deploy/test/marathon-sub3-refresh-test.py
           python3 deploy/test/marathon-calendar-sync-test.py

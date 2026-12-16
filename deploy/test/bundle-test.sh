@@ -98,4 +98,12 @@ assert_entry compose.mcp.yaml "selected MCP compose"
 assert_entry running-mcp.jar "HEAD MCP"
 assert_entry mcp-revision "$mcp_head"
 
+# A CI build has no SSH access and cannot fall back to HEAD for either service.
+: > "$RUN_AGENT_TEST_HELPER"
+"$backend/deploy/deploy.sh" bundle-mcp "$RUN_AGENT_TEST_PACKAGE" "$mcp" "$backend_revision" "$mcp_revision"
+[[ ! -s $RUN_AGENT_TEST_HELPER ]]
+assert_entry running-mcp.jar "selected MCP"
+assert_entry run-agent-revision "$backend_revision"
+assert_entry mcp-revision "$mcp_revision"
+
 printf 'Release bundle tests passed\n'

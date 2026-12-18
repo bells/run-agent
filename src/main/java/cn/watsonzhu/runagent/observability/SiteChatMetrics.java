@@ -10,11 +10,14 @@ import cn.watsonzhu.runagent.marathon.MarathonChat.EvidenceOutcome;
 import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Metrics;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
 
 @Component
 public final class SiteChatMetrics {
+    private static final Logger log = LoggerFactory.getLogger(SiteChatMetrics.class);
     private static final SiteChatMetrics DEFAULT = new SiteChatMetrics(Metrics.globalRegistry);
     private final MeterRegistry meters;
 
@@ -27,7 +30,11 @@ public final class SiteChatMetrics {
     }
 
     public Turn start() {
-        return new Turn();
+        return start(null);
+    }
+
+    public Turn start(String requestId) {
+        return new Turn(requestId);
     }
 
     public <T> T stage(Stage stage, Supplier<T> action) {
@@ -74,6 +81,11 @@ public final class SiteChatMetrics {
         private Intent intent = Intent.UNDETERMINED;
         private Outcome outcome = Outcome.ERROR;
         private String path;
+        private final String requestId;
+
+        private Turn(String requestId) {
+            this.requestId = requestId;
+        }
 
         public void orchestration(boolean owner) { path = owner ? "owner_supervisor" : "visitor_workflow"; }
 
@@ -106,7 +118,12 @@ public final class SiteChatMetrics {
         public void bundle(Bundle bundle) {
             if (bundle == null) return;
             recordEvidence(Stage.BOOKS, bundle.evidence().knowledge().status());
-            recordEvidence(Stage.WEATHER, bundle.evidence().weather().status());
+            var weather = bundle.evidence().weather();
+            recordEvidence(Stage.WEATHER, weather.status());
+            if (weather.failure() != null) {
+                meters.counter("runagent.chat.weather.failure", "reason", label(weather.failure())).increment();
+                log.info("Site chat weather requestId={} status={} reason={}", requestId, weather.status(), weather.failure());
+            }
         }
 
         private void recordEvidence(Stage stage, EvidenceStatus status) {

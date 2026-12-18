@@ -1,13 +1,13 @@
 package cn.watsonzhu.runagent.evidence;
 
-import java.time.Clock;
 import java.time.LocalDateTime;
-import java.time.temporal.ChronoUnit;
+import java.time.ZoneOffset;
 import java.util.Set;
 
 import cn.watsonzhu.runagent.config.RagProperties;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Weather;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService.DailyForecast;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import cn.watsonzhu.runagent.rag.KnowledgeSearchService;
 import org.springframework.ai.document.Document;
@@ -32,9 +32,16 @@ public final class EvidenceTestSupport {
     }
 
     private static Weather ready(AdviceContext context) {
-        var now = LocalDateTime.now(Clock.systemUTC()).truncatedTo(ChronoUnit.HOURS);
-        return new Weather(EvidenceStatus.READY, context.city(), "Asia/Shanghai", now.toString(),
-                Clock.systemUTC().instant().toString(), 18.0, 17.0, 10, 12.0, 42);
+        var now = LocalDateTime.of(2026, 12, 18, 9, 0);
+        var observedAt = now.toInstant(ZoneOffset.ofHours(8)).toString();
+        if (context.forecastPeriod() != null) {
+            var dates = context.forecastPeriod().dates(now.toLocalDate());
+            var days = dates.start().datesUntil(dates.end().plusDays(1))
+                    .map(date -> new DailyForecast(date, 12., 18., 10, 12.)).toList();
+            return Weather.daily(context.city(), "Asia/Shanghai", observedAt, days, false);
+        }
+        return new Weather(EvidenceStatus.READY, context.city(), "Asia/Shanghai", context.resolveTime(now).toString(),
+                observedAt, 18.0, 17.0, 10, 12.0, 42);
     }
 
     public static void close(RunningEvidenceService evidence) { evidence.close(); }

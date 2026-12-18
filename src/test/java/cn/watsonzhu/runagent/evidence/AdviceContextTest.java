@@ -9,6 +9,36 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class AdviceContextTest {
     @Test
+    void separatesRangesFromCitiesAndUsesSelectedLocationOnlyAsFallback() {
+        var selected = new AdviceContext("北京", java.time.LocalDateTime.parse("2026-12-18T15:00"));
+        for (String question : List.of("明后天周末深圳天气怎么样", "明后天深圳天气怎么样", "深圳周末天气怎么样",
+                "这周末深圳天气如何", "深圳下周末会下雨吗", "明天和后天深圳的天气怎么样", "周六周日深圳天气怎么样",
+                "请问这个周末深圳天气如何", "深圳这边本周末天气如何", "我在深圳，周末适合跑步吗", "深圳周末适合跑步吗", "下周末深圳气温多少",
+                "周末深圳会不会下雨", "帮我查一下本周末深圳的天气", "深圳明后天会降温吗")) {
+            var parsed = selected.withChatHints(question);
+            assertThat(parsed.city()).as(question).isEqualTo("深圳");
+            assertThat(parsed.runningAt()).isNull();
+        }
+        for (String text : List.of("周末天气怎么样", "明后天周末天气怎么样", "下周末会下雨吗", "周末适合跑步吗", "周末会不会下雨", "明后天会不会下雨吗", "这周末的天气怎么样",
+                "请问周末天气怎么样", "明天会不会下雨", "帮我查一下周末天气怎么样")) {
+            assertThat(selected.withChatHints(text).city()).as(text).isEqualTo("北京");
+            assertThat(AdviceContext.NONE.withChatHints(text).city()).as(text).isNull();
+        }
+    }
+
+    @Test
+    void politenessPrefixDoesNotChangeWeekendOrPlace() {
+        var friday = java.time.LocalDate.parse("2026-12-18");
+        for (var text : List.of("帮我查一下周末深圳天气", "查一下周末深圳天气", "请问这周末深圳天气怎么样")) {
+            var parsed = AdviceContext.NONE.withChatHints(text);
+            assertThat(parsed.city()).as(text).isEqualTo("深圳");
+            assertThat(parsed.forecastPeriod().dates(friday).start()).as(text).isEqualTo(friday.plusDays(1));
+        }
+        assertThat(AdviceContext.NONE.withChatHints("帮我查一下下周末深圳天气").forecastPeriod().dates(friday).start())
+                .isEqualTo(friday.plusDays(8));
+    }
+
+    @Test
     void cityAndForecastHourCanAppearOnEitherSideOfTheDay() {
         var now = java.time.LocalDateTime.parse("2026-12-13T13:00");
         for (String message : List.of("今天上海下午5点适合户外轻松跑5公里吗？", "上海今天下午 5 点适合跑步吗？",

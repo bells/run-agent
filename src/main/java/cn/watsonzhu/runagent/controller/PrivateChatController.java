@@ -143,7 +143,7 @@ public class PrivateChatController {
 
     ResponseEntity<?> answer(String requestId, PrivateChatRequest request, boolean ownerAuthorized, ChatStream stream)
             throws TimeoutException {
-        try (var turn = metrics.start()) {
+        try (var turn = metrics.start(requestId)) {
             turn.orchestration(ownerAuthorized);
             try {
                 ResponseEntity<?> response = answer(requestId, request, ownerAuthorized, turn, stream);

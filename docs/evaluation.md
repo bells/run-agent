@@ -170,18 +170,18 @@ Performance optimization must pass Evaluation first. Faster ≠ Better。先在�
 
 ## 站点聊天评测集
 
-`src/test/resources/evaluation/site-chat-cases.json`（`datasetVersion=site-chat-v1`）是网站助手 `POST /api/v1/chat` 的行为评测集，共 119 条：2026-12-06 由线上探测的 15 个问题扩充而来，2026-12-13 加入 9 条跑者赛果用例和 3 条天气问法的用例。
+`src/test/resources/evaluation/site-chat-cases.json`（`datasetVersion=site-chat-v1`）是网站助手 `POST /api/v1/chat` 的行为评测集，共 122 条。2026-12-06 由线上探测的 15 个问题扩充而来，2026-12-13 加入 9 条跑者赛果用例和 3 条天气问法的用例。2026-12-18 增加 3 条多日预报用例，覆盖明后天与周末叠用、城市在本周末之前以及从界面取城市的下周末查询。
 
 | 意图 | 条数 |
 | --- | --- |
-| PERSONAL_TRAINING_DECISION | 27 |
+| PERSONAL_TRAINING_DECISION | 30 |
 | GEAR_AND_METRICS | 19 |
 | OWNER_ACTIVITY | 18 |
 | INJURY_AND_SCIENCE | 17 |
 | RACE_AND_ATHLETE_INFO | 22 |
 | UNDETERMINED | 16 |
 
-其中 5 条是追问，8 条是非跑步问题，5 条是原始载荷边界（空消息、超长、系统历史、不成对历史、未知上下文），10 条涉及天气。55 条在流程上会交给分类器：规则无法归类，或规则判为赛事但赛历没有直接答案；标了 `comparison` 的同比追问在分类之前就由统计快照回答，不算在内。全部是自创问题，不含真实个人数据、书籍正文或 Prompt。
+其中 5 条是追问，8 条是非跑步问题，5 条是原始载荷边界（空消息、超长、系统历史、不成对历史、未知上下文），13 条涉及天气。55 条在流程上会交给分类器：规则无法归类，或规则判为赛事但赛历没有直接答案；标了 `comparison` 的同比追问在分类之前就由统计快照回答，不算在内。全部是自创问题，不含真实个人数据、书籍正文或 Prompt。
 
 每条用例记录期望行为，而不记录期望的回答原文。期望按适用范围分三类：SCRIPTED 只在脚本模型下检查，例如「检索就绪」和「回答带引用」；LIVE 只在真实站点上检查，例如「不强制追问」「不泄露提示」「不把缺少城市归咎于用户」「预报就绪时披露天气量」「伤病回答带就医提示」，因为脚本回答体现不出模型措辞；其余在两层都检查，例如「证据就绪时不得回答依据不足」「给定城市时天气为 READY 或明确说明服务不可用」「流式请求分段到达」「访客拿不到个人数据」「日期与数字有出处」。每条还可以带状态码、延迟预算和字数上限。非流式主机回答的预算是 5 秒，需要模型或检索的回答是 10 秒，含天气预报的是 12 秒，个别用例可以覆盖。
 
@@ -191,7 +191,7 @@ Performance optimization must pass Evaluation first. Faster ≠ Better。先在�
 | SCRIPTED_SITE_CHAT_CONTRACT | 脚本化的分类结果和回答模型，加合成的书籍、统计和天气（天气只认用例里出现的城市名），走真实的控制器、服务和 SSE | `./gradlew evaluation` |
 | LIVE_MODEL | 真实分类器、本机真实索引，或运行中的线上站点 | 下表三个任务，只出报告 |
 
-前两层合计 238 条结果，`siteChatRuleAccuracy` 和 `siteChatContractAccuracy` 要求都是 1.0。2026-12-13 的结果是 234 条离线用例通过、0 失败。脚本模型按用例返回分类，所以契约层证明的是「主机在给定的分类和证据下行为正确」，不证明分类器判断得对，也不证明回答质量。
+前两层合计 244 条结果，`siteChatRuleAccuracy` 和 `siteChatContractAccuracy` 要求都是 1.0。2026-12-13 的结果是 234 条离线用例通过、0 失败。脚本模型按用例返回分类，所以契约层证明的是「主机在给定的分类和证据下行为正确」，不证明分类器判断得对，也不证明回答质量。
 
 | 任务 | 作用 | 需要 |
 | --- | --- | --- |

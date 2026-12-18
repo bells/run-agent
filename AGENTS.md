@@ -39,7 +39,7 @@ running-mcp-server
 - 检索由 Java 决定：承接上一句的追问带上上一条用户问题，送给模型的片段是最多 1200 字的完整开头（重排仍只看前 650 字）。规则与分类器都无法归类的问题不检索书籍，承接上一句的追问除外（用上一条问题加本句检索）；分类器不可用时改用 `RAG_UNDETERMINED_SIMILARITY_THRESHOLD`（默认 0.6），追问不用严格阈值。规则无法归类且启用分类器时，书籍检索与分类并行，只有最终路由需要同一份书籍证据时才采用预取结果。
 - 站点分类结果经 Java 校验后采用。校验把模型对同一含义的几种写法归一后再判断：非站主意图下全为空的 `activity` 对象、多余的 `trainingAdvice`、赛事需求与意图矛盾（按需求对齐）。访客问自己的记录附带建议、英文裸年份都应被采纳并各自走到正确的主机路径。修改校验前先用 `liveSiteChatEvaluation` 和原始输出确认是主机丢弃还是模型判错。
 - 跑者赛果由站点分类器在同一次结构化调用里给出候选，不再单独调用模型；Java 校验后才查证，姓名、赛事和日期短语都要在当前问题里有依据，解析不了或晚于今天的日期直接丢弃。站点分类器关闭时才走独立的赛果识别，启用但失败或超时不补做查证。
-- `site-chat-cases.json`（119 条）是站点聊天的行为评测集。规则层和脚本契约层是 `./gradlew evaluation` 的门槛（`siteChatRuleAccuracy`、`siteChatContractAccuracy` 均为 1.0），CI 在 `build` 之后运行它；真实分类器、本机检索和线上探测是三个独立任务，只出报告。契约层的合成天气只认用例里出现的城市名，访客在问句里写的城市被解析坏时这一层会失败。
+- `site-chat-cases.json`（122 条）是站点聊天的行为评测集。规则层和脚本契约层是 `./gradlew evaluation` 的门槛（`siteChatRuleAccuracy`、`siteChatContractAccuracy` 均为 1.0），CI 在 `build` 之后运行它；真实分类器、本机检索和线上探测是三个独立任务，只出报告。契约层的合成天气只认用例里出现的城市名，访客在问句里写的城市被解析坏时这一层会失败。
 - 赛历回答是 Markdown 列表，每场赛事的倒计时和日期在首行，开跑时间、报名和来源在子项，覆盖范围与更新时间另起一段；快照超过三天未更新时提示以官网为准。应用上报 `runagent.marathon.calendar.snapshot.age.seconds` 和 `snapshot.file.loaded`，宿主机 `marathon-calendar-sync` 定时器每天发布快照，超期告警为 `RunAgentMarathonCalendarStale`。
 
 - `POST /api/chat`：普通 Chat。

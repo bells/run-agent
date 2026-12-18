@@ -18,6 +18,7 @@ import java.util.function.Predicate;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.DailyForecast;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Weather;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService.WeatherFailure;
 import cn.watsonzhu.runagent.mcp.McpCatalog;
 import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.beans.factory.ObjectProvider;
@@ -47,55 +48,67 @@ class WeatherEvidenceService {
 
     Weather read(AdviceContext context) {
         var catalog = catalogs.getIfAvailable();
-        if (catalog == null) return Weather.status(EvidenceStatus.UNAVAILABLE);
+        if (catalog == null) return Weather.failed(WeatherFailure.CATALOG_UNAVAILABLE);
 
         boolean chinese = context.city().codePoints().anyMatch(
                 point -> Character.UnicodeScript.of(point) == Character.UnicodeScript.HAN);
         var search = call(catalog, "openmeteo_search_locations", Map.of(
                 "name", context.city(), "count", 5, "language", chinese ? "zh" : "en"));
-        if (search == null) return Weather.status(EvidenceStatus.UNAVAILABLE);
-        var result = search.path("results");
+        if (search.failure() != null) return Weather.failed(search.failure());
+        var result = search.data().path("results");
+        if (!result.isMissingNode() && !result.isArray()) return Weather.failed(WeatherFailure.INVALID_RESPONSE);
         var location = location(result, context.city(), context.raceDate() != null);
-        if (location == null) return Weather.status(EvidenceStatus.NO_MATCH);
+        if (location == null) return Weather.failed(WeatherFailure.LOCATION_NO_MATCH);
 
         double latitude = location.path("latitude").asDouble(Double.NaN);
         double longitude = location.path("longitude").asDouble(Double.NaN);
         if (!Double.isFinite(latitude) || latitude < -90 || latitude > 90
                 || !Double.isFinite(longitude) || longitude < -180 || longitude > 180) {
-            return Weather.status(EvidenceStatus.UNAVAILABLE);
+            return Weather.failed(WeatherFailure.INVALID_LOCATION);
         }
         String timezone = location.path("timezone").asString();
         ZoneId zone;
         try {
             zone = ZoneId.of(timezone);
         } catch (RuntimeException exception) {
-            return Weather.status(EvidenceStatus.UNAVAILABLE);
+            return Weather.failed(WeatherFailure.INVALID_LOCATION);
         }
         LocalDateTime now = LocalDateTime.ofInstant(clock.instant(), zone).truncatedTo(ChronoUnit.HOURS);
         String city = location.path("name").asString(context.city());
         Map<String, Object> arguments = new LinkedHashMap<>(Map.of("latitude", latitude, "longitude", longitude,
                 "timezone", timezone));
+        var today = now.toLocalDate();
+        if (context.forecastPeriod() != null) {
+            var dates = context.forecastPeriod().dates(today);
+            arguments.put("start_date", dates.start().toString());
+            arguments.put("end_date", dates.end().toString());
+            return dailyForecast(catalog, arguments, city, timezone, dates.start(), dates.end(), false);
+        }
         if (context.raceDate() != null) {
-            return dailyForecast(catalog, arguments, city, timezone, now.toLocalDate(), context.raceDate());
+            var race = context.raceDate();
+            long daysToRace = ChronoUnit.DAYS.between(today, race);
+            if (daysToRace < 0 || daysToRace > 6) return Weather.failed(WeatherFailure.OUTSIDE_WINDOW);
+            arguments.put("forecast_days", daysToRace + 1);
+            return dailyForecast(catalog, arguments, city, timezone, race.isAfter(today) ? race.minusDays(1) : today, race, true);
         }
         LocalDateTime target = context.resolveTime(now).truncatedTo(ChronoUnit.HOURS);
         long days = ChronoUnit.DAYS.between(now.toLocalDate(), target.toLocalDate());
-        if (target.isBefore(now) || days > 6) return Weather.status(EvidenceStatus.NO_MATCH);
+        if (target.isBefore(now) || days > 6) return Weather.failed(WeatherFailure.OUTSIDE_WINDOW);
 
         arguments.put("forecast_days", days + 1);
         arguments.put("hourly_variables", List.of("temperature_2m", "apparent_temperature",
                 "precipitation_probability", "wind_speed_10m", "wind_gusts_10m", "weather_code"));
         var hourly = call(catalog, "openmeteo_get_forecast", arguments);
-        if (hourly == null) return Weather.status(EvidenceStatus.UNAVAILABLE);
-        var values = valuesAt(hourly.path("hourly"), zone, target);
+        if (hourly.failure() != null) return Weather.failed(hourly.failure());
+        var values = valuesAt(hourly.data().path("hourly"), zone, target);
         // A requested in-window hour missing from a successful response is a service failure, not a wrong city or date.
-        if (values == null) return Weather.status(EvidenceStatus.UNAVAILABLE);
+        if (values == null) return Weather.failed(WeatherFailure.HOUR_MISSING);
         Double temperature = decimal(values.field("temperature_2m"));
         Double apparent = decimal(values.field("apparent_temperature"));
         Integer precipitation = boundedInteger(values.field("precipitation_probability"), 100);
-        Double wind = decimal(values.field("wind_speed_10m"));
+        Double wind = windSpeed(values.field("wind_speed_10m"));
         if (temperature == null && apparent == null && precipitation == null && wind == null) {
-            return Weather.status(EvidenceStatus.UNAVAILABLE);
+            return Weather.failed(WeatherFailure.MEASUREMENTS_MISSING);
         }
         Integer airQuality = Mono.fromCallable(() -> airQuality(catalog, arguments, zone, target, days))
                 .subscribeOn(Schedulers.boundedElastic()).timeout(Duration.ofMillis(900))
@@ -106,25 +119,20 @@ class WeatherEvidenceService {
     }
 
     private Weather dailyForecast(McpCatalog catalog, Map<String, Object> arguments, String city, String timezone,
-                                  LocalDate today, LocalDate raceDate) {
-        long daysToRace = ChronoUnit.DAYS.between(today, raceDate);
-        if (daysToRace < 0 || daysToRace > 6) return Weather.status(EvidenceStatus.NO_MATCH);
-        arguments.put("forecast_days", daysToRace + 1);
+                                  LocalDate start, LocalDate end, boolean race) {
         arguments.put("daily_variables", List.of("temperature_2m_min", "temperature_2m_max",
                 "precipitation_probability_max", "wind_speed_10m_max"));
         var forecast = call(catalog, "openmeteo_get_forecast", arguments);
-        if (forecast == null) return Weather.status(EvidenceStatus.UNAVAILABLE);
+        if (forecast.failure() != null) return Weather.failed(forecast.failure());
         List<DailyForecast> days = new ArrayList<>(2);
-        LocalDate start = raceDate.isAfter(today) ? raceDate.minusDays(1) : today;
-        for (LocalDate date = start; !date.isAfter(raceDate); date = date.plusDays(1)) {
-            var row = valuesOn(forecast.path("daily"), date);
+        for (LocalDate date = start; !date.isAfter(end); date = date.plusDays(1)) {
+            var row = valuesOn(forecast.data().path("daily"), date);
             days.add(row == null ? new DailyForecast(date, null, null, null, null)
                     : new DailyForecast(date, decimal(row.field("temperature_2m_min")), decimal(row.field("temperature_2m_max")),
-                            boundedInteger(row.field("precipitation_probability_max"), 100), decimal(row.field("wind_speed_10m_max"))));
+                            boundedInteger(row.field("precipitation_probability_max"), 100), windSpeed(row.field("wind_speed_10m_max"))));
         }
-        if (days.stream().noneMatch(DailyForecast::hasMeasurements)) return Weather.status(EvidenceStatus.UNAVAILABLE);
-        return new Weather(EvidenceStatus.READY, city, timezone, null, clock.instant().toString(), null, null,
-                null, null, null, null, null, List.copyOf(days));
+        if (days.stream().noneMatch(DailyForecast::hasMeasurements)) return Weather.failed(WeatherFailure.MEASUREMENTS_MISSING);
+        return Weather.daily(city, timezone, clock.instant().toString(), days, race);
     }
 
     private Integer airQuality(McpCatalog catalog, Map<String, Object> arguments, ZoneId zone, LocalDateTime target,
@@ -132,24 +140,37 @@ class WeatherEvidenceService {
         if (days > 4) return null;
         arguments.put("hourly_variables", List.of("european_aqi"));
         var data = call(catalog, "openmeteo_get_air_quality", arguments);
-        if (data == null) return null;
-        var values = valuesAt(data.path("hourly"), zone, target);
+        if (data.failure() != null) return null;
+        var values = valuesAt(data.data().path("hourly"), zone, target);
         return values == null ? null : boundedInteger(values.field("european_aqi"), Integer.MAX_VALUE);
     }
 
-    private JsonNode call(McpCatalog catalog, String tool, Map<String, ?> arguments) {
+    private record ToolResult(JsonNode data, WeatherFailure failure) { }
+
+    private ToolResult call(McpCatalog catalog, String tool, Map<String, ?> arguments) {
+        boolean search = tool.equals("openmeteo_search_locations");
+        var callback = catalog.findTool("weather", tool);
+        if (callback.isEmpty()) {
+            return new ToolResult(null, search ? WeatherFailure.SEARCH_TOOL_MISSING : WeatherFailure.FORECAST_TOOL_MISSING);
+        }
+        String raw;
         try {
-            var callback = catalog.findTool("weather", tool);
-            if (callback.isEmpty()) return null;
-            var result = json.readTree(callback.orElseThrow().call(json.writeValueAsString(arguments),
-                    new ToolContext(Map.of())));
+            raw = callback.orElseThrow().call(json.writeValueAsString(arguments), new ToolContext(Map.of()));
+        } catch (RuntimeException failure) {
+            return new ToolResult(null, search ? WeatherFailure.SEARCH_FAILED : WeatherFailure.FORECAST_FAILED);
+        }
+        try {
+            var result = json.readTree(raw);
             if (result.isArray() && result.size() == 1 && result.path(0).path("text").isString()) {
                 result = json.readTree(result.path(0).path("text").asString());
             }
             if (result.isObject() && result.path("data").isObject()) result = result.path("data");
-            return result.isObject() && !result.path("error").asBoolean(false) ? result : null;
+            if (!result.isObject() || result.path("error").asBoolean(false)) {
+                return new ToolResult(null, WeatherFailure.INVALID_RESPONSE);
+            }
+            return new ToolResult(result, null);
         } catch (RuntimeException exception) {
-            return null;
+            return new ToolResult(null, WeatherFailure.INVALID_RESPONSE);
         }
     }
 
@@ -223,6 +244,11 @@ class WeatherEvidenceService {
 
     private static Double decimal(JsonNode value) {
         return value.isNumber() && Double.isFinite(value.asDouble()) ? value.asDouble() : null;
+    }
+
+    private static Double windSpeed(JsonNode value) {
+        Double speed = decimal(value);
+        return speed != null && speed >= 0 ? speed : null;
     }
 
     private static Integer boundedInteger(JsonNode value, int max) {

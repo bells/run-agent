@@ -199,3 +199,18 @@ Observability告诉我们“发生了什么”，Governance规定“允许消耗
 新增runagent.reliability.attempts（真实依赖attempt，dependency/outcome/failureCategory）、retry（准备backoff的重试）、degraded（部分证据综合成功）、circuit.rejected、bulkhead.rejected、recovery（START/RESUME与SUCCESS/FAILURE）。复用Resilience4j原生circuitbreaker/bulkhead/retry metrics，固定依赖名，没有按executionId建registry。Scheduled retry遇取消时可能没有第二个actual attempt，不能把两个Counter混为一谈。
 
 与runagent.performance.model.calls及既有Stage/Graph spans联合判断增加的延迟和调用；失败provider attempt没有Usage时仍UNKNOWN，不补零。executionId/conversationId、query、location、工具参数/结果、exception message、endpoint URL均不得作Meter tag；不新增包含原始异常的可靠性span。所有敏感采集false、AI error sanitizer与安全VectorStore convention继续有效。官方MemorySaver的state和raw evidence均不写telemetry；恢复只计固定phase/outcome。见[配置与边界](reliability.md)。本次只运行合成内存/回环验证，未做真实供应商与Jaeger/Prometheus端到端复验。
+
+## 站点天气查询排查
+
+按 `requestId` 查找 `Site chat weather` 日志可见降级状态和固定原因码。Micrometer 计数器 `runagent.chat.weather.failure` 仅使用小写 `reason` 标签，Prometheus 可按 `sum by (reason) (increase(runagent_chat_weather_failure_total[1h]))` 汇总。该指标覆盖无匹配和不可用，只有不可用计入现有天气降级总数。
+
+| 原因码 | 含义 |
+| --- | --- |
+| `CATALOG_UNAVAILABLE`、`SEARCH_TOOL_MISSING`、`FORECAST_TOOL_MISSING` | 目录未启用或对应工具发现失败 |
+| `SEARCH_FAILED`、`FORECAST_FAILED` | 城市搜索或预报调用失败，无法据此断言上游整体宕机 |
+| `INVALID_RESPONSE`、`INVALID_LOCATION` | 工具返回结构异常、坐标或时区无效 |
+| `LOCATION_NO_MATCH`、`OUTSIDE_WINDOW` | 无法确定城市或超出预报窗口，对外为 `NO_MATCH` |
+| `HOUR_MISSING`、`MEASUREMENTS_MISSING` | 缺少目标小时或可用测量值 |
+| `TIMEOUT`、`UNEXPECTED` | 整个天气阶段超过 5 秒或出现其他异常 |
+
+不记录问题、城市、坐标、原始载荷或异常正文。原因码不进入会话响应。可选的 AQI 缺失不会使有可用测量值的小时预报失败。

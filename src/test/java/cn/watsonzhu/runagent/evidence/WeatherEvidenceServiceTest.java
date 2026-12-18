@@ -5,9 +5,13 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.Clock;
+import java.util.List;
 import java.util.Optional;
 
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService.WeatherFailure;
 import cn.watsonzhu.runagent.mcp.McpCatalog;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.beans.factory.ObjectProvider;
@@ -19,6 +23,108 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.*;
 
 class WeatherEvidenceServiceTest {
+    @Test
+    void weekendUsesOnlyRequestedLocalDaysAndSurvivesHistorySerialization() {
+        for (String text : List.of("明后天周末深圳天气怎么样", "深圳本周末天气怎么样", "周六周日深圳天气怎么样",
+                "明天和后天深圳天气怎么样", "这周末深圳天气如何")) {
+            var weather = dailyChat(text, "2026-12-18T01:21:00Z", "2026-12-19", "2026-12-20");
+            var json = new JsonMapper();
+            var wire = json.writeValueAsString(weather);
+            assertThat(wire).contains("dailyForecasts", "2026-12-19", "2026-12-20", "maxPrecipitationProbability")
+                    .doesNotContain("validAt", "latitude", "longitude", "failure");
+            assertThat(json.readValue(wire, RunningEvidenceService.Weather.class).dailyForecasts())
+                    .isEqualTo(weather.dailyForecasts());
+        }
+    }
+
+    @Test
+    void nextWeekendCanBeBeyondSevenDaysAndSundayDoesNotReturnYesterday() {
+        dailyChat("下周末深圳天气怎么样", "2026-12-21T01:00:00Z", "2027-01-02", "2027-01-03");
+        dailyChat("深圳周末天气怎么样", "2026-12-19T16:20:00Z", "2026-12-20", "2026-12-20");
+        dailyChat("深圳明后天天气怎么样", "2026-12-19T16:20:00Z", "2026-12-21", "2026-12-22");
+    }
+
+    private static RunningEvidenceService.Weather dailyChat(String text, String instant, String start, String end) {
+        @SuppressWarnings("unchecked")
+        ObjectProvider<McpCatalog> beans = mock(ObjectProvider.class);
+        var catalog = mock(McpCatalog.class);
+        when(beans.getIfAvailable()).thenReturn(catalog);
+        var search = mock(ToolCallback.class);
+        var forecast = mock(ToolCallback.class);
+        when(catalog.findTool("weather", "openmeteo_search_locations")).thenReturn(Optional.of(search));
+        when(catalog.findTool("weather", "openmeteo_get_forecast")).thenReturn(Optional.of(forecast));
+        when(search.call(any(), any())).thenReturn("""
+                {"results":[{"name":"深圳","latitude":22.5,"longitude":114,"timezone":"Asia/Shanghai"}]}
+                """);
+        when(forecast.call(any(), any())).thenReturn("""
+                {"daily":{"time":["%s"],"temperature_2m_min":[10],"precipitation_probability_max":[0],"wind_speed_10m_max":[-1]}}
+                """.formatted(start));
+        var json = new JsonMapper();
+        var result = new WeatherEvidenceService(beans, json, Clock.fixed(Instant.parse(instant), ZoneOffset.UTC))
+                .read(new AdviceContext("北京", null).withChatHints(text));
+        assertThat(result.status()).as(text).isEqualTo(RunningEvidenceService.EvidenceStatus.READY);
+        assertThat(result.dailyForecasts()).hasSize(start.equals(end) ? 1 : 2);
+        assertThat(result.dailyForecasts().getFirst().maxPrecipitationProbability()).isZero();
+        assertThat(result.dailyForecasts().getFirst().maxWindKph()).isNull();
+        if (!start.equals(end)) assertThat(result.dailyForecasts().getLast().hasMeasurements()).isFalse();
+        verify(search).call(argThat(payload -> json.readTree(payload).path("name").asString().equals("深圳")), any());
+        verify(forecast).call(argThat(payload -> {
+            var args = json.readTree(payload);
+            return start.equals(args.path("start_date").asString()) && end.equals(args.path("end_date").asString())
+                    && !args.has("forecast_days") && args.has("daily_variables") && !args.has("hourly_variables");
+        }), any());
+        verify(catalog, never()).findTool("weather", "openmeteo_get_air_quality");
+        return result;
+    }
+
+    @Test
+    void reportsDistinctLowCardinalityFailuresWithoutDisclosingDetails() {
+        var context = new AdviceContext("上海", LocalDateTime.parse("2026-12-06T19:00"));
+        var registry = new SimpleMeterRegistry();
+        var metrics = new SiteChatMetrics(registry);
+        for (var weather : List.of(hourlyForecast("", "", context),
+                hourlyForecast("{\"time\":\"2026-12-06T19:00\"}", "", context),
+                raceForecast("其他", "{}", LocalDate.parse("2026-12-06")),
+                raceForecast("深圳", "{}", LocalDate.parse("2026-12-15")))) {
+            try (var turn = metrics.start()) {
+                turn.bundle(new RunningEvidenceService.Bundle(new RunningEvidenceService.Evidence(
+                        RunningEvidenceService.Bundle.empty().evidence().knowledge(), weather), ""));
+            }
+            assertThat(new JsonMapper().writeValueAsString(weather)).isEqualTo("{\"status\":\"" + weather.status() + "\"}");
+        }
+        for (var reason : List.of("hour_missing", "measurements_missing", "location_no_match", "outside_window")) {
+            assertThat(registry.get("runagent.chat.weather.failure").tag("reason", reason).counter().count()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void separatesToolDiscoveryLookupForecastAndMalformedPayloadFailures() {
+        @SuppressWarnings("unchecked")
+        ObjectProvider<McpCatalog> beans = mock(ObjectProvider.class);
+        var service = new WeatherEvidenceService(beans, new JsonMapper(), Clock.fixed(
+                Instant.parse("2026-12-18T01:21:00Z"), ZoneOffset.UTC));
+        var context = AdviceContext.NONE.withChatHints("深圳周末天气怎么样");
+        assertThat(service.read(context).failure()).isEqualTo(WeatherFailure.CATALOG_UNAVAILABLE);
+        var catalog = mock(McpCatalog.class);
+        when(beans.getIfAvailable()).thenReturn(catalog);
+        assertThat(service.read(context).failure()).isEqualTo(WeatherFailure.SEARCH_TOOL_MISSING);
+        var search = mock(ToolCallback.class);
+        when(catalog.findTool("weather", "openmeteo_search_locations")).thenReturn(Optional.of(search));
+        when(search.call(any(), any())).thenThrow(new IllegalStateException("synthetic private detail"))
+                .thenReturn("not-json", """
+                        {"results":[{"name":"深圳","latitude":22.5,"longitude":114,"timezone":"Asia/Shanghai"}]}
+                        """);
+        assertThat(service.read(context).failure()).isEqualTo(WeatherFailure.SEARCH_FAILED);
+        assertThat(service.read(context).failure()).isEqualTo(WeatherFailure.INVALID_RESPONSE);
+        assertThat(service.read(context).failure()).isEqualTo(WeatherFailure.FORECAST_TOOL_MISSING);
+        var forecast = mock(ToolCallback.class);
+        when(catalog.findTool("weather", "openmeteo_get_forecast")).thenReturn(Optional.of(forecast));
+        when(forecast.call(any(), any())).thenThrow(new IllegalStateException("synthetic private detail"))
+                .thenReturn("{\"daily\":[]}");
+        assertThat(service.read(context).failure()).isEqualTo(WeatherFailure.FORECAST_FAILED);
+        assertThat(service.read(context).failure()).isEqualTo(WeatherFailure.MEASUREMENTS_MISSING);
+    }
+
     @Test
     void usesResolvedCoordinatesAndTheRequestedHour() {
         @SuppressWarnings("unchecked")
@@ -195,7 +301,7 @@ class WeatherEvidenceServiceTest {
     void publicAnswersCanSummarizeButCannotReturnLongVerbatimExcerpts() {
         String excerpt = "请按自己当前能够稳定维持的跑步强度选择训练配速。".repeat(6);
         var bundle = new RunningEvidenceService.Bundle(RunningEvidenceService.Bundle.empty().evidence(),
-                "internal context", java.util.List.of(excerpt));
+                "internal context", List.of(excerpt));
         assertThat(bundle.allowsAnswer("选择自己能稳定维持的配速。")).isTrue();
         assertThat(bundle.allowsAnswer("**回答** " + excerpt.replace("。", "。\n"))).isFalse();
     }

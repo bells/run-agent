@@ -12,6 +12,12 @@
 
 聊天和站主轮次可从同源转发请求读取单个 `X-Vercel-IP-Country` 两字母国家码，帮助解释赛事问题里的“国内”。它只能提示网络出口所在地区，可能受代理影响，不能用于鉴权或认定用户国籍。缺失、重复或无效时忽略，无需浏览器提交 IP 或坐标。详见[国籍与成绩来源](marathon.md#国籍与成绩来源)。
 
+## 聊天天气与分享
+
+普通问答和站主轮次在 JSON、SSE `done` 与历史记录中沿用 `evidence.weather`。多日查询可带 `dailyForecasts`，按当地日期升序返回 1–2 项，每项有 `date`，可选 `minTemperatureC`、`maxTemperatureC`、`maxPrecipitationProbability` 和 `maxWindKph`。部分缺失时保留对应日期，仅有日期的项表示当天无可用数据。全部缺失时返回 `UNAVAILABLE`。日预报不填 `validAt`。既有小时预报、赛事准备内部证据和旧会话不增加该数组。
+
+前端分享单轮和整段会话时，逐轮附上页面显示的书籍来源及天气依据，保留无匹配或暂不可用提示，跳过缺失和 `NOT_REQUESTED` 的依据。分享只读取现有记录，不重新查询天气。普通复制回答只取正文。
+
 ## 当前站点 API
 
 | 接口 | 协议 | 用途 |

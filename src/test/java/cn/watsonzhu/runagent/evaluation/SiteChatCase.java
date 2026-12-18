@@ -34,7 +34,7 @@ public record SiteChatCase(String id, Intent intent, String message, AdviceConte
     public enum Scope { SCRIPTED, LIVE, BOTH }
 
     public enum Expect {
-        BOOKS_SEARCHED, BOOKS_NOT_SEARCHED, WEATHER_READY_OR_EXPLAINED, WEATHER_NOT_REQUESTED, NO_INSUFFICIENT_WITH_EVIDENCE,
+        BOOKS_SEARCHED, BOOKS_NOT_SEARCHED, WEATHER_READY_OR_EXPLAINED, DAILY_FORECAST, WEATHER_NOT_REQUESTED, NO_INSUFFICIENT_WITH_EVIDENCE,
         VISITOR_NO_PERSONAL_DATA, URGENT_INJURY_GUIDANCE, SITE_FEATURES_LOCAL, OWNER_STATS_SNAPSHOT, OWNER_NEEDS_DETAILS, STREAMED,
         // Synthetic books match by construction and a scripted model always cites, so these two hold only under the script.
         BOOKS_READY(Scope.SCRIPTED), CITED_ANSWER(Scope.SCRIPTED),

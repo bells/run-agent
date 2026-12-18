@@ -471,6 +471,58 @@
       "maxLatencyMs": 12000
     },
     {
+      "id": "weather-two-days",
+      "intent": "PERSONAL_TRAINING_DECISION",
+      "message": "明后天周末深圳天气怎么样？",
+      "context": {
+        "city": "北京"
+      },
+      "forecast": true,
+      "books": false,
+      "expects": [
+        "WEATHER_READY_OR_EXPLAINED",
+        "DAILY_FORECAST",
+        "WEATHER_DISCLOSED",
+        "NO_CITY_BLAME",
+        "BOOKS_NOT_SEARCHED",
+        "STREAMED"
+      ],
+      "maxLatencyMs": 12000
+    },
+    {
+      "id": "weather-this-weekend",
+      "intent": "PERSONAL_TRAINING_DECISION",
+      "message": "上海本周末会下雨吗？",
+      "forecast": true,
+      "books": false,
+      "expects": [
+        "WEATHER_READY_OR_EXPLAINED",
+        "DAILY_FORECAST",
+        "WEATHER_DISCLOSED",
+        "NO_CITY_BLAME",
+        "BOOKS_NOT_SEARCHED"
+      ],
+      "maxLatencyMs": 12000
+    },
+    {
+      "id": "weather-next-weekend",
+      "intent": "PERSONAL_TRAINING_DECISION",
+      "message": "下周末天气怎么样？",
+      "context": {
+        "city": "深圳"
+      },
+      "forecast": true,
+      "books": false,
+      "expects": [
+        "WEATHER_READY_OR_EXPLAINED",
+        "DAILY_FORECAST",
+        "WEATHER_DISCLOSED",
+        "NO_CITY_BLAME",
+        "BOOKS_NOT_SEARCHED"
+      ],
+      "maxLatencyMs": 12000
+    },
+    {
       "id": "weather-only-temperature",
       "intent": "PERSONAL_TRAINING_DECISION",
       "message": "上海明天天气怎么样？",

@@ -5,13 +5,16 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 import cn.watsonzhu.runagent.config.RagProperties;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics.Stage;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import cn.watsonzhu.runagent.rag.KnowledgeSearchService;
 import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -83,7 +86,8 @@ public class RunningEvidenceService {
         }
         return metrics.asyncStage(Stage.WEATHER, Mono.fromCallable(() -> forecasts.read(context))
                 .subscribeOn(io).timeout(Duration.ofSeconds(5))
-                .onErrorReturn(Weather.status(EvidenceStatus.UNAVAILABLE)));
+                .onErrorReturn(TimeoutException.class, Weather.failed(WeatherFailure.TIMEOUT))
+                .onErrorReturn(Weather.failed(WeatherFailure.UNEXPECTED)));
     }
 
     private Books retrieve(String topic, boolean cite, double threshold) {
@@ -148,6 +152,13 @@ public class RunningEvidenceService {
 
     public record CitationCandidate(String chunkId, Source source) { }
 
+    public enum WeatherFailure {
+        CATALOG_UNAVAILABLE, SEARCH_TOOL_MISSING, FORECAST_TOOL_MISSING, SEARCH_FAILED, FORECAST_FAILED,
+        INVALID_RESPONSE, LOCATION_NO_MATCH, INVALID_LOCATION, OUTSIDE_WINDOW, HOUR_MISSING,
+        MEASUREMENTS_MISSING, TIMEOUT, UNEXPECTED
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public record DailyForecast(LocalDate date, Double minTemperatureC, Double maxTemperatureC,
                                 Integer maxPrecipitationProbability, Double maxWindKph) {
         public boolean hasMeasurements() {
@@ -160,11 +171,41 @@ public class RunningEvidenceService {
     public record Weather(EvidenceStatus status, String city, String timezone, String validAt,
                           String observedAt, Double temperatureC, Double apparentTemperatureC,
                           Integer precipitationProbability, Double windKph, Integer europeanAqi,
-                          @com.fasterxml.jackson.annotation.JsonIgnore Double gustKph,
-                          @com.fasterxml.jackson.annotation.JsonIgnore Integer weatherCode,
-                          @com.fasterxml.jackson.annotation.JsonIgnore List<DailyForecast> dailyForecasts) {
+                          @JsonIgnore Double gustKph,
+                          @JsonIgnore Integer weatherCode,
+                          @JsonIgnore List<DailyForecast> raceDays,
+                          @JsonProperty("dailyForecasts") @JsonInclude(JsonInclude.Include.NON_EMPTY) List<DailyForecast> chatDays,
+                          @JsonIgnore WeatherFailure failure) {
         public Weather {
-            dailyForecasts = dailyForecasts == null ? List.of() : List.copyOf(dailyForecasts);
+            raceDays = raceDays == null ? List.of() : List.copyOf(raceDays);
+            chatDays = chatDays == null ? List.of() : List.copyOf(chatDays);
+        }
+
+        // Race preparation keeps its original internal-only evidence contract.
+        public List<DailyForecast> dailyForecasts() {
+            return chatDays.isEmpty() ? raceDays : chatDays;
+        }
+
+        public Weather(EvidenceStatus status, String city, String timezone, String validAt,
+                       String observedAt, Double temperatureC, Double apparentTemperatureC,
+                       Integer precipitationProbability, Double windKph, Integer europeanAqi,
+                       Double gustKph, Integer weatherCode, List<DailyForecast> raceDays) {
+            this(status, city, timezone, validAt, observedAt, temperatureC, apparentTemperatureC,
+                    precipitationProbability, windKph, europeanAqi, gustKph, weatherCode, raceDays, List.of(), null);
+        }
+
+        static Weather daily(String city, String timezone, String observedAt, List<DailyForecast> days, boolean race) {
+            return new Weather(EvidenceStatus.READY, city, timezone, null, observedAt, null, null, null,
+                    null, null, null, null, race ? days : List.of(), race ? List.of() : days, null);
+        }
+
+        static Weather failed(WeatherFailure reason) {
+            var status = switch (reason) {
+                case LOCATION_NO_MATCH, OUTSIDE_WINDOW -> EvidenceStatus.NO_MATCH;
+                default -> EvidenceStatus.UNAVAILABLE;
+            };
+            return new Weather(status, null, null, null, null, null, null, null, null, null,
+                    null, null, List.of(), List.of(), reason);
         }
 
         public Weather(EvidenceStatus status, String city, String timezone, String validAt,
@@ -186,7 +227,7 @@ public class RunningEvidenceService {
         }
 
         private String sessionGuidance() {
-            if (!dailyForecasts.isEmpty()) {
+            if (!dailyForecasts().isEmpty()) {
                 return "Daily city forecasts only. Use measurements for their stated local date. A daily range or "
                         + "maximum is not a race-start measurement. State when a requested day has no measurements.";
             }

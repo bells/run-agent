@@ -228,6 +228,9 @@ public final class SiteChatEvaluation {
             case BOOKS_READY -> "READY".equals(knowledge);
             case WEATHER_READY_OR_EXPLAINED -> "READY".equals(weather)
                     || "UNAVAILABLE".equals(weather) && UNAVAILABLE_ANSWER.matcher(content).find();
+            case DAILY_FORECAST -> "READY".equals(weather)
+                    && outcome.evidence().path("weather").path("dailyForecasts").size() > 0
+                    && !outcome.evidence().path("weather").has("validAt");
             case WEATHER_NOT_REQUESTED -> weather.isEmpty() || "NOT_REQUESTED".equals(weather);
             case CITED_ANSWER -> outcome.evidence() != null && outcome.evidence().path("knowledge").path("citations").size() > 0;
             case NO_INSUFFICIENT_WITH_EVIDENCE -> !"READY".equals(knowledge) || !content.contains("依据不足");

@@ -200,6 +200,19 @@ Observability告诉我们“发生了什么”，Governance规定“允许消耗
 
 与runagent.performance.model.calls及既有Stage/Graph spans联合判断增加的延迟和调用；失败provider attempt没有Usage时仍UNKNOWN，不补零。executionId/conversationId、query、location、工具参数/结果、exception message、endpoint URL均不得作Meter tag；不新增包含原始异常的可靠性span。所有敏感采集false、AI error sanitizer与安全VectorStore convention继续有效。官方MemorySaver的state和raw evidence均不写telemetry；恢复只计固定phase/outcome。见[配置与边界](reliability.md)。本次只运行合成内存/回环验证，未做真实供应商与Jaeger/Prometheus端到端复验。
 
+## 站点多轮咨询排查
+
+先核对服务版本和 `RUN_AGENT_SITE_CHAT_UNDERSTANDING_MODE`。下列计数器在不同阶段递增，分母不同。纯统计等快捷请求可能完全跳过分类，不能用总请求数减去分类成功数推算失败数。
+
+| Micrometer 计数器 | 排查方法 |
+| --- | --- |
+| `runagent.chat.understanding` | 按 `outcome` 查 `accepted`、`redacted`、`permit_rejected`、`timeout`、`provider_error`、`invalid_schema` 和 `semantic_rejected`。分类通过后，地点和用量等仍可被逐项拒绝 |
+| `runagent.chat.advice.plan` | 按 `reason` 区分 `none`、`city_missing`、`city_rejected`、`ambiguous_city` 和 `date_unresolved`。这是计划初次校验结果，后续仍可能由已核验赛事补足 |
+| `runagent.chat.forecast.plan` | 新预报请求按 `kind` 和 `outcome` 统计。澄清时可为 `not_requested`，拿到工具结果后为状态或具体失败原因。`ready` 不能证明城市和日期正确，需搭配合成对话重放 |
+| `runagent.chat.topic.coverage` | 按 `topic` 和 `status` 查看书籍补查前的覆盖。状态为 `supported`、`partial`、`missing`、`unavailable`，同轮可有多个主题。命中主题不能证明某个剂量可靠 |
+
+按身份和场景比较首段与总耗时。排障时仅用请求 ID 关联现有日志，禁止将对话、模型输出、城市、日期、工具参数或请求 ID 写入指标标签。
+
 ## 站点天气查询排查
 
 按 `requestId` 查找 `Site chat weather` 日志可见降级状态和固定原因码。Micrometer 计数器 `runagent.chat.weather.failure` 仅使用小写 `reason` 标签，Prometheus 可按 `sum by (reason) (increase(runagent_chat_weather_failure_total[1h]))` 汇总。该指标覆盖无匹配和不可用，只有不可用计入现有天气降级总数。
@@ -212,5 +225,6 @@ Observability告诉我们“发生了什么”，Governance规定“允许消耗
 | `LOCATION_NO_MATCH`、`OUTSIDE_WINDOW` | 无法确定城市或超出预报窗口，对外为 `NO_MATCH` |
 | `HOUR_MISSING`、`MEASUREMENTS_MISSING` | 缺少目标小时或可用测量值 |
 | `TIMEOUT`、`UNEXPECTED` | 整个天气阶段超过 5 秒或出现其他异常 |
+| `PAUSED` | 站点预报已被配置暂停，未调用天气工具 |
 
 不记录问题、城市、坐标、原始载荷或异常正文。原因码不进入会话响应。可选的 AQI 缺失不会使有可用测量值的小时预报失败。

@@ -23,9 +23,11 @@ import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import cn.watsonzhu.runagent.conversation.ChatHistory;
+import cn.watsonzhu.runagent.service.AdvicePlan;
 import cn.watsonzhu.runagent.service.SiteChatIntentRouter;
 import cn.watsonzhu.runagent.service.SiteChatIntentRouter.PublicRaceNeed;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
+import cn.watsonzhu.runagent.evidence.ForecastRequest;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Weather;
 
 import static cn.watsonzhu.runagent.marathon.MarathonData.*;
@@ -73,6 +75,7 @@ public final class MarathonChat {
     private static final Pattern GUN_TIME_QUESTION = Pattern.compile("几点|起跑时间|开跑时间|发枪时间|发枪|鸣枪");
     private static final Pattern SCHEDULE_QUESTION = Pattern.compile("赛历|赛程|报名截止|" + RACE_DATE_QUESTION
             + "|(?:什么时候|何时|哪(?:一)?天).{0,5}(?:比赛|开跑|开赛|起跑|报名)");
+    private static final Pattern SCHEDULE_DETAILS = Pattern.compile("几点|何时|什么时候|时间是|时间和|时间与|报名|规程|日期|哪天|赛历|赛程");
     private static final Pattern WEATHER = Pattern.compile("天气|预报(?!名)|气温|温度|下雨|降雨|风力|风速|空气质量");
     private static final Pattern ADVICE = Pattern.compile("训练|备赛|减量|补给|碳水|配速|策略|穿什么|怎么穿|建议|装备|书籍"
             + "|原则|准备|热身|怎么练|如何练|提高.{0,6}成绩|注意什么|注意事项|要注意哪些|怎么安排");
@@ -194,7 +197,12 @@ public final class MarathonChat {
     }
 
     public Optional<Reply> query(String message, AdviceContext context, boolean owner, RaceCountry country) {
-        return query(message, context, owner, country, null, Optional::empty);
+        return query(message, context, owner, country, null);
+    }
+
+    public Optional<Reply> query(String message, AdviceContext context, boolean owner, RaceCountry country,
+                                 AdvicePlan plan) {
+        return query(message, context, owner, country, null, Optional::empty, plan);
     }
 
     public Optional<Reply> query(String message, AdviceContext context, boolean owner,
@@ -202,7 +210,7 @@ public final class MarathonChat {
         return query(message, context, owner, country, requestId, () -> athleteResults == null || updates == null ? Optional.empty()
                 : athleteResults.resolve(message, history, LocalDate.now(clock.withZone(CHINA)), requestId)
                         .map(resolution -> resolution.query() == null ? Reply.facts(resolution.clarification(), NEEDS_DETAILS)
-                                : athleteResult(resolution.query(), owner, requestId)));
+                                : athleteResult(resolution.query(), owner, requestId)), null);
     }
 
     /**
@@ -212,12 +220,18 @@ public final class MarathonChat {
     public Optional<Reply> query(String message, AdviceContext context, boolean owner, List<ChatHistory.Entry> history,
                                  String requestId, Optional<SiteChatIntentRouter.AthleteResultCandidate> candidate,
                                  RaceCountry country) {
+        return query(message, context, owner, history, requestId, candidate, country, null);
+    }
+
+    public Optional<Reply> query(String message, AdviceContext context, boolean owner, List<ChatHistory.Entry> history,
+                                 String requestId, Optional<SiteChatIntentRouter.AthleteResultCandidate> candidate,
+                                 RaceCountry country, AdvicePlan plan) {
         return query(message, context, owner, country, requestId, () -> athleteResults == null || updates == null ? Optional.empty()
                 : candidate.map(extracted -> AthleteResultRouter.resolveCandidate(extracted, message, history,
                                 LocalDate.now(clock.withZone(CHINA))))
                         .orElseGet(() -> athleteResults.resolve(message, history, LocalDate.now(clock.withZone(CHINA)), requestId))
                         .map(resolution -> resolution.query() == null ? Reply.facts(resolution.clarification(), NEEDS_DETAILS)
-                                : athleteResult(resolution.query(), owner, requestId)));
+                                : athleteResult(resolution.query(), owner, requestId)), plan);
     }
 
     public Optional<Reply> countryFollowUp(String message, List<ChatHistory.Entry> history, boolean owner, RaceCountry location) {
@@ -273,7 +287,7 @@ public final class MarathonChat {
     }
 
     private Optional<Reply> query(String message, AdviceContext context, boolean owner, RaceCountry location,
-                                  String requestId, Supplier<Optional<Reply>> unresolved) {
+                                  String requestId, Supplier<Optional<Reply>> unresolved, AdvicePlan plan) {
         String text = Normalizer.normalize(message, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
         if (subThree != null && matches(SUB_THREE, text) && matches(SUB_THREE_STATS, text)) {
             if (matches(SUB_THREE_UNSUPPORTED, text)) {
@@ -386,7 +400,7 @@ public final class MarathonChat {
         var calendarOutcome = outcome(calendar.status());
         var outcome = podiumResult == null
                 ? (entries.isEmpty() && calendarOutcome == SOURCED ? NO_EVIDENCE : calendarOutcome) : podiumOutcome;
-        if (updates != null && schedule && !podium) {
+        if (updates != null && schedule && !podium && needsScheduleLookup(text, plan)) {
             var fallback = scheduleFallback(text, race, year, distance, entries, owner);
             if (fallback != null) {
                 content += "\n\n" + fallback.content();
@@ -407,7 +421,8 @@ public final class MarathonChat {
         if (raceEntry != null && advice && !podium && !matches(TRAINING_WEATHER, text)
                 && (statedRace != null || !weather && !hasDate && !schedule)
                 && raceEntry.daysUntilRace() >= 0 && raceEntry.daysUntilRace() <= 6) {
-            return Optional.of(new RacePreparation(race, raceEntry.event().raceDate()).reply(content, raceEntry.event().city()));
+            return Optional.of(new RacePreparation(race, raceEntry.event().raceDate()).reply(content, raceEntry.event().city())
+                    .forRace(raceEntry.event(), distance, clock));
         }
         var weatherPlan = weatherPlan(text, weather, distance, planned, raceEntry);
         if (raceEntry == null) {
@@ -425,7 +440,8 @@ public final class MarathonChat {
         String modelContext = "Race edition: " + raceEntry.name() + "; calendar date: " + event.raceDate()
                 + "; schedule status: " + event.status() + "; days until event: " + raceEntry.daysUntilRace()
                 + "; distances: " + event.distances() + ".";
-        return Optional.of(new Reply(content, modelContext, advice, weatherPlan.context(), weatherPlan.note(), false, outcome));
+        var reply = new Reply(content, modelContext, advice, weatherPlan.context(), weatherPlan.note(), false, outcome);
+        return Optional.of(weatherPlan.training() ? reply : reply.forRace(event, distance, clock));
     }
 
     private Reply calendarList(String text, boolean owner, String requestId, LocalDate today,
@@ -589,7 +605,7 @@ public final class MarathonChat {
         var stated = DATE.matcher(text);
         if (stated.find() && !event.raceDate().equals(parseDate(stated, event.year()))) return Optional.empty();
         return Optional.of(new RacePreparation(name, event.raceDate())
-                .reply(MarathonAnswerText.calendar(calendar, entries, distance, clock.instant()), event.city()));
+                .reply(MarathonAnswerText.calendar(calendar, entries, distance, clock.instant()), event.city()).forRace(event, distance, clock));
     }
 
     private Optional<Reply> update(String text, boolean owner, String requestId) {
@@ -886,6 +902,11 @@ public final class MarathonChat {
         return pattern.matcher(text).find();
     }
 
+    private static boolean needsScheduleLookup(String text, AdvicePlan plan) {
+        boolean forecast = plan == null ? matches(WEATHER, text) : plan.forecastRequested();
+        return !forecast || matches(SCHEDULE_DETAILS, text);
+    }
+
     private record Mention(List<String> names, int start, int end) {}
     private record WeatherPlan(AdviceContext context, String note, boolean training) {}
 
@@ -894,6 +915,12 @@ public final class MarathonChat {
     public record RacePreparation(String race, LocalDate date) {
         private static final Pattern SPECIFIC_TRAINING_TOPIC = Pattern.compile(
                 "补水|补给|饮食|早餐|吃|配速|热身|跑鞋|装备|减量|睡眠|休息|恢复|穿|碳水|能量胶|电解质|书里|书中");
+
+        public boolean asksForNotice(String question, AdvicePlan plan) {
+            return (matches(OFFICIAL_SCHEDULE, question) && needsScheduleLookup(question, plan))
+                    || question.contains("通知") || question.contains("公告")
+                    || question.contains("领物") || question.contains("检录") || question.contains("交通");
+        }
 
         public String bookQuery(String question) {
             if (SPECIFIC_TRAINING_TOPIC.matcher(question).find()) return "马拉松赛前与比赛日 " + question;
@@ -934,8 +961,61 @@ public final class MarathonChat {
         return Reply.facts(updates.answerWithEvidence(query, owner, requestId));
     }
 
+    public record VerifiedRace(String city, LocalDate date, LocalTime start, LocalDate today) {
+        ForecastRequest complete(AdvicePlan plan) {
+            var request = plan.forecast();
+            if (request == null || plan.reason() == AdvicePlan.Reason.CITY_REJECTED
+                    || plan.reason() == AdvicePlan.Reason.AMBIGUOUS_CITY) return request;
+            var source = plan.sources().get(AdvicePlan.Field.CITY);
+            String location = source == AdvicePlan.Source.CURRENT ? request.city() : city;
+            if (!location.replaceFirst("市$", "").equalsIgnoreCase(city.replaceFirst("市$", ""))) return request;
+            boolean hasDay = plan.sources().get(AdvicePlan.Field.DAY) != null
+                    && plan.sources().get(AdvicePlan.Field.DAY) != AdvicePlan.Source.UI;
+            boolean hasTime = plan.sources().get(AdvicePlan.Field.TIME) != null
+                    && plan.sources().get(AdvicePlan.Field.TIME) != AdvicePlan.Source.UI;
+            var window = request.window() == ForecastRequest.Window.MORNING
+                    ? ForecastRequest.Window.RACE_MORNING : request.window();
+            var day = request.day() == ForecastRequest.Day.UNRESOLVED || hasDay
+                    ? request.day() : ForecastRequest.Day.ABSOLUTE;
+            var target = hasDay ? request.date() : date;
+            boolean wantsStart = request.scope() == ForecastRequest.Scope.RACE_START && request.time() == null;
+            boolean defaultStart = request.scope() == ForecastRequest.Scope.DEFAULT && !hasDay && !hasTime && start != null;
+            if (wantsStart || defaultStart) {
+                boolean sameDate = day != ForecastRequest.Day.UNRESOLVED && (!hasDay || date.equals(request.resolveDate(today)));
+                boolean matchesStart = sameDate && start != null && (window == null || window.matchesStart(start));
+                return new ForecastRequest(location, ForecastRequest.Kind.HOUR,
+                        matchesStart ? ForecastRequest.Day.ABSOLUTE : ForecastRequest.Day.UNRESOLVED,
+                        date, matchesStart ? start : null, null, null);
+            }
+            return new ForecastRequest(location, !hasDay && !hasTime ? ForecastRequest.Kind.DAY : request.kind(),
+                    day, target, hasTime ? request.time() : null, window, request.period());
+        }
+    }
+
     public record Reply(String content, String modelContext, boolean adviceRequested, AdviceContext weatherContext,
-                        String weatherNote, boolean narrativeRequested, EvidenceOutcome evidenceOutcome, RacePreparation preparation) {
+                        String weatherNote, boolean narrativeRequested, EvidenceOutcome evidenceOutcome, RacePreparation preparation,
+                        VerifiedRace verifiedRace) {
+        public Reply(String content, String modelContext, boolean adviceRequested, AdviceContext weatherContext,
+                     String weatherNote, boolean narrativeRequested, EvidenceOutcome outcome, RacePreparation preparation) {
+            this(content, modelContext, adviceRequested, weatherContext, weatherNote, narrativeRequested, outcome, preparation, null);
+        }
+
+        private Reply forRace(Event event, String distance, Clock clock) {
+            if (event.status() != EventStatus.CONFIRMED) return this;
+            Distance project = distance == null
+                    ? event.distances().size() == 1 ? event.distances().getFirst() : null
+                    : Distance.valueOf(distance);
+            var start = project == null ? null : event.startTimes().get(project);
+            return new Reply(content, modelContext, adviceRequested, weatherContext, weatherNote, narrativeRequested,
+                    evidenceOutcome, preparation, new VerifiedRace(event.city(), event.raceDate(), start,
+                            LocalDate.now(clock.withZone(ZoneId.of(event.timezone())))));
+        }
+
+        public ForecastRequest forecast(AdvicePlan plan) {
+            if (plan == null) return null;
+            return verifiedRace == null ? plan.forecast() : verifiedRace.complete(plan);
+        }
+
         public Reply(String content, String modelContext, boolean adviceRequested, AdviceContext weatherContext,
                      String weatherNote, boolean narrativeRequested, EvidenceOutcome outcome) {
             this(content, modelContext, adviceRequested, weatherContext, weatherNote, narrativeRequested, outcome, null);

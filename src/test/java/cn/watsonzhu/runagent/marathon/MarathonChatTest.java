@@ -6,7 +6,15 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
+import cn.watsonzhu.runagent.agent.RunAgentService;
+import cn.watsonzhu.runagent.controller.PrivateChatController;
 import cn.watsonzhu.runagent.conversation.ChatHistory.Entry;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics;
+import cn.watsonzhu.runagent.service.AdvicePlanner;
+import cn.watsonzhu.runagent.service.SiteChatIntentRouter;
+import cn.watsonzhu.runagent.service.SiteChatRoute;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.DailyForecast;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Weather;
@@ -17,15 +25,73 @@ import java.util.Optional;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.test.web.reactive.server.WebTestClient;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.*;
 
 class MarathonChatTest {
     private static final Clock CLOCK = Clock.fixed(Instant.parse("2026-11-21T02:00:00Z"), ZoneOffset.UTC);
     private final JsonMapper json = JsonMapper.builder().findAndAddModules().build();
     private final MarathonChat chat = new MarathonChat(new MarathonService(new MarathonCalendar(json, null, CLOCK),
             new MarathonPodiumStore(json, null), null, CLOCK), CLOCK);
+
+    private static MarathonChat raceWithoutGunTime(MarathonUpdates updates) {
+        var service = mock(MarathonService.class);
+        var series = new MarathonData.Series("chongqing_half", "重庆半程马拉松", List.of("重庆半马"),
+                List.of(), List.of("race.example.org"));
+        var event = new MarathonData.Event("chongqing_half_2026", series.seriesId(), 2026,
+                LocalDate.of(2026, 11, 22), "Asia/Shanghai", "重庆", null, "中国",
+                List.of(MarathonData.Distance.HALF_MARATHON), Map.of(), null, null, MarathonData.EventStatus.CONFIRMED,
+                new MarathonData.Source("https://race.example.org/schedule", "合成赛事", CLOCK.instant()));
+        when(service.series()).thenReturn(List.of(series));
+        when(service.calendar(isNull(), any(), eq("HALF_MARATHON"), any(), eq(series.name()), eq(false), eq(false)))
+                .thenReturn(new MarathonData.CalendarResult(MarathonData.Status.READY,
+                        List.of(new MarathonData.CalendarEntry(event, series.name(), series.aliases(), 1, null)),
+                        CLOCK.instant(), LocalDate.of(2026, 12, 31)));
+        return new MarathonChat(service, CLOCK, null, null, updates);
+    }
+
+    @Test
+    void semanticWeatherWithoutAWeatherKeywordDoesNotTriggerScheduleFallback() {
+        var updates = mock(MarathonUpdates.class);
+        var router = mock(SiteChatIntentRouter.class);
+        when(router.mode()).thenReturn(SiteChatRoute.Mode.WEATHER);
+        when(router.enabled()).thenReturn(true);
+        String question = "重庆半马发枪时冷不冷";
+        var decision = new SiteChatIntentRouter.Decision(SiteChatRoute.Intent.PERSONAL_TRAINING_DECISION,
+                null, false, true, null, null);
+        when(router.resolve(eq(question), anyList())).thenReturn(Optional.of(decision));
+        var evidence = mock(RunningEvidenceService.class);
+        when(evidence.collectForecast(isNull(), any(), eq(false))).thenReturn(RunningEvidenceService.Bundle.empty());
+        var controller = new PrivateChatController(mock(RunAgentService.class), "a".repeat(48), evidence, true, 10,
+                Optional.of(raceWithoutGunTime(updates)), null, SiteChatMetrics.defaultRegistry(), router);
+        WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
+                .bodyValue(Map.of("message", question)).exchange().expectStatus().isOk();
+        verify(router).resolve(eq(question), anyList());
+        verify(evidence).collectForecast(isNull(), argThat(request -> !request.ready() && "重庆".equals(request.city())), eq(false));
+        verifyNoInteractions(updates);
+
+        var combined = "重庆半马几点发枪？发枪时冷不冷？";
+        var plan = AdvicePlanner.resolve(combined, List.of(), AdviceContext.NONE, Optional.of(decision));
+        assertThat(raceWithoutGunTime(updates).query(combined, AdviceContext.NONE, false, null, plan)).isPresent();
+        verify(updates).answerWithEvidence(argThat(query -> query.requested().contains(MarathonUpdates.Fact.START_TIME)),
+                eq(false), isNull());
+    }
+
+    @Test
+    void startWeatherAloneDoesNotTriggerAnAnnouncementLookup() {
+        var updates = mock(MarathonUpdates.class);
+        var site = raceWithoutGunTime(updates);
+        for (String weather : List.of("重庆半马发枪时天气怎么样", "重庆半马开跑时天气怎么样", "重庆半马起跑时气温如何")) {
+            assertThat(site.query(weather, AdviceContext.NONE, false)).isPresent();
+        }
+        verifyNoInteractions(updates);
+        assertThat(site.query("重庆半马几点发枪？发枪时天气怎么样？", AdviceContext.NONE, false)).isPresent();
+        verify(updates).answerWithEvidence(argThat(query -> query.requested().contains(MarathonUpdates.Fact.START_TIME)),
+                eq(false), isNull());
+    }
 
     @Test
     void fallbackUsesOnlyRaceDayMeasurementsAndStillGivesAdviceWithNoForecast() {

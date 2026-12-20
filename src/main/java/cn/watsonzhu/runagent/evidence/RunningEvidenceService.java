@@ -4,8 +4,12 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 import cn.watsonzhu.runagent.config.RagProperties;
@@ -16,9 +20,14 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import cn.watsonzhu.runagent.rag.KnowledgeSearchService;
+import cn.watsonzhu.runagent.service.AdviceCandidate.Topic;
+import cn.watsonzhu.runagent.service.AdvicePlan;
 import jakarta.annotation.PreDestroy;
+import org.springframework.ai.document.Document;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
@@ -26,19 +35,28 @@ import reactor.core.scheduler.Schedulers;
 @Service
 public class RunningEvidenceService {
     private static final int MAX_EXCERPTS = 3;
+    private static final int MAX_BOOK_QUERIES = 2;
+    private static final Duration BOOK_TIMEOUT = Duration.ofSeconds(3);
     private final KnowledgeSearchService knowledge;
     private final WeatherEvidenceService forecasts;
     private final RagProperties properties;
     private final SiteChatMetrics metrics;
+    private final boolean forecastPaused;
     private final Scheduler io = Schedulers.newBoundedElastic(4, 8, "running-evidence");
 
     public RunningEvidenceService(KnowledgeSearchService knowledge, WeatherEvidenceService forecasts, RagProperties properties) {
         this(knowledge, forecasts, properties, SiteChatMetrics.defaultRegistry());
     }
 
-    @Autowired
     public RunningEvidenceService(KnowledgeSearchService knowledge, WeatherEvidenceService forecasts, RagProperties properties,
                                   SiteChatMetrics metrics) {
+        this(knowledge, forecasts, properties, metrics, false);
+    }
+
+    @Autowired
+    RunningEvidenceService(KnowledgeSearchService knowledge, WeatherEvidenceService forecasts, RagProperties properties,
+                           SiteChatMetrics metrics, @Value("${run-agent.private-chat.forecast-paused:false}") boolean forecastPaused) {
+        this.forecastPaused = forecastPaused;
         this.knowledge = knowledge;
         this.forecasts = forecasts;
         this.properties = properties;
@@ -57,23 +75,100 @@ public class RunningEvidenceService {
         return collect(topic, context, citationsEnabled(), properties.similarityThreshold());
     }
 
+    public TopicEvidence collectForChat(AdvicePlan plan) {
+        return collectForChat(plan, plan.forecast(), AdviceContext.NONE);
+    }
+
+    /** A verified race may resolve the planned window or supply the existing race-day forecast. */
+    public TopicEvidence collectForChat(AdvicePlan plan, ForecastRequest request, AdviceContext raceDay) {
+        var topics = TopicEvidence.knowledgeTopics(plan);
+        var weather = request == null ? window(raceDay) : window(request);
+        if (topics.isEmpty()) {
+            return new TopicEvidence(bundle(Books.withStatus(EvidenceStatus.NOT_REQUESTED), weather.block()), Map.of());
+        }
+        var selection = Mono.defer(() -> {
+            long deadline = System.nanoTime() + BOOK_TIMEOUT.toNanos();
+            return Flux.fromIterable(topics).take(MAX_BOOK_QUERIES)
+                    .flatMapSequential(topic -> lookup(topic, plan, deadline), MAX_BOOK_QUERIES)
+                    .collectList().map(results -> TopicEvidence.select(plan, results, MAX_EXCERPTS));
+        });
+        return Mono.zip(metrics.asyncStage(Stage.BOOKS, selection), weather, (selected, forecast) -> {
+            var books = selected.documents().isEmpty() && selected.coverage().values().stream()
+                    .anyMatch(item -> item.status() == TopicEvidence.Status.UNAVAILABLE)
+                    ? Books.withStatus(EvidenceStatus.UNAVAILABLE) : books(selected.documents(), citationsEnabled());
+            var bundle = bundle(books, forecast);
+            var context = new StringBuilder(bundle.promptContext()).append("\nBook coverage for general principles only:");
+            for (var topic : topics) {
+                var item = selected.coverage().get(topic);
+                metrics.coverage(topic, item.status());
+                context.append("\n").append(topic).append(" ").append(item.status());
+                if (citationsEnabled()) context.append(" ").append(item.ids());
+            }
+            return new TopicEvidence(new Bundle(bundle.evidence(), context.toString(), bundle.excerpts(),
+                    bundle.citationCandidates(), bundle.forecastWindow()), selected.coverage());
+        }).block();
+    }
+
+    private Mono<TopicEvidence.Result> lookup(Topic topic, AdvicePlan plan, long deadline) {
+        var failed = new TopicEvidence.Result(topic, List.of(), true);
+        var cancelled = new AtomicBoolean();
+        return Mono.fromCallable(() -> {
+            if (cancelled.get() || System.nanoTime() >= deadline || !knowledge.isAvailable()) return failed;
+            if (cancelled.get() || System.nanoTime() >= deadline) return failed;
+            var matches = knowledge.retrieveBookEvidence(UUID.randomUUID().toString(),
+                    TopicEvidence.policy(topic, plan).query(), properties.similarityThreshold());
+            return new TopicEvidence.Result(topic, matches.selected(), false);
+        }).subscribeOn(io).doOnCancel(() -> cancelled.set(true))
+                .timeout(Duration.ofNanos(Math.max(1, deadline - System.nanoTime()))).onErrorReturn(failed);
+    }
+
     /** For a question neither the rules nor the classifier could place: keep only passages clearly related to it. */
     public Bundle collectForUndetermined(String topic, AdviceContext context) {
         return collect(topic, context, citationsEnabled(), properties.undeterminedThreshold());
     }
 
     private Bundle collect(String topic, AdviceContext context, boolean cite, double threshold) {
+        return collect(topic, cite, threshold, window(context));
+    }
+
+    private Mono<ForecastWindow> window(AdviceContext context) {
+        return forecast(context).map(value ->
+                value.failure() == WeatherFailure.PAUSED ? ForecastWindow.failed(WeatherFailure.PAUSED)
+                        : new ForecastWindow(value, "", false));
+    }
+
+    public Bundle collectForecast(String topic, ForecastRequest request, boolean unplaced) {
+        return collect(topic, citationsEnabled(), unplaced ? properties.undeterminedThreshold() : properties.similarityThreshold(),
+                window(request));
+    }
+
+    private Mono<ForecastWindow> window(ForecastRequest request) {
+        Mono<ForecastWindow> weather;
+        if (forecastPaused) weather = Mono.just(ForecastWindow.failed(WeatherFailure.PAUSED));
+        else if (!request.ready()) weather = Mono.just(ForecastWindow.clarify(request));
+        else weather = weatherStage(cancelled -> forecasts.read(request, cancelled), ForecastWindow::failed);
+        return weather.doOnNext(window -> metrics.forecast(request.kind(), window.card()));
+    }
+
+    private Bundle collect(String topic, boolean cite, double threshold, Mono<ForecastWindow> forecast) {
         var bookEvidence = Mono.fromCallable(() -> retrieve(topic, cite, threshold))
-                .subscribeOn(io).timeout(Duration.ofSeconds(3))
+                .subscribeOn(io).timeout(BOOK_TIMEOUT)
                 .onErrorReturn(Books.withStatus(EvidenceStatus.UNAVAILABLE));
         if (topic != null && !topic.isBlank()) bookEvidence = metrics.asyncStage(Stage.BOOKS, bookEvidence);
-        return Mono.zip(bookEvidence, forecast(context), (books, weather) -> {
-            String contextText = "Knowledge status: " + books.evidence().status()
-                    + "\n" + books.promptContext()
-                    + "\nWeather status: " + weather.status()
-                    + (weather.status() == EvidenceStatus.READY ? "\n" + weather + "\n" + weather.sessionGuidance() : "");
-            return new Bundle(new Evidence(books.evidence(), weather), contextText, books.excerpts(), books.citationCandidates());
-        }).block();
+        return Mono.zip(bookEvidence, forecast, RunningEvidenceService::bundle).block();
+    }
+
+    private static Bundle bundle(Books books, ForecastWindow window) {
+        var weather = window.card();
+        boolean planned = !window.summary().isEmpty();
+        String contextText = "Knowledge status: " + books.evidence().status()
+                + "\n" + books.promptContext()
+                + "\nWeather status: " + weather.status()
+                + (planned ? "\nHost-rendered forecast: " + window.summary()
+                        + (window.adverse() ? "\nRecommend moving indoors or rescheduling." : "")
+                        : weather.status() == EvidenceStatus.READY ? "\n" + weather + "\n" + weather.sessionGuidance() : "");
+        return new Bundle(new Evidence(books.evidence(), weather), contextText, books.excerpts(),
+                books.citationCandidates(), planned ? window : null);
     }
 
     public Weather weather(AdviceContext context) {
@@ -84,10 +179,16 @@ public class RunningEvidenceService {
         if (context.city() == null) {
             return Mono.just(Weather.status(EvidenceStatus.NOT_REQUESTED));
         }
-        return metrics.asyncStage(Stage.WEATHER, Mono.fromCallable(() -> forecasts.read(context))
-                .subscribeOn(io).timeout(Duration.ofSeconds(5))
-                .onErrorReturn(TimeoutException.class, Weather.failed(WeatherFailure.TIMEOUT))
-                .onErrorReturn(Weather.failed(WeatherFailure.UNEXPECTED)));
+        if (forecastPaused) return Mono.just(Weather.failed(WeatherFailure.PAUSED));
+        return weatherStage(cancelled -> forecasts.read(context, cancelled), Weather::failed);
+    }
+
+    private <T> Mono<T> weatherStage(Function<BooleanSupplier, T> read, Function<WeatherFailure, T> failed) {
+        var cancelled = new AtomicBoolean();
+        return metrics.asyncStage(Stage.WEATHER, Mono.fromCallable(() -> read.apply(cancelled::get))
+                .subscribeOn(io).doOnCancel(() -> cancelled.set(true)).timeout(Duration.ofSeconds(5))
+                .onErrorReturn(TimeoutException.class, failed.apply(WeatherFailure.TIMEOUT))
+                .onErrorReturn(failed.apply(WeatherFailure.UNEXPECTED)));
     }
 
     private Books retrieve(String topic, boolean cite, double threshold) {
@@ -98,6 +199,10 @@ public class RunningEvidenceService {
             return Books.withStatus(EvidenceStatus.UNAVAILABLE);
         }
         var matches = knowledge.retrieveBookEvidence(UUID.randomUUID().toString(), topic, threshold).selected();
+        return books(matches, cite);
+    }
+
+    private static Books books(List<Document> matches, boolean cite) {
         List<Source> sources = new ArrayList<>();
         List<CitationCandidate> citationCandidates = new ArrayList<>();
         StringBuilder promptContext = new StringBuilder();
@@ -155,7 +260,7 @@ public class RunningEvidenceService {
     public enum WeatherFailure {
         CATALOG_UNAVAILABLE, SEARCH_TOOL_MISSING, FORECAST_TOOL_MISSING, SEARCH_FAILED, FORECAST_FAILED,
         INVALID_RESPONSE, LOCATION_NO_MATCH, INVALID_LOCATION, OUTSIDE_WINDOW, HOUR_MISSING,
-        MEASUREMENTS_MISSING, TIMEOUT, UNEXPECTED
+        MEASUREMENTS_MISSING, TIMEOUT, PAUSED, UNEXPECTED
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -259,7 +364,11 @@ public class RunningEvidenceService {
         }
     }
     public record Bundle(Evidence evidence, String promptContext, List<String> excerpts,
-                         List<CitationCandidate> citationCandidates) {
+                         List<CitationCandidate> citationCandidates, @JsonIgnore ForecastWindow forecastWindow) {
+        public Bundle(Evidence evidence, String promptContext, List<String> excerpts, List<CitationCandidate> citationCandidates) {
+            this(evidence, promptContext, excerpts, citationCandidates, null);
+        }
+
         private static final int VERBATIM_LIMIT = 96;
         private static final Pattern FORMATTING = Pattern.compile("[\\p{Z}\\p{P}\\p{S}\\s]+");
 

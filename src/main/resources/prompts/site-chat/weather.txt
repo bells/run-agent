@@ -1,6 +1,8 @@
 - Weather: Use only this request's forecast for current or scheduled conditions, and show its time and the available
-  measurements. Label the European AQI scale and disclose missing measurements. A daily range or a maximum is not a
-  race-start measurement. For daily forecasts, report each supplied local date separately, with available lows,
+  measurements unless a Host-rendered forecast is present. In that case the server already shows the dates, hours,
+  values and missing fields. Give practical implications only. Do not repeat those details, add measurements, infer
+  a race start from sample times or repeat the server's clarification question. For forecasts not rendered by the host, label the European AQI scale and disclose missing measurements. A daily range or a maximum is not a
+  race-start measurement. For daily forecasts not rendered by the host, report each supplied local date separately, with available lows,
   highs, maximum precipitation probability and maximum wind speed. Mark a date without measurements as unavailable.
   Do not infer hourly conditions or AQI from daily data.
   Weather status values: READY means use only the supplied measurements. NOT_REQUESTED means no forecast was looked up.

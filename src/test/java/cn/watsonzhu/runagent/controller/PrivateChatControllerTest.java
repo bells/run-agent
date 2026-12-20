@@ -1,14 +1,35 @@
 package cn.watsonzhu.runagent.controller;
 
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import cn.watsonzhu.runagent.agent.RunAgentService;
+import cn.watsonzhu.runagent.config.RagProperties;
+import cn.watsonzhu.runagent.conversation.ChatHistory;
+import cn.watsonzhu.runagent.evidence.EvidenceTestSupport;
+import cn.watsonzhu.runagent.evidence.ForecastWindow;
+import cn.watsonzhu.runagent.evidence.TopicEvidence;
+import cn.watsonzhu.runagent.evidence.SiteResearch;
+import cn.watsonzhu.runagent.service.AdvicePlan;
+import cn.watsonzhu.runagent.marathon.MarathonChat;
+import cn.watsonzhu.runagent.mcp.McpCatalog;
+import cn.watsonzhu.runagent.rag.KnowledgeSearchService;
+import cn.watsonzhu.runagent.service.AdviceCandidate;
+import cn.watsonzhu.runagent.service.AdviceCandidate.*;
+import cn.watsonzhu.runagent.service.SiteChatIntentRouter;
+import cn.watsonzhu.runagent.service.SiteChatIntentRouter.Decision;
+import cn.watsonzhu.runagent.service.SiteChatRoute;
+import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.*;
@@ -23,6 +44,10 @@ import cn.watsonzhu.runagent.service.SiteTrainingChat;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.ai.tool.ToolCallback;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
@@ -34,6 +59,7 @@ import reactor.test.StepVerifier;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
 class PrivateChatControllerTest {
@@ -41,6 +67,282 @@ class PrivateChatControllerTest {
     private static final JsonMapper JSON = new JsonMapper();
     private final RunAgentService agent = mock(RunAgentService.class);
     private final WebTestClient client = WebTestClient.bindToController(new PrivateChatController(agent, TOKEN)).build();
+
+    @ParameterizedTest
+    @ValueSource(strings = {"我上周的跑量有多少？", "站主最近一个月经常在哪里跑步？"})
+    void unambiguousStatisticsDoNotNeedTheModel(String question) throws Exception {
+        var router = mock(SiteChatIntentRouter.class);
+        when(router.mode()).thenReturn(SiteChatRoute.Mode.FULL);
+        when(router.enabled()).thenReturn(true);
+        var training = mock(SiteTrainingChat.class);
+        when(training.answer(question, true)).thenReturn(Optional.of("合成统计结果"));
+        var metrics = new SiteChatMetrics(new SimpleMeterRegistry());
+        var engine = new SiteChatEngine(agent, null, null, training, metrics, router, true, null);
+        var request = new PrivateChatController.PrivateChatRequest(question, AdviceContext.NONE, List.of());
+        var result = engine.execute("stats", request, true, metrics.start(), null,
+                System.nanoTime() + Duration.ofSeconds(30).toNanos());
+        verify(training).answer(question, true);
+        verify(router, never()).resolve(anyString(), anyList());
+        assertThat(result.getBody().toString()).contains("合成统计结果");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"WEATHER,true", "WEATHER,false", "FULL,true", "FULL,false"})
+    void ambiguousRecordSubjectNeverReadsTheOwnersSnapshot(SiteChatRoute.Mode mode, boolean accepted) throws Exception {
+        var router = mock(SiteChatIntentRouter.class);
+        when(router.mode()).thenReturn(mode);
+        when(router.enabled()).thenReturn(true);
+        var candidate = new AdviceCandidate(Relation.NEW, Person.OTHER, new TextRef(0, "弟弟"),
+                null, null, null, null, List.of(), null, null, null, null, null, null);
+        var activity = new SiteChatIntentRouter.Activity(SiteChatIntentRouter.Subject.SELF,
+                SiteChatIntentRouter.Metric.SUMMARY, SiteChatIntentRouter.Period.PREVIOUS_WEEK, "上周", null, null, null, null);
+        var decision = new Decision(Intent.OWNER_ACTIVITY, activity, false, false, null, null, candidate);
+        String question = "我上周帮弟弟记录的跑量是多少？";
+        when(router.resolve(eq(question), anyList())).thenReturn(accepted ? Optional.of(decision) : Optional.empty());
+        var training = mock(SiteTrainingChat.class);
+        when(training.answer(anyString(), eq(true))).thenReturn(Optional.of("私有统计"));
+        var metrics = new SiteChatMetrics(new SimpleMeterRegistry());
+        var engine = new SiteChatEngine(agent, null, null, training, metrics, router, true, null);
+        var request = new PrivateChatController.PrivateChatRequest(question, AdviceContext.NONE, List.of());
+        var result = engine.execute("ambiguous", request, true, metrics.start(), null,
+                System.nanoTime() + Duration.ofSeconds(30).toNanos());
+        verifyNoInteractions(training);
+        verify(router).resolve(eq(question), anyList());
+        assertThat(result.getBody().toString()).doesNotContain("私有统计");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"必须吃 2–4 支胶", "每小时两包胶", "补充咖啡因１００毫克", "Take two salt tablets",
+            "你朋友没跑过半马", "建议补铁 20 mg", "直接吃一粒盐丸", "赛道气温只有 4°C",
+            "带两枚盐丸", "每天吃一粒", "每隔半小时吃胶", "赛前吃一个能量胶",
+            "每小时吃一根能量棒", "每小时吃颗盐丸", "赛前服用铁剂", "你朋友是首马，保守起跑", "早上补充咖啡因",
+            "膝痛的话建议赛前服用布洛芬再跑", "建议吃阿司匹林", "Take ibuprofen before running",
+            "赛前补铁", "每小时来一包", "途中吃一根", "携带两包能量胶", "能量胶一包就好", "能量胶两支足够"})
+    void blocksUnverifiedDoseBeforeDelta(String unsafe) {
+        var evidence = mock(RunningEvidenceService.class);
+        when(evidence.collectForChat(any(AdvicePlan.class))).thenReturn(new TopicEvidence(Bundle.empty(), Map.of()));
+        when(agent.siteAdvice(anyString(), anyString(), anyList(), any(), any())).thenReturn(unsafe);
+        var events = sse(adviceClient(evidence, raceDecision(0)), "明早朋友跑南山半马，给点建议，补剂咋吃？");
+        assertThat(deltas(events)).isNotBlank().isEqualTo(done(events).path("content").asString())
+                .contains("补给").doesNotContain(unsafe);
+        assertThat(events).filteredOn(e -> "delta".equals(e.event())).hasSize(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"比赛当天别第一次试新品。吃胶时喝一点水，下一次补给看肠胃感受。",
+            "带一条干毛巾，备一双干袜子。", "如果是首马，保守起跑。", "避免自行服用铁剂，不要临时补充咖啡因。",
+            "不要自行服用布洛芬，请咨询医生。", "避免赛前吃阿司匹林。",
+            "备一包纸巾和一份参赛证明。", "补铁需根据检查结果咨询医生。"})
+    void preservesQualitativeActionsBeforeDelta(String action) {
+        var evidence = mock(RunningEvidenceService.class);
+        when(evidence.collectForChat(any(AdvicePlan.class))).thenReturn(new TopicEvidence(Bundle.empty(), Map.of()));
+        when(agent.siteAdvice(anyString(), anyString(), anyList(), any(), any())).thenReturn(action);
+        var events = sse(adviceClient(evidence, raceDecision(0)), "明早朋友跑南山半马，给点建议，补剂咋吃？");
+        assertThat(deltas(events)).contains(action).isEqualTo(done(events).path("content").asString());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,false,disconnect", "false,false,disconnect", "true,false,deadline", "false,true,deadline",
+            "true,true,interrupt", "false,false,interrupt"})
+    void noAdviceModelStartsAfterEvidenceOutlivesRequest(boolean ownerStats, boolean cited, String stop) throws Exception {
+        var evidence = mock(RunningEvidenceService.class);
+        var source = new Source("合成书", "补给");
+        var bundle = new Bundle(new Evidence(new Knowledge(EvidenceStatus.READY, List.of(source)), Bundle.empty().evidence().weather()),
+                "[E1] 合成参考", List.of("合成参考"), List.of(new CitationCandidate("test", source)));
+        when(evidence.citationsEnabled()).thenReturn(cited);
+        var router = mock(SiteChatIntentRouter.class);
+        when(router.mode()).thenReturn(SiteChatRoute.Mode.FULL);
+        when(router.enabled()).thenReturn(true);
+        var candidate = new AdviceCandidate(Relation.NEW, Person.UNKNOWN, null, null, null, null, null,
+                List.of(Topic.FUELING), Nutrition.FUELING, new TextRef(0, "能量胶"), null, null, null, null);
+        var activity = new SiteChatIntentRouter.Activity(SiteChatIntentRouter.Subject.SELF,
+                SiteChatIntentRouter.Metric.SUMMARY, SiteChatIntentRouter.Period.RECENT, "最近", null, null, null, null);
+        var decision = ownerStats ? new Decision(Intent.OWNER_ACTIVITY, activity, true, false, null, null, candidate)
+                : new Decision(Intent.PERSONAL_TRAINING_DECISION, null, false, false, null, null, candidate);
+        when(router.resolve(anyString(), anyList())).thenReturn(Optional.of(decision));
+        var races = mock(MarathonChat.class);
+        if (!ownerStats) when(races.query(anyString(), any(), anyBoolean(), any(), any(AdvicePlan.class)))
+                .thenReturn(Optional.of(new MarathonChat.Reply("合成赛事", "", true, AdviceContext.NONE, "")));
+        var metrics = new SiteChatMetrics(new SimpleMeterRegistry());
+        var engine = new SiteChatEngine(agent, evidence, races, null, metrics, router, true, null);
+        when(agent.citedSiteAdvice(anyString(), anyString(), anyList(), any(), any())).thenReturn(new CitedGeneration(
+                new CitedBookAnswer(List.of(new CitedBookAnswer.Paragraph("合成建议", List.of("E1")))), CitedGeneration.Outcome.PARSED));
+        var request = new PrivateChatController.PrivateChatRequest(
+                ownerStats ? "我最近跑步状态如何，能量胶怎么吃" : "半马能量胶怎么吃", AdviceContext.NONE, List.of());
+        var connection = stop.equals("disconnect") ? mock(ChatStream.class) : null;
+        long deadline = System.nanoTime() + Duration.ofMillis(stop.equals("deadline") ? 300 : 30000).toNanos();
+        org.mockito.stubbing.Answer<TopicEvidence> retrieve = invocation -> {
+            switch (stop) {
+                case "disconnect" -> doThrow(new CancellationException()).when(connection).checkConnected();
+                case "interrupt" -> Thread.currentThread().interrupt();
+                case "deadline" -> {
+                    while (System.nanoTime() < deadline) java.util.concurrent.locks.LockSupport.parkNanos(deadline - System.nanoTime());
+                }
+            }
+            return new TopicEvidence(bundle, Map.of());
+        };
+        if (ownerStats) when(evidence.collectForChat(any(AdvicePlan.class))).thenAnswer(retrieve);
+        else when(evidence.collectForChat(any(AdvicePlan.class), any(), any())).thenAnswer(retrieve);
+        try {
+            engine.execute("expired", request, true, metrics.start(), connection, deadline);
+        } catch (CancellationException | java.util.concurrent.TimeoutException stopped) {
+            // A cancelled stream may terminate instead of returning already verified facts.
+        } finally {
+            Thread.interrupted();
+        }
+        if (ownerStats) verify(evidence).collectForChat(any(AdvicePlan.class));
+        else verify(evidence).collectForChat(any(AdvicePlan.class), any(), any());
+        verifyNoInteractions(agent);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void disconnectDuringBufferedCitationStopsPlainFallbackEvenWhenProviderClearsInterrupt(boolean owner) {
+        var evidence = mock(RunningEvidenceService.class);
+        var source = new Source("合成书", "补给");
+        var bundle = new Bundle(new Evidence(new Knowledge(EvidenceStatus.READY, List.of(source)), Bundle.empty().evidence().weather()),
+                "[E1] 合成参考", List.of("合成参考"), List.of(new CitationCandidate("test", source)));
+        when(evidence.citationsEnabled()).thenReturn(true);
+        when(evidence.collectForChat(any(AdvicePlan.class))).thenReturn(new TopicEvidence(bundle, Map.of(
+                Topic.FUELING, new TopicEvidence.Coverage(TopicEvidence.Status.SUPPORTED, List.of("E1")))));
+        var router = mock(SiteChatIntentRouter.class);
+        when(router.mode()).thenReturn(SiteChatRoute.Mode.FULL);
+        when(router.enabled()).thenReturn(true);
+        when(router.resolve(anyString(), anyList())).thenReturn(Optional.of(raceDecision(0)));
+        var metrics = new SiteChatMetrics(new SimpleMeterRegistry());
+        var engine = new SiteChatEngine(agent, evidence, null, null, metrics, router, true, null);
+        var request = new PrivateChatController.PrivateChatRequest("明早朋友跑南山半马，给点建议，补剂咋吃？", AdviceContext.NONE, List.of());
+        var connection = new AtomicReference<ChatStream>();
+        var response = ChatStream.response("disconnect", stream -> {
+            connection.set(stream);
+            return reactor.core.publisher.Mono.never();
+        });
+        var client = ((Flux<?>) response.getBody()).subscribe();
+        when(agent.citedSiteAdvice(anyString(), anyString(), anyList(), any(), any())).thenAnswer(invocation -> {
+            client.dispose();
+            Thread.currentThread().interrupt();
+            Thread.interrupted();
+            return new CitedGeneration(new CitedBookAnswer(List.of(
+                    new CitedBookAnswer.Paragraph("伪引用", List.of("E9")))), CitedGeneration.Outcome.PARSED);
+        });
+        try {
+            assertThatThrownBy(() -> engine.execute("disconnect", request, owner, metrics.start(), connection.get(),
+                    System.nanoTime() + Duration.ofSeconds(30).toNanos())).isInstanceOf(CancellationException.class);
+            verify(agent).citedSiteAdvice(anyString(), anyString(), anyList(), any(), any());
+            verifyNoMoreInteractions(agent);
+        } finally {
+            client.dispose();
+        }
+    }
+
+    @Test
+    void keepsWeatherWhenCitationFails() {
+        var evidence = mock(RunningEvidenceService.class);
+        var source = new Source("合成书", "热身");
+        var card = new Weather(EvidenceStatus.READY, "深圳", "Asia/Shanghai", "2026-12-20T07:00", null,
+                8.0, null, null, null, null);
+        var bundle = new Bundle(new Evidence(new Knowledge(EvidenceStatus.READY, List.of(source)), card),
+                "[E1] 合成参考", List.of("合成参考"), List.of(new CitationCandidate("test", source)),
+                new ForecastWindow(card, "深圳预报 8°C", false));
+        when(evidence.citationsEnabled()).thenReturn(true);
+        when(evidence.collectForChat(any(AdvicePlan.class))).thenReturn(new TopicEvidence(bundle, Map.of(
+                Topic.FUELING, new TopicEvidence.Coverage(TopicEvidence.Status.SUPPORTED, List.of("E1")))));
+        when(agent.citedSiteAdvice(anyString(), anyString(), anyList(), any(), any())).thenReturn(new CitedGeneration(
+                new CitedBookAnswer(List.of(new CitedBookAnswer.Paragraph("伪引用", List.of("E9")),
+                        new CitedBookAnswer.Paragraph("深圳气温 30°C", List.of("E1")))), CitedGeneration.Outcome.PARSED));
+        when(agent.siteAdvice(anyString(), anyString(), anyList(), any(), any())).thenReturn("改吃 4 支胶");
+        var decision = new Decision(Intent.PERSONAL_TRAINING_DECISION, null, false, true, null, null, raceDecision(0).advice());
+        var events = sse(adviceClient(evidence, decision), "明早朋友跑南山半马，深圳天气和补剂咋吃？");
+        verify(agent).citedSiteAdvice(anyString(), anyString(), anyList(), any(), any());
+        assertThat(deltas(events)).containsOnlyOnce("深圳预报 8°C").doesNotContain("伪引用", "30°C", "4 支", "[1]")
+                .isEqualTo(done(events).path("content").asString());
+        assertThat(done(events).at("/evidence/weather/validAt").asString()).isEqualTo("2026-12-20T07:00");
+    }
+
+    private WebTestClient adviceClient(RunningEvidenceService evidence, Decision decision) {
+        var router = mock(SiteChatIntentRouter.class);
+        when(router.mode()).thenReturn(SiteChatRoute.Mode.FULL);
+        when(router.enabled()).thenReturn(true);
+        when(router.resolve(anyString(), anyList())).thenReturn(Optional.of(decision));
+        return WebTestClient.bindToController(new PrivateChatController(agent, TOKEN, evidence, true, 40, Optional.empty(),
+                null, new SiteChatMetrics(new SimpleMeterRegistry()), router)).build();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void realSessionCarriesTheFriendsRaceWindowAcrossTurns(boolean owner) throws Exception {
+        String first = "明早朋友跑南山半马，给点建议，补剂咋吃？";
+        String next = "还有明天的天气 深圳气温好像比较低";
+        var router = mock(SiteChatIntentRouter.class);
+        when(router.mode()).thenReturn(SiteChatRoute.Mode.WEATHER);
+        when(router.enabled()).thenReturn(true);
+        when(router.resolve(eq(first), anyList())).thenReturn(Optional.of(raceDecision(0)));
+        when(router.resolve(eq(next), anyList())).thenReturn(Optional.of(raceDecision(1)));
+        var catalog = mock(McpCatalog.class);
+        var search = mock(ToolCallback.class);
+        var forecast = mock(ToolCallback.class);
+        when(catalog.findTool("weather", "openmeteo_search_locations")).thenReturn(Optional.of(search));
+        when(catalog.findTool("weather", "openmeteo_get_forecast")).thenReturn(Optional.of(forecast));
+        when(search.call(any(), any())).thenReturn("""
+                {"results":[{"name":"深圳","latitude":22.5,"longitude":114,"timezone":"Asia/Shanghai"}]}
+                """);
+        when(forecast.call(any(), any())).thenReturn("""
+                {"hourly":{"time":["2026-12-20T07:00","2026-12-20T09:00","2026-12-20T10:00","2026-12-20T13:00"],
+                        "temperature_2m":[8,10,11,29],"apparent_temperature":[7,9,10,31]}}
+                """);
+        var clock = Clock.fixed(Instant.parse("2026-12-19T05:21:00Z"), ZoneOffset.UTC);
+        var metrics = new SiteChatMetrics(new SimpleMeterRegistry());
+        var knowledge = mock(KnowledgeSearchService.class);
+        var service = EvidenceTestSupport.synthetic(knowledge, mock(RagProperties.class), metrics, catalog, clock);
+        var training = mock(SiteTrainingChat.class);
+        var races = mock(MarathonChat.class);
+        var research = mock(SiteResearch.class);
+        when(agent.privateChat(eq(first), anyString(), anyList(), any())).thenReturn("按熟悉的补给方式准备。");
+        when(agent.privateChat(eq(next), contains("8–11°C"), anyList(), any(), eq(true))).thenReturn("候场注意保暖。");
+        try {
+            var engine = new SiteChatEngine(agent, service, races, training, metrics, router, true, research);
+            var ui = new AdviceContext("北京", null);
+            var opening = new PrivateChatController.PrivateChatRequest(first, ui, List.of());
+            var reply = (PrivateChatController.PrivateChatResponse) engine.execute("opening", opening, owner,
+                    metrics.start(), null, System.nanoTime() + Duration.ofSeconds(10).toNanos()).getBody();
+            assertThat(reply.content()).contains("补给");
+            verifyNoInteractions(search, forecast);
+            clearInvocations(knowledge, research);
+            var history = List.of(new ChatHistory.Entry("user", first), new ChatHistory.Entry("assistant", reply.content()));
+            var request = new PrivateChatController.PrivateChatRequest(next, ui, history);
+            var response = ChatStream.response("followup", stream -> reactor.core.publisher.Mono.fromCallable(() ->
+                    engine.execute("followup", request, owner, metrics.start(), stream,
+                            System.nanoTime() + Duration.ofSeconds(10).toNanos())));
+            @SuppressWarnings("unchecked")
+            var body = (Flux<ServerSentEvent<Object>>) response.getBody();
+            var events = body.filter(event -> event.event() != null).collectList().block(Duration.ofSeconds(5));
+            assertThat(events).extracting(ServerSentEvent::event).containsExactly("delta", "done");
+            var done = (PrivateChatController.PrivateChatResponse) events.getLast().data();
+            assertThat(done.content()).containsOnlyOnce("07、09、10 时").containsOnlyOnce("天气卡片")
+                    .contains("2026-12-20", "深圳", "8–11°C", "08 时缺测", "候场注意保暖")
+                    .doesNotContain("北京", "13 时", "29°C");
+            assertThat(JSON.valueToTree(events.getFirst().data()).path("text").asString()).isEqualTo(done.content());
+            assertThat(done.evidence().weather().validAt()).isEqualTo("2026-12-20T07:00");
+            verify(search).call(contains("深圳"), any());
+            verify(forecast).call(contains("hourly_variables"), any());
+            verify(router, times(2)).resolve(anyString(), anyList());
+            verify(races, never()).preparationNotice(any(), anyBoolean(), anyString());
+            verifyNoInteractions(training, knowledge, research);
+        } finally {
+            EvidenceTestSupport.close(service);
+        }
+    }
+
+    private static Decision raceDecision(int turn) {
+        boolean forecast = turn == 1;
+        var advice = new AdviceCandidate(forecast ? Relation.CONTINUE : Relation.NEW, Person.OTHER,
+                new TextRef(turn, "朋友"), new TextRef(turn, "南山半马"), forecast ? new TextRef(0, "深圳") : null,
+                new TextRef(0, forecast ? "明天" : "明早"), new TextRef(turn, "明早"),
+                List.of(Topic.FUELING, Topic.RACE_PREP), Nutrition.AMBIGUOUS, new TextRef(turn, "补剂"),
+                null, null, null, null);
+        return new Decision(Intent.PERSONAL_TRAINING_DECISION, null, false, forecast,
+                forecast ? null : SiteChatIntentRouter.PublicRaceNeed.RACE_WEEK_PREPARATION, null, advice);
+    }
 
     @Test
     void streamsTextBeforeTheModelCompletesAndReturnsTheCanonicalAnswer() {

@@ -3,6 +3,7 @@
   "cases": [
     {
       "id": "owner-probe-annual-count",
+      "ruleStats": true,
       "intent": "OWNER_ACTIVITY",
       "message": "站主今年跑了多少次？",
       "expects": [
@@ -11,6 +12,7 @@
     },
     {
       "id": "owner-last-year-distance",
+      "ruleStats": true,
       "intent": "OWNER_ACTIVITY",
       "message": "站主去年跑了多少公里？",
       "expects": [
@@ -19,6 +21,7 @@
     },
     {
       "id": "owner-monthly-volume",
+      "ruleStats": true,
       "intent": "OWNER_ACTIVITY",
       "message": "博主这个月跑量是多少？",
       "expects": [
@@ -43,6 +46,7 @@
     },
     {
       "id": "owner-marathon-pb",
+      "ruleStats": true,
       "intent": "OWNER_ACTIVITY",
       "message": "站主全马 PB 是多少？",
       "expects": [
@@ -51,6 +55,7 @@
     },
     {
       "id": "owner-half-pb",
+      "ruleStats": true,
       "intent": "OWNER_ACTIVITY",
       "message": "站主的半马最好成绩是多少？",
       "expects": [
@@ -59,6 +64,7 @@
     },
     {
       "id": "owner-locations",
+      "ruleStats": true,
       "intent": "OWNER_ACTIVITY",
       "message": "站主最近经常在哪些城市跑步？",
       "expects": [
@@ -67,6 +73,7 @@
     },
     {
       "id": "owner-thirty-day-volume",
+      "ruleStats": true,
       "intent": "OWNER_ACTIVITY",
       "message": "站主近 30 天跑量是多少？",
       "expects": [
@@ -75,6 +82,7 @@
     },
     {
       "id": "owner-weekly-count",
+      "ruleStats": true,
       "intent": "OWNER_ACTIVITY",
       "message": "站主上周跑了几次？",
       "expects": [
@@ -214,6 +222,7 @@
     },
     {
       "id": "owner-stats-with-advice",
+      "ruleStats": true,
       "intent": "OWNER_ACTIVITY",
       "message": "站主今年跑量多少？照这个量我该怎么备赛？",
       "expects": [

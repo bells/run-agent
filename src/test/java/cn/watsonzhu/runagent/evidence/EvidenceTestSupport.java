@@ -1,5 +1,6 @@
 package cn.watsonzhu.runagent.evidence;
 
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Set;
@@ -8,9 +9,12 @@ import cn.watsonzhu.runagent.config.RagProperties;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Weather;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.DailyForecast;
+import cn.watsonzhu.runagent.mcp.McpCatalog;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import cn.watsonzhu.runagent.rag.KnowledgeSearchService;
 import org.springframework.ai.document.Document;
+import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+import tools.jackson.databind.json.JsonMapper;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -23,11 +27,19 @@ public final class EvidenceTestSupport {
     public static RunningEvidenceService synthetic(KnowledgeSearchService knowledge, RagProperties properties,
                                                    SiteChatMetrics metrics, Set<String> cities) {
         var weather = mock(WeatherEvidenceService.class);
-        when(weather.read(any())).thenAnswer(invocation -> {
+        when(weather.read(any(AdviceContext.class), any())).thenAnswer(invocation -> {
             AdviceContext context = invocation.getArgument(0);
             // The real service cannot place a mangled city name either, so one fails the contract tier too.
             return cities.contains(context.city()) ? ready(context) : Weather.status(EvidenceStatus.NO_MATCH);
         });
+        return new RunningEvidenceService(knowledge, weather, properties, metrics);
+    }
+
+    public static RunningEvidenceService synthetic(KnowledgeSearchService knowledge, RagProperties properties,
+                                                   SiteChatMetrics metrics, McpCatalog catalog, Clock clock) {
+        var beans = new DefaultListableBeanFactory();
+        beans.registerSingleton("weather", catalog);
+        var weather = new WeatherEvidenceService(beans.getBeanProvider(McpCatalog.class), new JsonMapper(), clock);
         return new RunningEvidenceService(knowledge, weather, properties, metrics);
     }
 

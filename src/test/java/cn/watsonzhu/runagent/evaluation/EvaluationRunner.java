@@ -15,7 +15,7 @@ public final class EvaluationRunner {
         var thresholds = new java.util.HashMap<String, Double>();
         for (String name : List.of("toolSelectionAccuracy", "toolArgumentAccuracy", "workflowRouteAccuracy", "recallAtK", "mrr", "precisionAtK",
                 "multiAgentDelegationAccuracy", "multiAgentCapabilityIsolationAccuracy", "multiAgentCompletionAccuracy",
-                "siteChatRuleAccuracy", "siteChatContractAccuracy")) {
+                "siteChatRuleAccuracy", "siteChatContractAccuracy", "siteDialogueContractAccuracy")) {
             String configured = System.getProperty("evaluation.threshold." + name);
             if (configured != null) thresholds.put(name, EvaluationMetrics.threshold(configured));
         }
@@ -49,12 +49,13 @@ public final class EvaluationRunner {
             results.add(evaluateCalculation(fixture::runningCalculation));
             results.addAll(MultiAgentEvaluation.run(fixture));
             results.addAll(SiteChatEvaluation.offline(fixture));
+            results.addAll(SiteDialogueEvaluation.offline(fixture.dialogues()));
             var report = EvaluationReportWriter.report(version, "OFFLINE", fixture.identities(), Map.of(), results);
             EvaluationReportWriter.write(output, report, Path.of(".run-agent/evaluation/baseline.json"));
             var gates = new java.util.HashMap<String, Double>();
             for (String name : List.of("toolSelectionAccuracy", "toolArgumentAccuracy", "workflowRouteAccuracy", "recallAtK", "mrr",
                 "multiAgentDelegationAccuracy", "multiAgentCapabilityIsolationAccuracy", "multiAgentCompletionAccuracy",
-                "siteChatRuleAccuracy", "siteChatContractAccuracy")) gates.put(name, 1.0);
+                "siteChatRuleAccuracy", "siteChatContractAccuracy", "siteDialogueContractAccuracy")) gates.put(name, 1.0);
             gates.put("precisionAtK", 0.8);
             thresholds.forEach((key, value) -> {
                 if (!gates.containsKey(key)) throw new IllegalArgumentException("Unknown threshold");

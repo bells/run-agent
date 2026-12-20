@@ -1,14 +1,20 @@
 package cn.watsonzhu.runagent.evidence;
 
 import java.time.Instant;
+import java.time.LocalTime;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.Clock;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
+import cn.watsonzhu.runagent.config.RagProperties;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.WeatherFailure;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
+import cn.watsonzhu.runagent.rag.KnowledgeSearchService;
 import cn.watsonzhu.runagent.mcp.McpCatalog;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -23,6 +29,264 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.*;
 
 class WeatherEvidenceServiceTest {
+    private static final Instant NOW = Instant.parse("2026-12-19T05:21:00Z");
+    private static final ForecastRequest MORNING = new ForecastRequest("深圳", ForecastRequest.Kind.WINDOW,
+            ForecastRequest.Day.TOMORROW, null, null, ForecastRequest.Window.RACE_MORNING, null);
+
+    private static final class Tools {
+        final McpCatalog catalog = mock(McpCatalog.class);
+        final ToolCallback search = mock(ToolCallback.class);
+        final ToolCallback forecast = mock(ToolCallback.class);
+        final ToolCallback air = mock(ToolCallback.class);
+        final WeatherEvidenceService service;
+
+        @SuppressWarnings("unchecked")
+        Tools(Instant now, String name, String zone, String data) {
+            ObjectProvider<McpCatalog> beans = mock(ObjectProvider.class);
+            when(beans.getIfAvailable()).thenReturn(catalog);
+            when(catalog.findTool("weather", "openmeteo_search_locations")).thenReturn(Optional.of(search));
+            when(catalog.findTool("weather", "openmeteo_get_forecast")).thenReturn(Optional.of(forecast));
+            when(catalog.findTool("weather", "openmeteo_get_air_quality")).thenReturn(Optional.of(air));
+            when(search.call(any(), any())).thenReturn("""
+                    {"results":[{"name":"%s","latitude":22.5,"longitude":114,"timezone":"%s"}]}
+                    """.formatted(name, zone));
+            when(forecast.call(any(), any())).thenReturn(data);
+            when(air.call(any(), any())).thenReturn("{}");
+            service = new WeatherEvidenceService(beans, new JsonMapper(), Clock.fixed(now, ZoneOffset.UTC));
+        }
+    }
+
+    @Test
+    void legacyRaceCancellationStopsForecastAfterAnInterruptSwallowingSearch() throws Exception {
+        var tools = new Tools(NOW, "深圳", "Asia/Shanghai", "{}");
+        var entered = new CountDownLatch(1);
+        var returned = new CountDownLatch(1);
+        when(tools.search.call(any(), any())).thenAnswer(call -> {
+            entered.countDown();
+            try {
+                Thread.sleep(3000);
+            } catch (InterruptedException ignored) {
+                // Model a synchronous provider that clears the interrupt and returns a successful search.
+            }
+            returned.countDown();
+            return """
+                    {"results":[{"name":"深圳","latitude":22.5,"longitude":114,"timezone":"Asia/Shanghai"}]}
+                    """;
+        });
+        var evidence = new RunningEvidenceService(mock(KnowledgeSearchService.class), tools.service, mock(RagProperties.class));
+        try {
+            var job = Thread.startVirtualThread(() -> {
+                try {
+                    evidence.weather(AdviceContext.forRacePreparation("深圳", LocalDate.parse("2026-12-20")));
+                } catch (RuntimeException cancelled) {
+                    // block() propagates the caller's interruption.
+                }
+            });
+            assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+            job.interrupt();
+            job.join(2000);
+            assertThat(returned.await(2, TimeUnit.SECONDS)).isTrue();
+            verify(tools.forecast, after(250).never()).call(any(), any());
+            verifyNoInteractions(tools.air);
+        } finally {
+            evidence.close();
+        }
+    }
+
+    @Test
+    void cancellationAfterLookupPreventsASecondToolEvenIfTheCallbackIgnoresInterrupts() {
+        var tools = new Tools(NOW, "深圳", "Asia/Shanghai", "{}");
+        var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        when(tools.search.call(any(), any())).thenAnswer(call -> {
+            cancelled.set(true);
+            return """
+                    {"results":[{"name":"深圳","latitude":22.5,"longitude":114,"timezone":"Asia/Shanghai"}]}
+                    """;
+        });
+        assertThat(tools.service.read(MORNING, cancelled::get).card().failure()).isEqualTo(WeatherFailure.TIMEOUT);
+        verifyNoInteractions(tools.forecast, tools.air);
+    }
+
+    @Test
+    void pausedSkipsLegacyRaceAndPlannedWeatherTogether() {
+        var tools = new Tools(NOW, "深圳", "Asia/Shanghai", "{}");
+        var metrics = new SimpleMeterRegistry();
+        var evidence = new RunningEvidenceService(mock(KnowledgeSearchService.class), tools.service,
+                mock(RagProperties.class), new SiteChatMetrics(metrics), true);
+        try {
+            assertThat(evidence.weather(new AdviceContext("深圳", null)).status()).isEqualTo(EvidenceStatus.UNAVAILABLE);
+            var legacy = evidence.collect(null, AdviceContext.forRacePreparation("深圳", LocalDate.parse("2026-12-20")));
+            assertThat(legacy.evidence().weather().status()).isEqualTo(EvidenceStatus.UNAVAILABLE);
+            var planned = evidence.collectForecast(null, MORNING, false);
+            assertThat(planned.evidence().weather().status()).isEqualTo(EvidenceStatus.UNAVAILABLE);
+            assertThat(planned.forecastWindow().summary()).contains("暂不可用");
+            assertThat(metrics.get("runagent.chat.forecast.plan").tags("kind", "window", "outcome", "paused")
+                    .counter().count()).isEqualTo(1);
+            verifyNoInteractions(tools.search, tools.forecast, tools.air);
+        } finally {
+            evidence.close();
+        }
+    }
+
+    @Test
+    void plannedDayAndRangeRequestOnlyLocalDailyMeasurements() {
+        var tools = new Tools(NOW, "深圳", "Asia/Shanghai", """
+                {"daily":{"time":["2026-12-20"],"temperature_2m_min":[9],"precipitation_probability_max":[0]}}
+                """);
+        for (String question : List.of("明天", "本周末")) {
+            var request = ForecastRequest.forTurn("深圳", ForecastRequest.parse(question), null, false, null, false);
+            var window = tools.service.read(request);
+            assertThat(window.card().chatDays()).hasSize(question.equals("明天") ? 1 : 2);
+            assertThat(window.card().validAt()).isNull();
+            assertThat(window.summary()).contains("2026-12-20", "最低 9°C", "最高降水概率 0%");
+            if (question.equals("本周末")) assertThat(window.summary()).contains("2026-12-19 缺测");
+        }
+        verify(tools.forecast, times(2)).call(contains("daily_variables"), any());
+        verifyNoInteractions(tools.air);
+    }
+
+    @Test
+    void skipsPastHoursAndDoesNotRetryOnForecastFailure() {
+        var tools = new Tools(Instant.parse("2026-12-20T01:45:00Z"), "深圳", "Asia/Shanghai", """
+                {"hourly":{"time":["2026-12-20T07:00","2026-12-20T09:00"],"temperature_2m":[3,12]}}
+                """);
+        var today = new ForecastRequest("深圳", MORNING.kind(), ForecastRequest.Day.TODAY, null, null,
+                MORNING.window(), null);
+        var current = tools.service.read(today);
+        assertThat(current.card().validAt()).isEqualTo("2026-12-20T09:00");
+        assertThat(current.summary()).contains("09 时气温 12°C", "10 时缺测").doesNotContain("07", "08", "3°C");
+        when(tools.forecast.call(any(), any())).thenThrow(new IllegalStateException("synthetic fault"));
+        var failure = tools.service.read(today);
+        assertThat(failure.card().failure()).isEqualTo(WeatherFailure.FORECAST_FAILED);
+        assertThat(failure.summary()).contains("暂不可用").doesNotContain("synthetic", "请确认");
+        verify(tools.forecast, times(2)).call(any(), any());
+        verify(tools.air).call(any(), any());
+    }
+
+    @Test
+    void wholeDayOutranksTheStartTime() {
+        var timing = ForecastRequest.parse("明早7点开跑，帮看深圳全天的天气", "全天");
+        var request = ForecastRequest.forTurn("深圳", timing, null, true, null, false);
+        assertThat(request.kind()).isEqualTo(ForecastRequest.Kind.DAY);
+        assertThat(request.time()).isNull();
+        assertThat(request.window()).isNull();
+    }
+
+    @Test
+    void wholeWindowOutranksTheStartTimeAndSelectsTheRequestedHourWhenAvailable() {
+        var timing = ForecastRequest.parse("深圳明天7点开跑，想看整个上午的天气", "整个上午");
+        var morning = ForecastRequest.forTurn("深圳", timing, null, false, null, false);
+        assertThat(morning.kind()).isEqualTo(ForecastRequest.Kind.WINDOW);
+        assertThat(morning.window()).isEqualTo(ForecastRequest.Window.MORNING);
+        var tools = new Tools(NOW, "深圳", "Asia/Shanghai", """
+                {"hourly":{"time":["2026-12-20T07:00","2026-12-20T08:00","2026-12-20T09:00","2026-12-20T10:00"],
+                            "temperature_2m":[8,9,10,11]}}
+                """);
+        var race = ForecastRequest.forTurn("深圳", ForecastRequest.parse("深圳明天9点开跑，想看整个上午的天气"),
+                null, true, null, false);
+        when(tools.air.call(any(), any())).thenReturn("""
+                {"hourly":{"time":["2026-12-20T07:00","2026-12-20T09:00"],"european_aqi":[14,29]}}
+                """);
+        var result = tools.service.read(race);
+        assertThat(result.summary()).contains("07、08、09、10 时", "卡片显示其中的 09 时");
+        assertThat(result.card().validAt()).isEqualTo("2026-12-20T09:00");
+        assertThat(result.card().europeanAqi()).isEqualTo(29);
+        verify(tools.forecast).call(any(), any());
+        verify(tools.air).call(any(), any());
+        var sparse = new Tools(NOW, "深圳", "Asia/Shanghai", """
+                {"hourly":{"time":["2026-12-20T07:00","2026-12-20T09:00"],"temperature_2m":[8,null]}}
+                """).service.read(race);
+        assertThat(sparse.card().validAt()).isEqualTo("2026-12-20T07:00");
+        assertThat(sparse.summary()).contains("卡片显示其中的 07 时", "08、09、10 时缺测");
+    }
+
+    @Test
+    void samplesRaceMorningInOneCall() {
+        var tools = new Tools(NOW, "深圳市", "Asia/Shanghai", """
+                {"hourly":{"time":["2026-12-19T23:00Z","2026-12-20T08:00+08:00","2026-12-20T09:00",
+                    "2026-12-20T10:00","2026-12-20T13:00"],"temperature_2m":[8,9,10,11,31]}}
+                """);
+        var window = tools.service.read(MORNING);
+        assertThat(window.summary()).contains("深圳", "2026-12-20", "07、08、09、10 时", "8–11°C", "卡片显示其中的 07 时")
+                .doesNotContain("13 时", "31°C");
+        assertThat(window.card().validAt()).isEqualTo("2026-12-20T07:00");
+        assertThat(window.card().temperatureC()).isEqualTo(8);
+        assertThat(window.card().europeanAqi()).isNull();
+        verify(tools.search).call(any(), any());
+        verify(tools.forecast).call(argThat(payload -> payload.contains("hourly_variables")), any());
+        verify(tools.air).call(any(), any());
+    }
+
+    @Test
+    void distinguishesMissingPointsFromPartialFields() {
+        var tools = new Tools(NOW, "深圳", "Asia/Shanghai", """
+                {"hourly":{"time":["2026-12-20T07:00","2026-12-20T08:00","2026-12-20T09:00",
+                        "2026-12-20T10:00","2026-12-20T13:00"],"temperature_2m":[null,9,null,11,31],
+                        "wind_speed_10m":[null,null,14,null,20]}}
+                """);
+        var window = tools.service.read(MORNING);
+        assertThat(window.summary()).contains("07 时缺测", "08、10 时", "9–11°C", "09 时", "14 km/h")
+                .doesNotContain("13 时", "31°C", "0°C");
+        assertThat(window.card().validAt()).isEqualTo("2026-12-20T08:00");
+        assertThat(window.card().windKph()).isNull();
+        when(tools.forecast.call(any(), any())).thenReturn("""
+                {"hourly":[{"time":"2026-12-20T13:00","temperature_2m":31}]}
+                """);
+        var missing = tools.service.read(MORNING);
+        assertThat(missing.card().failure()).isEqualTo(WeatherFailure.HOUR_MISSING);
+        assertThat(missing.card().validAt()).isNull();
+        assertThat(missing.summary()).contains("缺测").doesNotContain("31°C");
+    }
+
+    @Test
+    void rejectsTheOnlyWrongLocationAndOutOfRangeDates() {
+        var wrong = new Tools(NOW, "深圳村", "Asia/Shanghai", "{}");
+        assertThat(wrong.service.read(MORNING).card().failure()).isEqualTo(WeatherFailure.LOCATION_NO_MATCH);
+        verifyNoInteractions(wrong.forecast, wrong.air);
+        var tools = new Tools(NOW, "深圳", "Asia/Shanghai", "{}");
+        for (var date : List.of("2026-12-19", "2026-12-26")) {
+            var request = new ForecastRequest("深圳", MORNING.kind(), ForecastRequest.Day.ABSOLUTE,
+                    LocalDate.parse(date), null, MORNING.window(), null);
+            assertThat(tools.service.read(request).card().failure()).isEqualTo(WeatherFailure.OUTSIDE_WINDOW);
+        }
+        verifyNoInteractions(tools.forecast, tools.air);
+    }
+
+    @Test
+    void localDateAndMinuteReferenceFollowPlaceClock() {
+        var tools = new Tools(NOW, "洛杉矶", "America/Los_Angeles", """
+                {"hourly":[{"time":"2026-12-19T15:00Z","temperature_2m":8}]}
+                """);
+        var request = new ForecastRequest("洛杉矶", ForecastRequest.Kind.HOUR, ForecastRequest.Day.TOMORROW,
+                null, LocalTime.of(7, 45), null, null);
+        var window = tools.service.read(request);
+        assertThat(window.card().validAt()).isEqualTo("2026-12-19T07:00");
+        assertThat(window.summary()).contains("07:45", "整点预报", "8°C");
+    }
+
+    @Test
+    void avoidsMergingRepeatedHoursOrInterpretingTheSpringGapAsThree() {
+        var request = new ForecastRequest("纽约", ForecastRequest.Kind.HOUR, ForecastRequest.Day.TODAY,
+                null, LocalTime.of(1, 0), null, null);
+        var tools = new Tools(Instant.parse("2026-11-01T04:00:00Z"), "纽约", "America/New_York", """
+                {"hourly":{"time":["2026-11-01T01:00-04:00","2026-11-01T01:00-05:00"],"temperature_2m":[8,12]}}
+                """);
+        var window = tools.service.read(request);
+        assertThat(window.summary()).contains("-04:00", "-05:00", "8°C", "12°C").doesNotContain("8–12");
+        assertThat(window.card().temperatureC()).isEqualTo(8);
+        when(tools.forecast.call(any(), any())).thenReturn("""
+                {"hourly":{"time":["2026-11-01T01:00","2026-11-01T01:00"],"temperature_2m":[8,12]}}
+                """);
+        var ambiguous = tools.service.read(request);
+        assertThat(ambiguous.card().failure()).isEqualTo(WeatherFailure.HOUR_MISSING);
+        assertThat(ambiguous.summary()).contains("不确定");
+        var spring = new Tools(Instant.parse("2026-03-08T05:00:00Z"), "纽约", "America/New_York", """
+                {"hourly":[{"time":"2026-03-08T03:00","temperature_2m":14}]}
+                """);
+        assertThat(spring.service.read(new ForecastRequest("纽约", request.kind(), request.day(),
+                null, LocalTime.of(2, 0), null, null)).card().failure()).isEqualTo(WeatherFailure.HOUR_MISSING);
+    }
+
     @Test
     void weekendUsesOnlyRequestedLocalDaysAndSurvivesHistorySerialization() {
         for (String text : List.of("明后天周末深圳天气怎么样", "深圳本周末天气怎么样", "周六周日深圳天气怎么样",

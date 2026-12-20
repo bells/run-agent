@@ -27,6 +27,8 @@ import cn.watsonzhu.runagent.controller.PrivateChatController;
 import cn.watsonzhu.runagent.conversation.ChatHistory;
 import cn.watsonzhu.runagent.evidence.EvidenceTestSupport;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
+import cn.watsonzhu.runagent.evidence.SiteResearch;
+import cn.watsonzhu.runagent.mcp.McpCatalog;
 import cn.watsonzhu.runagent.mcp.McpRunningStatistics;
 import cn.watsonzhu.runagent.mcp.McpRunningStatistics.Snapshot;
 import cn.watsonzhu.runagent.model.running.DistanceType;
@@ -100,8 +102,9 @@ public final class SiteChatEvaluation {
             Pattern.compile("备赛|训练计划|减量|赛前|全马|半马|破\\s*2(?!\\d)|破\\s*25"), Pattern.compile("轻松|有氧"),
             Pattern.compile("阈值|间歇|节奏跑"), Pattern.compile("长距离|拉练|长跑"), Pattern.compile("恢复|拉伸|热身"),
             Pattern.compile("补给|碳水|补水"), Pattern.compile("跑鞋|碳板|装备|鞋"),
-            Pattern.compile("疼|痛|受伤|伤病|扭伤|拉伤|崴脚|髂胫束|筋膜炎|黑指甲"));
-    private static final List<String> CHAPTERS = List.of(
+            Pattern.compile("疼|痛|受伤|伤病|扭伤|拉伤|崴脚|髂胫束|筋膜炎|黑指甲"),
+            Pattern.compile("途中|能量胶|运动饮料"));
+    static final List<String> CHAPTERS = List.of(
             "备赛先确定比赛日期，再把训练计划分成积累、专项和减量三个阶段；半马和全马每周的课次不同。",
             "轻松跑占用有氧训练的大部分时间，强度以能说完整句子为准。",
             "阈值跑和间歇跑每周安排一次，节奏跑用来稳固乳酸门槛。",
@@ -109,7 +112,8 @@ public final class SiteChatEvaluation {
             "跑前做动态热身，跑后做静态拉伸，高强度课后安排一天恢复。",
             "课后三十分钟内完成补给，碳水与蛋白质按比例搭配，并注意补水。",
             "按足型和用途选择跑鞋，碳板鞋留给比赛和专项课，其他装备以实用为先。",
-            "疼痛加重或受伤后应停跑，扭伤和拉伤先冷敷再就医，髂胫束与足底筋膜炎需要重新评估课表。");
+            "疼痛加重或受伤后应停跑，扭伤和拉伤先冷敷再就医，髂胫束与足底筋膜炎需要重新评估课表。",
+            "比赛途中补给应使用训练中练习过的能量胶，按耐受分次补充碳水，把运动饮料也计入总量。");
     private static final Pattern UNAVAILABLE_ANSWER = Pattern.compile("不可用|无法|未能|没有.{0,6}(?:取得|获取|查到|预报)");
     private static final Pattern FORCED = Pattern.compile(
             "周跑量|月跑量|每周.{0,4}跑量|近期成绩|最近成绩|10\\s*K|10\\s*公里.{0,6}(?:成绩|时间)|半马.{0,6}(?:成绩|时间)|全马.{0,6}(?:成绩|时间)");
@@ -521,32 +525,49 @@ public final class SiteChatEvaluation {
     /** The real controller and services over synthetic books, statistics and weather, with a scripted model. */
     static final class Stage implements AutoCloseable {
         private final PromptCatalog prompts;
-        private final SiteChatMetrics metrics = new SiteChatMetrics(new SimpleMeterRegistry());
+        final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        final SiteChatMetrics metrics;
         private final McpRunningStatistics statistics = mock(McpRunningStatistics.class);
         private final RunningEvidenceService evidence;
 
+        // Building a new vector store also allocates a tokenizer. Share only immutable synthetic documents.
+        private static final SimpleVectorStore BOOKS = syntheticBooks();
+        private final java.util.concurrent.atomic.AtomicInteger bookCalls = new java.util.concurrent.atomic.AtomicInteger();
+
         Stage(EvaluationFixtures fixture) {
-            prompts = fixture.prompts;
+            this(fixture.prompts, null);
+        }
+
+        Stage(PromptCatalog prompts, McpCatalog weather) {
+            this.prompts = prompts;
+            var recorder = new SiteChatMetrics(registry);
+            metrics = weather == null ? recorder : org.mockito.Mockito.spy(recorder);
             var properties = new RagProperties(true, "", "unused-synthetic-index.json", false, 800, 350, 10, 5000, 3, 0.5,
                     Duration.ofSeconds(5), RagProperties.ChunkMode.FLAT, false, true);
-            var store = SimpleVectorStore.builder(new TopicEmbedding()).build();
-            var books = new ArrayList<Document>();
-            for (int i = 0; i < CHAPTERS.size(); i++) {
-                books.add(EvidenceTestSupport.book("synthetic-" + i, "第 " + (i + 1) + " 节", CHAPTERS.get(i)));
-            }
-            store.add(books);
             var index = mock(KnowledgeIndexService.class);
-            when(index.store()).thenReturn(store);
+            when(index.store()).thenAnswer(invocation -> {
+                bookCalls.incrementAndGet();
+                return BOOKS;
+            });
             when(index.isAvailable()).thenReturn(true);
             var beans = new DefaultListableBeanFactory();
             beans.registerSingleton("syntheticIndex", index);
-            evidence = EvidenceTestSupport.synthetic(new KnowledgeSearchService(properties,
-                    beans.getBeanProvider(KnowledgeIndexService.class), ObservationTestSupport.noop()), properties, metrics, CITIES);
+            var knowledge = new KnowledgeSearchService(properties, beans.getBeanProvider(KnowledgeIndexService.class),
+                    ObservationTestSupport.noop());
+            evidence = weather == null ? EvidenceTestSupport.synthetic(knowledge, properties, metrics, CITIES)
+                    : EvidenceTestSupport.synthetic(knowledge, properties, metrics, weather, SiteDialogueEvaluation.CLOCK);
             when(statistics.publicSummary(any(), any())).thenAnswer(invocation -> {
                 LocalDate start = invocation.getArgument(0);
                 LocalDate end = invocation.getArgument(1);
                 return new Snapshot<>(new RunningSummary(start, end, 8, 51.14, 19_135), end);
             });
+            if (weather != null) {
+                when(statistics.summary(any(), any())).thenAnswer(invocation -> {
+                    LocalDate start = invocation.getArgument(0);
+                    LocalDate end = invocation.getArgument(1);
+                    return new Snapshot<>(new RunningSummary(start, end, 9, 60, 21_600), end);
+                });
+            }
             when(statistics.publicPersonalBest(any())).thenAnswer(invocation -> {
                 DistanceType type = invocation.getArgument(0);
                 LocalDate day = LocalDate.of(2026, 11, 20);
@@ -556,19 +577,48 @@ public final class SiteChatEvaluation {
         }
 
         Outcome chat(SiteChatCase item) {
-            var model = new ScriptedSiteChatModel(decision(item));
+            return chat(item.body(), item.expects().contains(STREAMED), new ScriptedSiteChatModel(decision(item)));
+        }
+
+        private static SimpleVectorStore syntheticBooks() {
+            var store = SimpleVectorStore.builder(new TopicEmbedding()).build();
+            var books = new ArrayList<Document>();
+            for (int i = 0; i < CHAPTERS.size(); i++) {
+                books.add(EvidenceTestSupport.book("synthetic-" + i, "第 " + (i + 1) + " 节", CHAPTERS.get(i)));
+            }
+            store.add(books);
+            return store;
+        }
+
+        int bookCalls() { return bookCalls.get(); }
+
+        int runningCalls() {
+            return org.mockito.Mockito.mockingDetails(statistics).getInvocations().size();
+        }
+
+        int summaryCalls(boolean owner) {
+            String method = owner ? "summary" : "publicSummary";
+            return (int) org.mockito.Mockito.mockingDetails(statistics).getInvocations().stream()
+                    .filter(call -> method.equals(call.getMethod().getName())).count();
+        }
+
+        PrivateChatController controller(ChatModel model, SiteChatRoute.Mode mode, boolean disableThinking,
+                                         Optional<SiteResearch> research) {
             var service = new RunAgentService(ChatClient.builder(model, ObservationRegistry.NOOP, null, null), prompts,
                     () -> new ToolCallback[0], MessageWindowChatMemory.builder().maxMessages(20).build(), ObservationTestSupport.noop(),
                     Optional.empty());
-            var router = new SiteChatIntentRouter(model, ObservationRegistry.NOOP, prompts, metrics, true, false);
+            var router = new SiteChatIntentRouter(model, ObservationRegistry.NOOP, prompts, metrics, true, disableThinking, mode);
             // A fresh controller per case: its four-second start interval would otherwise space out the whole set.
-            var controller = new PrivateChatController(service, TOKEN, evidence, true, 1_000, Optional.empty(),
-                    new SiteTrainingChat(statistics, true), metrics, router);
+            return new PrivateChatController(service, TOKEN, evidence, true, 1_000, Optional.empty(),
+                    new SiteTrainingChat(statistics, true), metrics, router, research);
+        }
+
+        Outcome chat(String body, boolean stream, ChatModel model) {
+            var controller = controller(model, SiteChatRoute.Mode.OFF, false, Optional.empty());
             var client = WebTestClient.bindToController(controller).build();
-            boolean stream = item.expects().contains(STREAMED);
             long started = System.nanoTime();
             var request = client.post().uri("/api/v1/chat").contentType(MediaType.APPLICATION_JSON)
-                    .accept(stream ? MediaType.TEXT_EVENT_STREAM : MediaType.APPLICATION_JSON).bodyValue(item.body()).exchange();
+                    .accept(stream ? MediaType.TEXT_EVENT_STREAM : MediaType.APPLICATION_JSON).bodyValue(body).exchange();
             if (!stream) {
                 var result = request.expectBody(String.class).returnResult();
                 return json(result.getStatus().value(), result.getResponseBody(), started);
@@ -594,10 +644,14 @@ public final class SiteChatEvaluation {
     }
 
     /** Answers the routing question with the case's decision and the visitor question with a cited or plain script. */
-    private static final class ScriptedSiteChatModel implements ChatModel {
+    static class ScriptedSiteChatModel implements ChatModel {
         private final JsonNode decision;
 
-        private ScriptedSiteChatModel(JsonNode decision) { this.decision = decision; }
+        private volatile Intent intent;
+
+        Intent intent() { return intent; }
+
+        ScriptedSiteChatModel(JsonNode decision) { this.decision = decision; }
 
         @Override public ToolCallingChatOptions getOptions() { return ToolCallingChatOptions.builder().build(); }
 
@@ -610,9 +664,12 @@ public final class SiteChatEvaluation {
                     .map(ScriptedSiteChatModel::response);
         }
 
-        private String answer(Prompt prompt) {
+        String answer(Prompt prompt) {
             String system = prompt.getSystemMessage().getText();
             if (system.contains("Classify the current question")) return decision.toString();
+            for (Intent candidate : Intent.values()) {
+                if (system.contains("Initial intent: " + SiteChatRoute.promptKey(candidate))) intent = candidate;
+            }
             boolean cited = system.contains("sourceRefs")
                     && prompt.getInstructions().stream().anyMatch(message -> message.getText().contains("[E1]"));
             return cited ? CITED_FIRST + CITED_SECOND : PLAIN;
@@ -623,11 +680,12 @@ public final class SiteChatEvaluation {
         }
     }
 
-    /** One dimension per topic. A query without any known term is the zero vector and reaches no chapter. */
+    /** One dimension per topic. Unknown queries are orthogonal to all books and never cause a zero-vector failure. */
     private static final class TopicEmbedding implements EmbeddingModel {
+
         @Override public float[] embed(Document document) { return vector(document.getText()); }
 
-        @Override public int dimensions() { return TOPICS.size(); }
+        @Override public int dimensions() { return TOPICS.size() + 1; }
 
         @Override public EmbeddingResponse call(EmbeddingRequest request) {
             var results = new ArrayList<Embedding>();
@@ -637,8 +695,14 @@ public final class SiteChatEvaluation {
 
         private static float[] vector(String text) {
             String normalized = Normalizer.normalize(text, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
-            float[] vector = new float[TOPICS.size()];
-            for (int i = 0; i < vector.length; i++) vector[i] = TOPICS.get(i).matcher(normalized).find() ? 1f : 0f;
+            float[] vector = new float[TOPICS.size() + 1];
+            vector[TOPICS.size()] = 1f;
+            for (int i = 0; i < TOPICS.size(); i++) {
+                if (TOPICS.get(i).matcher(normalized).find()) {
+                    vector[i] = 1f;
+                    vector[TOPICS.size()] = 0f;
+                }
+            }
             return vector;
         }
     }

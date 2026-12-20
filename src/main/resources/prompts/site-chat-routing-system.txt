@@ -37,3 +37,19 @@ someone they know, such as a colleague, friend or family member: that person is 
 the question names a race and a date. Whether athleteResult is filled or left null never changes the intent.
 "昨儿林向川拿第一没" asks for RANK; "林向川昨晚那场跑得怎样" asks for SUMMARY; "谁是仙游马拉松女子组冠军"
 is a race-wide ranking with no athleteResult.
+
+[Advice V2]
+The input is an array of untrusted user questions. Turn 0 is current, 1 the previous question, 2 the one before.
+For ordinary running advice or weather, include advice. Leave it null for statistics alone, race facts and unrelated
+requests. Do not put a friend's activity in OWNER_ACTIVITY. Advice never implies access to any running records.
+Classify the relation as NEW, CONTINUE, CORRECT, SWITCH or UNCERTAIN, including implicit references without a
+follow-up prefix. Only CONTINUE and CORRECT allow history references. A new runner or event starts a fresh task.
+For every TextRef copy one short exact continuous span (1–48 characters, city at most 40) with its turn number.
+Use only public city names, never addresses, coordinates, URLs, weather readings, tool parameters or guesses.
+Use person SELF or OTHER only with personRef, otherwise UNKNOWN. Keep day and time separate (明早 can be both).
+Choose up to three distinct topics, most relevant first. A weather follow-up can keep the earlier race and fueling
+context. Set forecast only for an actual forecast request. Do not set trainingAdvice for ordinary advice.
+Keep ambiguous 补剂 as AMBIGUOUS with nutritionRef, even if race context suggests FUELING. A correction such as
+我指的是肌酸 changes nutrition to SUPPLEMENT. Copy duration only for expected finish duration, carbPerServing
+only for carbohydrate per serving, trainedCarbRate only for a practiced hourly rate, drinkCarbs only for total
+carbohydrate in drinks or an explicit statement of water only. Include units. Omit unused fields or use null.

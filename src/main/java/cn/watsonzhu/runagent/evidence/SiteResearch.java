@@ -12,7 +12,10 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
+import cn.watsonzhu.runagent.service.SiteChatRoute;
 import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
+import cn.watsonzhu.runagent.service.SiteChatRoute.Mode;
+import cn.watsonzhu.runagent.service.AdvicePlan;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
 import io.micrometer.observation.ObservationRegistry;
 import org.springframework.ai.chat.model.ChatModel;
@@ -79,11 +82,26 @@ public final class SiteResearch {
     }
 
     public Optional<Plan> plan(Intent intent, String question) {
+        return plan(intent, question, Mode.OFF);
+    }
+
+    public Optional<Plan> plan(Intent intent, String question, Mode mode) {
         if (intent != Intent.PERSONAL_TRAINING_DECISION && intent != Intent.GEAR_AND_METRICS
                 && intent != Intent.INJURY_AND_SCIENCE) return Optional.empty();
-        var domains = intent == Intent.INJURY_AND_SCIENCE ? HEALTH : List.<String>of();
+        boolean health = intent == Intent.INJURY_AND_SCIENCE || mode == Mode.FULL
+                && (SiteChatRoute.detect(question).intent() == Intent.INJURY_AND_SCIENCE || TopicEvidence.healthSubject(question));
+        var domains = health ? HEALTH : List.<String>of();
         return TOPICS.stream().filter(topic -> topic.matches.matcher(question).find()).findFirst()
                 .map(topic -> new Plan(topic.terms, topic.matches, topic.relevant, domains));
+    }
+
+    public Optional<Plan> plan(AdvicePlan advice, TopicEvidence evidence) {
+        return TopicEvidence.knowledgeTopics(advice).stream()
+                .filter(topic -> evidence.coverage().containsKey(topic)
+                        && evidence.coverage().get(topic).status() != TopicEvidence.Status.SUPPORTED)
+                .findFirst().map(topic -> TopicEvidence.policy(topic, advice))
+                .map(policy -> new Plan(policy.publicTerms(), policy.relevant(), policy.relevant(),
+                        advice.healthIntent() || policy.health() ? HEALTH : List.of(), advice.supplement()));
     }
 
     private synchronized boolean admit(boolean owner) {
@@ -117,7 +135,7 @@ public final class SiteResearch {
             }).filter(java.util.Objects::nonNull).distinct().limit(3).toList();
             if (owner && !pages.isEmpty()) {
                 if (Thread.currentThread().isInterrupted()) return Report.unavailable();
-                return reviewer.review(plan.terms, pages);
+                return reviewer.review(plan.terms, pages, plan.supplement);
             }
             return new Report(pages.isEmpty() ? EvidenceStatus.NO_MATCH : EvidenceStatus.READY, pages);
         } catch (RuntimeException unavailable) {
@@ -130,7 +148,11 @@ public final class SiteResearch {
             this(Pattern.compile(matches, Pattern.CASE_INSENSITIVE), terms, Pattern.compile(relevant, Pattern.CASE_INSENSITIVE));
         }
     }
-    public record Plan(String terms, Pattern local, Pattern relevant, List<String> domains) {
+    public record Plan(String terms, Pattern local, Pattern relevant, List<String> domains, AdvicePlan.Supplement supplement) {
+        public Plan(String terms, Pattern local, Pattern relevant, List<String> domains) {
+            this(terms, local, relevant, domains, null);
+        }
+
         public boolean coveredBy(String text) { return local.matcher(text).find() || relevant.matcher(text).find(); }
     }
     public record Page(URI url, String text) {}

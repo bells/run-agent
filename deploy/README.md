@@ -70,6 +70,19 @@ sudo journalctl -u run-agent-logs.service
 
 ## 站点聊天意图路由
 
+在包含[多轮专项](../docs/site-assistant.md#多轮咨询)的版本上，通过 `private-chat.env` 切档。变更需重建 RunAgent 容器，不涉及 SQLite、书籍索引或前端协议迁移。先在非生产环境完成以下检查。
+
+| 配置 | 作用与验收 |
+| --- | --- |
+| `RUN_AGENT_SITE_CHAT_UNDERSTANDING_MODE=OFF` | 默认档。沿用原链路，已知某些追问会误提取城市。核对旧统计、赛果和会话回放 |
+| `RUN_AGENT_SITE_CHAT_UNDERSTANDING_MODE=WEATHER` | 模型一次理解当前问题和有限用户历史。核对同组两轮对话的地点、当地日期、整点范围、天气卡片及两种身份的统计调用 |
+| `RUN_AGENT_SITE_CHAT_UNDERSTANDING_MODE=FULL` | 再启用按主题找书、补查和回答校验。检查补给与补充剂纠正、来源及用量。比较相同条件下的首段、总耗时及模型调用数 |
+| `RUN_AGENT_SITE_CHAT_FORECAST_PAUSED=true` | 默认 false。独立暂停所有站点天气调用，保留服务不可用说明。仅含该开关的版本生效 |
+
+按[评测手册](../docs/evaluation.md)验收后再决定是否发布。每次切档后核对健康、MCP 工具发现、书籍就绪、同源问答和[分类与天气指标](../docs/observability.md#站点多轮咨询排查)。发现错误用量时从 FULL 退到已验收的 WEATHER。发现错城或错日时先暂停预报，核对版本和地点解析再回退。重建后复测合成问题，次日复核错误与延迟。切回 OFF 会恢复旧地点解析行为。
+
+以下为默认档的分类与历史验证记录。WEATHER、FULL 均停用旧的并行预取，总开关关闭时也不另调独立赛果识别模型。
+
 `RUN_AGENT_SITE_CHAT_INTENT_MODEL_ENABLED` 默认是 `true`，设为 `false` 可恢复纯规则的站点首层路由。分类最多等 3 秒，超时或返回无效结构时继续使用规则结果。`runagent.chat.stage.duration` 和 `runagent.chat.degraded` 的 `site_intent_model` 阶段记录分类的耗时和降级次数。
 
 使用支持 DeepSeek `thinking` 参数的网关时，可将 `RUN_AGENT_SITE_CHAT_INTENT_MODEL_DISABLE_THINKING` 设为 `true`。它只影响站点结构化分类，默认是 `false`。

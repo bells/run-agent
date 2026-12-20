@@ -9,6 +9,7 @@ import cn.watsonzhu.runagent.conversation.ChatHistory;
 /** Host routing decisions for the versioned website chat. */
 public record SiteChatRoute(Intent intent, boolean forecast, boolean books, boolean visitorHistory,
                             boolean siteFeatures, boolean urgentInjury) {
+    public enum Mode { OFF, WEATHER, FULL }
     public enum Intent {
         OWNER_ACTIVITY, PERSONAL_TRAINING_DECISION, RACE_AND_ATHLETE_INFO, GEAR_AND_METRICS, INJURY_AND_SCIENCE,
         OUT_OF_SCOPE, UNDETERMINED
@@ -125,6 +126,14 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
         boolean weather = forecast || resolved == Intent.PERSONAL_TRAINING_DECISION && needsForecast;
         return new SiteChatRoute(resolved, weather, !weather || ADVICE.matcher(message).find(),
                 visitorHistory, siteFeatures, urgentInjury);
+    }
+
+    public boolean needsClassification(Mode mode, boolean ruleOwner, boolean hasStats, boolean asksAdvice) {
+        if (urgentInjury || siteFeatures || intent == Intent.OUT_OF_SCOPE || visitorHistory && (!ruleOwner || hasStats)) {
+            return false;
+        }
+        if (ruleOwner) return !hasStats || asksAdvice;
+        return mode != Mode.OFF || intent == Intent.UNDETERMINED || intent == Intent.RACE_AND_ATHLETE_INFO;
     }
 
     public boolean needsAthleteResultResolution() {

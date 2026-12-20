@@ -3,6 +3,7 @@ package cn.watsonzhu.runagent.agent;
 import java.io.IOException;
 import java.io.Reader;
 import java.time.Duration;
+import cn.watsonzhu.runagent.evidence.AdviceAnswer;
 import cn.watsonzhu.runagent.service.SiteChatRoute;
 import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
 import cn.watsonzhu.runagent.observability.RunAgentObservation;
@@ -138,6 +139,19 @@ public class RunAgentService {
     /** forecast tells the prompt that the question is about conditions, which adds the rules for using a forecast. */
     public String privateChat(String message, String evidence, List<ChatHistory.Entry> history, Intent intent, boolean forecast) {
         return privateChatContent(message, evidence, history, intent, "", ANSWER_MAX_TOKENS, false, forecast);
+    }
+
+    public String siteAdvice(String message, String evidence, List<ChatHistory.Entry> history, Intent intent,
+                             AdviceAnswer policy) {
+        return privateChatContent(message, evidence, policy.history(history), intent, prompts.siteAdvicePrompt(policy),
+                ANSWER_MAX_TOKENS, false, policy.forecast());
+    }
+
+    public CitedGeneration citedSiteAdvice(String message, String evidence, List<ChatHistory.Entry> history, Intent intent,
+                                            AdviceAnswer policy) {
+        return CitedAnswerParser.parse(privateChatContent(message, evidence, policy.history(history), intent,
+                prompts.siteAdvicePrompt(policy) + "\n" + prompts.runningBookCitationsPrompt() + "\n" + CitedAnswerParser.format(),
+                CITED_MAX_TOKENS, true, policy.forecast()));
     }
 
     public CitedGeneration privateChatWithBookCitations(String message, String evidence, List<ChatHistory.Entry> history) {

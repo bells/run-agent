@@ -3,11 +3,13 @@ package cn.watsonzhu.runagent.service;
 import java.text.Normalizer;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -15,14 +17,17 @@ import cn.watsonzhu.runagent.conversation.ChatHistory;
 import cn.watsonzhu.runagent.model.running.DistanceType;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics.Stage;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics.UnderstandingOutcome;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
 import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
+import cn.watsonzhu.runagent.service.SiteChatRoute.Mode;
 import io.micrometer.observation.ObservationRegistry;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.ChatClientAttributes;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.converter.BeanOutputConverter;
 import org.springframework.ai.openai.OpenAiChatOptions;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
@@ -30,6 +35,8 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.MapperFeature;
+import tools.jackson.databind.cfg.EnumFeature;
 import tools.jackson.databind.json.JsonMapper;
 
 @Component
@@ -66,24 +73,40 @@ public class SiteChatIntentRouter {
     private static final Pattern TEMPORAL_TEXT = Pattern.compile("年|月|周|星期|天|日|近期|最近|过去|这段时间|这阵子|[0-9]{4}-");
     private static final Pattern DATE = Pattern.compile(
             "(?<![0-9])([0-9]{4})(?:-([0-9]{1,2})-([0-9]{1,2})|\\s*年\\s*([0-9]{1,2})\\s*月\\s*([0-9]{1,2})\\s*日)(?![0-9])");
-    private static final BeanOutputConverter<Decision> FORMAT = new BeanOutputConverter<>(Decision.class,
-            JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-                    .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
-                    .build());
+    private static final JsonMapper JSON = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .build();
+    private static final BeanOutputConverter<LegacyDecision> LEGACY = new BeanOutputConverter<>(LegacyDecision.class, JSON);
+    private static final BeanOutputConverter<Decision> FORMAT = new BeanOutputConverter<>(Decision.class, JSON.rebuild()
+            .enable(EnumFeature.FAIL_ON_NUMBERS_FOR_ENUMS)
+            .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+            .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS).build());
 
+    private final Mode mode;
     private final ChatClient client;
-    private final PromptCatalog prompts;
+    private final String systemPrompt;
     private final SiteChatMetrics metrics;
     private final boolean enabled;
     private final boolean disableThinking;
     private final Semaphore permits = new Semaphore(2);
 
     public SiteChatIntentRouter(ChatModel model, ObservationRegistry observations, PromptCatalog prompts,
+                                SiteChatMetrics metrics, boolean enabled, boolean disableThinking) {
+        this(model, observations, prompts, metrics, enabled, disableThinking, Mode.OFF);
+    }
+
+    @Autowired
+    public SiteChatIntentRouter(ChatModel model, ObservationRegistry observations, PromptCatalog prompts,
                                 SiteChatMetrics metrics,
                                 @Value("${run-agent.private-chat.intent-model-enabled:true}") boolean enabled,
-                                @Value("${run-agent.private-chat.intent-model-disable-thinking:false}") boolean disableThinking) {
+                                @Value("${run-agent.private-chat.intent-model-disable-thinking:false}") boolean disableThinking,
+                                @Value("${run-agent.private-chat.understanding-mode:OFF}") Mode mode) {
+        this.mode = mode;
         this.client = ChatClient.builder(model, observations, null, null).build();
-        this.prompts = prompts;
+        String prompt = prompts.siteChatRoutingPrompt();
+        int extension = prompt.indexOf("\n[Advice V2]");
+        if (mode == Mode.OFF && extension >= 0) prompt = prompt.substring(0, extension);
+        this.systemPrompt = prompt + "\n" + (mode == Mode.OFF ? LEGACY.getFormat() : FORMAT.getFormat());
         this.metrics = metrics;
         this.enabled = enabled;
         this.disableThinking = disableThinking;
@@ -91,39 +114,76 @@ public class SiteChatIntentRouter {
 
     public boolean enabled() { return enabled; }
 
+    public Mode mode() { return mode; }
+
     public Optional<Decision> resolve(String message, List<ChatHistory.Entry> history) {
         if (!enabled) return Optional.empty();
-        var previous = isFollowUp(message) ? history.stream().filter(entry -> "user".equals(entry.role()))
-                .map(ChatHistory.Entry::content).toList() : List.<String>of();
-        previous = previous.subList(Math.max(0, previous.size() - 2), previous.size());
-        String context = String.join("\n", previous);
-        try {
-            Decision decision = aligned(normalized(metrics.stage(Stage.SITE_INTENT_MODEL,
-                    () -> Mono.fromCallable(() -> classify(message, context)).subscribeOn(Schedulers.boundedElastic()).block(TIMEOUT))));
-            if (decision != null && valid(decision, message, previous)) {
-                return Optional.of(keepLocationPublic(decision, message, previous));
+        List<String> previous;
+        String input;
+        if (mode == Mode.OFF) {
+            previous = isFollowUp(message) ? history.stream().filter(entry -> "user".equals(entry.role()))
+                    .map(ChatHistory.Entry::content).toList() : List.of();
+            previous = previous.subList(Math.max(0, previous.size() - 2), previous.size());
+            input = "Previous user questions:\n" + String.join("\n", previous) + "\n\nCurrent question:\n" + message;
+        } else {
+            var questions = AdviceCandidate.safeQuestions(message, history);
+            if (questions.getFirst().isBlank()) return failed(UnderstandingOutcome.REDACTED);
+            previous = questions.subList(1, questions.size()).reversed();
+            var turns = new ArrayList<Question>();
+            for (int i = questions.size() - 1; i >= 0; i--) {
+                if (!questions.get(i).isBlank()) turns.add(new Question(i, questions.get(i)));
             }
-        } catch (RuntimeException failure) {
-            // Keep the rule-based route when the provider or its structured output is unavailable.
+            input = JSON.writeValueAsString(turns);
         }
-        metrics.degraded(Stage.SITE_INTENT_MODEL);
+        Attempt attempt;
+        try {
+            attempt = metrics.stage(Stage.SITE_INTENT_MODEL,
+                    () -> Mono.fromCallable(() -> classify(input)).subscribeOn(Schedulers.boundedElastic()).block(TIMEOUT));
+        } catch (RuntimeException failure) {
+            return failed(failure.getCause() instanceof TimeoutException
+                    ? UnderstandingOutcome.TIMEOUT : UnderstandingOutcome.PROVIDER_ERROR);
+        }
+        if (attempt.failure() != null) return failed(attempt.failure());
+        Decision decision = aligned(normalized(attempt.decision()));
+        try {
+            if (decision != null && valid(decision, message, previous)) {
+                Decision accepted = keepLocationPublic(decision, message, previous);
+                metrics.understanding(UnderstandingOutcome.ACCEPTED);
+                return Optional.of(accepted);
+            }
+        } catch (java.time.DateTimeException | IllegalArgumentException invalidPeriod) {
+            // A well-formed string may still be an impossible date or a number outside the supported range.
+        }
+        return failed(UnderstandingOutcome.SEMANTIC_REJECTED);
+    }
+
+    private Optional<Decision> failed(UnderstandingOutcome outcome) {
+        metrics.understanding(outcome);
         return Optional.empty();
     }
 
-    private Decision classify(String message, String context) {
-        if (!permits.tryAcquire()) return null;
+    private record Attempt(Decision decision, UnderstandingOutcome failure) {}
+
+    private Attempt classify(String input) {
+        if (!permits.tryAcquire()) return new Attempt(null, UnderstandingOutcome.PERMIT_REJECTED);
         try {
-            // Wide enough for the intent plus the athlete-result object, still far below a long answer.
             var options = OpenAiChatOptions.builder().maxTokens(640);
             if (disableThinking) options.extraBody(Map.of("thinking", Map.of("type", "disabled")));
-            var response = client.prompt().system(prompts.siteChatRoutingPrompt() + "\n" + FORMAT.getFormat())
-                    .user("Previous user questions:\n" + context + "\n\nCurrent question:\n" + message)
+            var response = client.prompt().system(systemPrompt).user(input)
                     .advisors(advisor -> advisor.param(ChatClientAttributes.TOOL_CALLING_ADVISOR_AUTO_REGISTER.getKey(), false))
                     .options(options).call().chatResponse();
-            if (response == null || response.getResult() == null) return null;
+            if (response == null || response.getResult() == null) return new Attempt(null, UnderstandingOutcome.PROVIDER_ERROR);
             var output = response.getResult().getOutput();
             String text = output.getText();
-            return output.hasToolCalls() || text == null || text.isBlank() || text.length() > 4000 ? null : FORMAT.convert(text);
+            if (output.hasToolCalls() || text == null || text.isBlank() || text.length() > 4000) {
+                return new Attempt(null, UnderstandingOutcome.INVALID_SCHEMA);
+            }
+            try {
+                Decision decision = mode == Mode.OFF ? LEGACY.convert(text).decision() : FORMAT.convert(text);
+                return new Attempt(decision, decision == null ? UnderstandingOutcome.INVALID_SCHEMA : null);
+            } catch (RuntimeException invalidOutput) {
+                return new Attempt(null, UnderstandingOutcome.INVALID_SCHEMA);
+            }
         } finally {
             permits.release();
         }
@@ -142,7 +202,7 @@ public class SiteChatIntentRouter {
         boolean otherIntent = decision.intent() != Intent.OWNER_ACTIVITY;
         if (!(otherIntent ? activity != null || decision.trainingAdvice() : empty)) return decision;
         return new Decision(decision.intent(), null, false, decision.forecast(), decision.publicRaceNeed(),
-                decision.athleteResult());
+                decision.athleteResult(), decision.advice());
     }
 
     /**
@@ -157,7 +217,7 @@ public class SiteChatIntentRouter {
         if (need == null || intent != Intent.RACE_AND_ATHLETE_INFO && intent != Intent.PERSONAL_TRAINING_DECISION
                 || intent == need.intent()) return decision;
         return new Decision(need.intent(), decision.activity(), decision.trainingAdvice(), decision.forecast(), need,
-                decision.athleteResult());
+                decision.athleteResult(), decision.advice());
     }
 
     private static boolean valid(Decision decision, String message, List<String> previous) {
@@ -194,7 +254,7 @@ public class SiteChatIntentRouter {
         var locationQuery = new Activity(activity.subject(), Metric.LOCATION, activity.period(), activity.periodText(),
                 activity.days(), activity.startDate(), activity.endDate(), null);
         return new Decision(decision.intent(), locationQuery, decision.trainingAdvice(), decision.forecast(), null,
-                decision.athleteResult());
+                decision.athleteResult(), decision.advice());
     }
 
     private static String previousSubject(List<String> previous) {
@@ -328,6 +388,26 @@ public class SiteChatIntentRouter {
     public record AthleteResultCandidate(String athlete, String race, String dateText, String from, String to,
                                          String projectText, ResultField field) {}
 
+    private record Question(int turn, String text) {}
+
+    private record LegacyDecision(Intent intent, Activity activity, boolean trainingAdvice, boolean forecast,
+                                  PublicRaceNeed publicRaceNeed, AthleteResultCandidate athleteResult) {
+        Decision decision() {
+            return new Decision(intent, activity, trainingAdvice, forecast, publicRaceNeed, athleteResult);
+        }
+    }
+
     public record Decision(Intent intent, Activity activity, boolean trainingAdvice, boolean forecast,
-                           PublicRaceNeed publicRaceNeed, AthleteResultCandidate athleteResult) {}
+                           PublicRaceNeed publicRaceNeed, AthleteResultCandidate athleteResult, AdviceCandidate advice) {
+        public Decision(Intent intent, Activity activity, boolean trainingAdvice, boolean forecast,
+                        PublicRaceNeed publicRaceNeed, AthleteResultCandidate athleteResult) {
+            this(intent, activity, trainingAdvice, forecast, publicRaceNeed, athleteResult, null);
+        }
+
+        public Decision {
+            Intent target = publicRaceNeed == null ? intent : publicRaceNeed.intent();
+            if (target == Intent.OUT_OF_SCOPE || target == Intent.RACE_AND_ATHLETE_INFO
+                    || target == Intent.OWNER_ACTIVITY && !trainingAdvice) advice = null;
+        }
+    }
 }

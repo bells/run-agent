@@ -16,7 +16,15 @@ import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Bundle;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
+import cn.watsonzhu.runagent.marathon.MarathonChat;
+import cn.watsonzhu.runagent.service.AdviceCandidate;
+import cn.watsonzhu.runagent.service.AdvicePlan;
+import cn.watsonzhu.runagent.service.AdvicePlanner;
+import cn.watsonzhu.runagent.service.SiteChatIntentRouter;
+import cn.watsonzhu.runagent.service.SiteChatRoute.Mode;
 import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import cn.watsonzhu.runagent.service.SiteTrainingChat;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
@@ -31,6 +39,7 @@ import org.springframework.web.reactive.function.client.ClientResponse;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
 
+import static cn.watsonzhu.runagent.service.AdviceCandidate.Topic.*;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
 
@@ -45,7 +54,7 @@ class SiteResearchTest {
     private final SiteTrainingChat training = mock(SiteTrainingChat.class);
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
 
-    private SiteResearch research(String text, String host, String selection) {
+    private SiteResearch research(String text, String host, String... selections) {
         var client = WebClient.builder().exchangeFunction(request -> {
             calls.incrementAndGet();
             assertThat(request.url().getHost()).isEqualTo("api.tavily.com");
@@ -57,9 +66,11 @@ class SiteResearchTest {
         ChatModel model = prompt -> {
             reviews.incrementAndGet();
             assertThat(prompt.getUserMessage().getText()).contains(text).doesNotContain("私密", "12345");
-            return new ChatResponse(List.of(new Generation(new AssistantMessage("""
-                    {"passages":[{"source":0,"quote":"%s"}]}
-                    """.formatted(selection)))));
+            var passages = java.util.Arrays.stream(selections)
+                    .map(quote -> new OwnerResearchAgent.Passage(0, quote)).toList();
+            var selection = new OwnerResearchAgent.Selection(passages);
+            return new ChatResponse(List.of(new Generation(new AssistantMessage(
+                    new tools.jackson.databind.json.JsonMapper().writeValueAsString(selection)))));
         };
         var prompts = mock(PromptCatalog.class);
         when(prompts.ownerResearchPrompt()).thenReturn("review");
@@ -69,6 +80,188 @@ class SiteResearchTest {
     private WebTestClient client(SiteResearch web) {
         return WebTestClient.bindToController(new PrivateChatController(coach, TOKEN, books, true, 10, Optional.empty(),
                 training, new SiteChatMetrics(meters), null, Optional.of(web))).build();
+    }
+
+    @Test
+    void fillsOnlyHighestPriorityGapWithFixedTermsAndTrustedNutritionHosts() {
+        var web = research("Carbohydrate fueling guideline from promotional landing page.", "nih.gov.example", "");
+        var local = new TopicEvidence(new Bundle(Bundle.empty().evidence(), "私密膝痛原文"), Map.of(
+                FUELING, new TopicEvidence.Coverage(TopicEvidence.Status.PARTIAL, List.of("E1")),
+                RACE_PREP, new TopicEvidence.Coverage(TopicEvidence.Status.MISSING, List.of())));
+        var selected = web.plan(TopicEvidenceTest.plan(RACE_PREP, FUELING), local).orElseThrow();
+        assertThat(selected.terms()).isEqualTo("endurance carbohydrate fueling");
+        assertThat(selected.domains()).contains("nih.gov");
+        assertThat(web.search(selected, false).status()).isEqualTo(EvidenceStatus.NO_MATCH);
+        assertThat(calls).hasValue(1);
+        var missing = new TopicEvidence(Bundle.empty(), Map.of(
+                SUPPLEMENT, new TopicEvidence.Coverage(TopicEvidence.Status.UNAVAILABLE, List.of())));
+        assertThat(web.plan(TopicEvidenceTest.plan(SUPPLEMENT), missing).orElseThrow().domains()).contains("nih.gov");
+        assertThat(web.plan(TopicEvidenceTest.plan(WEATHER), local)).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void fullModeRestrictsBothUnclassifiedFuelingAndInjuryGearToHealthHosts(boolean injury) {
+        var web = research(injury ? QUOTE : "Carbohydrate fueling requires practice before a race.", "nih.gov.example", "");
+        var router = mock(SiteChatIntentRouter.class);
+        when(router.enabled()).thenReturn(injury);
+        when(router.mode()).thenReturn(Mode.FULL);
+        if (injury) {
+            var advice = new AdviceCandidate(AdviceCandidate.Relation.NEW, null, null, null, null, null, null,
+                    List.of(GEAR), null, null, null, null, null, null);
+            when(router.resolve(anyString(), anyList())).thenReturn(Optional.of(new SiteChatIntentRouter.Decision(
+                    Intent.INJURY_AND_SCIENCE, null, false, false, null, null, advice)));
+            when(books.collectForChat(any(AdvicePlan.class))).thenReturn(new TopicEvidence(Bundle.empty(),
+                    Map.of(GEAR, new TopicEvidence.Coverage(TopicEvidence.Status.MISSING, List.of()))));
+        } else {
+            when(books.collect(anyString(), any())).thenReturn(Bundle.empty());
+        }
+        var client = WebTestClient.bindToController(new PrivateChatController(coach, TOKEN, books, true, 10,
+                Optional.empty(), training, new SiteChatMetrics(meters), router, Optional.of(web))).build();
+        client.post().uri("/api/v1/chat").bodyValue(Map.of("message", injury ? "膝痛时跑鞋怎么选？" : "半马怎么准备，补给呢？"))
+                .exchange().expectStatus().isOk().expectBody().jsonPath("$.content")
+                .value(String.class, answer -> assertThat(answer).contains("没有找到").doesNotContain("example"));
+        assertThat(calls).hasValue(1);
+        verifyNoInteractions(coach);
+    }
+
+    @Test
+    void healthDomainsApplyWhenOnlyTheClassifierRecognizesTheInjury() {
+        var web = research(QUOTE, "sports.example", QUOTE);
+        var decision = new SiteChatIntentRouter.Decision(Intent.INJURY_AND_SCIENCE, null, false, false, null, null,
+                new AdviceCandidate(AdviceCandidate.Relation.NEW, null, null, null, null, null, null,
+                        List.of(GEAR), null, null, null, null, null, null));
+        var advice = AdvicePlanner.resolve("跑鞋磨脚怎么办", List.of(), AdviceContext.NONE, Optional.of(decision));
+        var local = new TopicEvidence(Bundle.empty(), Map.of(
+                GEAR, new TopicEvidence.Coverage(TopicEvidence.Status.MISSING, List.of())));
+        assertThat(web.plan(advice, local).orElseThrow().domains()).contains("nih.gov");
+        for (var mode : List.of(Mode.OFF, Mode.WEATHER)) {
+            assertThat(web.plan(Intent.PERSONAL_TRAINING_DECISION, "半马怎么准备，补给呢？", mode)
+                    .orElseThrow().domains()).isEmpty();
+        }
+    }
+
+    @Test
+    void namedSupplementSearchCannotUseADifferentProductFromATrustedHost() {
+        var web = research("Iron supplement safety should be discussed with a clinician.", "www.nih.gov", "");
+        var advice = AdvicePlanner.resolve(
+                "深圳林晓说的是肌酸", List.of(), AdviceContext.NONE, Optional.empty());
+        var missing = new TopicEvidence(Bundle.empty(), Map.of(
+                SUPPLEMENT, new TopicEvidence.Coverage(TopicEvidence.Status.MISSING, List.of())));
+        var plan = web.plan(advice, missing).orElseThrow();
+        assertThat(plan.terms()).isEqualTo("sports creatine supplement safety");
+        assertThat(plan.domains()).contains("nih.gov");
+        assertThat(web.search(plan, false).status()).isEqualTo(EvidenceStatus.NO_MATCH);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void ownerReviewRechecksTheNamedSupplementBeforeDeduplicatingQuotes(boolean includesCreatine) {
+        var iron = "Iron supplement safety should be discussed with a clinician.";
+        var creatine = "Creatine safety depends on the individual's circumstances.";
+        var web = research(iron + " " + creatine, "www.nih.gov",
+                includesCreatine ? new String[]{iron, creatine} : new String[]{iron});
+        var advice = AdvicePlanner.resolve("我指的是肌酸", List.of(), AdviceContext.NONE, Optional.empty());
+        var missing = new TopicEvidence(Bundle.empty(), Map.of(
+                SUPPLEMENT, new TopicEvidence.Coverage(TopicEvidence.Status.MISSING, List.of())));
+        var report = web.search(web.plan(advice, missing).orElseThrow(), true);
+        assertThat(report.status()).isEqualTo(includesCreatine ? EvidenceStatus.READY : EvidenceStatus.NO_MATCH);
+        assertThat(report.context()).doesNotContain(iron);
+        if (includesCreatine) assertThat(report.context()).contains(creatine);
+        else assertThat(report.pages()).isEmpty();
+        assertThat(calls).hasValue(1);
+        assertThat(reviews).hasValue(1);
+    }
+
+    private static final SiteChatIntentRouter.Activity OWNER_COUNT = new SiteChatIntentRouter.Activity(
+            SiteChatIntentRouter.Subject.SITE_OWNER, SiteChatIntentRouter.Metric.RUN_COUNT,
+            SiteChatIntentRouter.Period.YEAR_TO_DATE, "今年", null, null, null, null);
+
+    private WebTestClient full(SiteResearch web, MarathonChat race, boolean stats) {
+        var router = mock(SiteChatIntentRouter.class);
+        when(router.enabled()).thenReturn(true);
+        when(router.mode()).thenReturn(Mode.FULL);
+        var candidate = new AdviceCandidate(AdviceCandidate.Relation.NEW, null, null, null, null, null, null,
+                List.of(RACE_PREP, FUELING), AdviceCandidate.Nutrition.FUELING,
+                new AdviceCandidate.TextRef(0, "补给"), null, null, null, null);
+        var decision = new SiteChatIntentRouter.Decision(stats ? Intent.OWNER_ACTIVITY : Intent.PERSONAL_TRAINING_DECISION,
+                stats ? OWNER_COUNT : null, stats, false, null, null, candidate);
+        when(router.resolve(anyString(), anyList())).thenReturn(Optional.of(decision));
+        return WebTestClient.bindToController(new PrivateChatController(coach, TOKEN, books, true, 10, Optional.ofNullable(race),
+                training, new SiteChatMetrics(meters), router, Optional.ofNullable(web))).build();
+    }
+
+    private TopicEvidence partial() {
+        var candidate = new RunningEvidenceService.CitationCandidate("sample", new RunningEvidenceService.Source("样书", null));
+        var bundle = new Bundle(Bundle.empty().evidence(), "[E1] 赛前减量合成材料", List.of("赛前减量合成材料"), List.of(candidate));
+        return new TopicEvidence(bundle, Map.of(
+                FUELING, new TopicEvidence.Coverage(TopicEvidence.Status.MISSING, List.of()),
+                RACE_PREP, new TopicEvidence.Coverage(TopicEvidence.Status.SUPPORTED, List.of("E1"))));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void mixesPublicSourcesAndBookCitationsWithoutPrefetchingOrRepeatingSearch(boolean racePath) {
+        String text = "Carbohydrate fueling requires practice before a race.";
+        var web = research(text, "www.nih.gov", text);
+        String question = "朋友明早半马，补给怎么安排？";
+        var race = mock(MarathonChat.class);
+        var draft = new CitedGeneration(new CitedBookAnswer(List.of(
+                new CitedBookAnswer.Paragraph("赛前适当减量。", List.of("E1")),
+                new CitedBookAnswer.Paragraph("未经训练的补给不宜临时尝试。", List.of()))), CitedGeneration.Outcome.PARSED);
+        when(books.citationsEnabled()).thenReturn(true);
+        if (racePath) {
+            var day = java.time.LocalDate.of(2026, 12, 20);
+            var raceDay = AdviceContext.forRacePreparation("深圳", day);
+            var reply = new MarathonChat.Reply("核验赛历", "event", true, raceDay, "", false, MarathonChat.EvidenceOutcome.SOURCED,
+                    new MarathonChat.RacePreparation("青溪半马", day), new MarathonChat.VerifiedRace("深圳", day, null, day.minusDays(1)));
+            when(race.query(eq(question), any(), eq(false), any(), any(AdvicePlan.class))).thenReturn(Optional.of(reply));
+            when(books.collectForChat(any(AdvicePlan.class), isNull(), eq(raceDay))).thenReturn(partial());
+            when(coach.citedSiteAdvice(eq(question), argThat(s -> s.contains(text) && s.contains("[E1]")), anyList(),
+                    any(Intent.class), argThat(AdviceAnswer::forecast))).thenReturn(draft);
+        } else {
+            when(books.collectForChat(any(AdvicePlan.class))).thenReturn(partial());
+            when(coach.citedSiteAdvice(eq(question), argThat(s -> s.contains(text) && s.contains("[E1]")), anyList(),
+                    any(Intent.class), any(AdviceAnswer.class))).thenReturn(draft);
+        }
+        full(web, racePath ? race : null, false).post().uri("/api/v1/chat").bodyValue(Map.of("message", question))
+                .exchange().expectStatus().isOk().expectBody().jsonPath("$.content")
+                .value(String.class, answer -> assertThat(answer).contains("减量", "样书", "https://www.nih.gov/facts")
+                        .doesNotContain("合成材料", text))
+                .jsonPath("$.evidence.knowledge.citations[0].chunkId").isEqualTo("sample");
+        verify(books, never()).collect(any(), any());
+        verify(books, never()).collectForChat(anyString(), any());
+        verify(race, never()).preparationNotice(any(), anyBoolean(), anyString());
+        assertThat(calls).hasValue(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"禁止联网", "只看书里", "只参考《样书》", "不要上网", "关闭补查"})
+    void respectsLocalOnlyAndDisabledSearch(String preference) {
+        var web = research(QUOTE, "www.nih.gov", QUOTE);
+        when(books.collectForChat(any(AdvicePlan.class))).thenReturn(partial());
+        when(coach.siteAdvice(anyString(), contains("[E1]"), anyList(), any(Intent.class), any(AdviceAnswer.class))).thenReturn("赛前减量。");
+        full(preference.equals("关闭补查") ? null : web, null, false).post().uri("/api/v1/chat")
+                .bodyValue(Map.of("message", preference + "，朋友半马补给怎么安排？"))
+                .exchange().expectStatus().isOk().expectBody().jsonPath("$.content").isEqualTo("赛前减量。");
+        assertThat(calls).hasValue(0);
+        verify(books).collectForChat(any(AdvicePlan.class));
+    }
+
+    @Test
+    void privateStatsWithAdviceStayOutOfPublicResearchAndModelEvidence() {
+        String question = "站主今年跑了多少次，半马补给怎么安排？";
+        when(training.answer(OWNER_COUNT, true)).thenReturn(Optional.of("合成私有统计"));
+        when(books.collectForChat(any(AdvicePlan.class))).thenReturn(partial());
+        when(coach.siteAdvice(eq(question), argThat(text -> text.contains("[E1]") && !text.contains("合成私有统计")),
+                anyList(), any(Intent.class), any(AdviceAnswer.class))).thenReturn("赛前减量。");
+        full(research(QUOTE, "www.nih.gov", QUOTE), null, true).post().uri("/api/v1/chat")
+                .headers(h -> h.setBearerAuth(TOKEN)).bodyValue(Map.of("message", question))
+                .exchange().expectStatus().isOk().expectBody().jsonPath("$.content")
+                .value(String.class, answer -> assertThat(answer).contains("合成私有统计", "赛前减量"));
+        verify(training).answer(OWNER_COUNT, true);
+        verifyNoMoreInteractions(training);
+        assertThat(calls).hasValue(0);
     }
 
     @Test

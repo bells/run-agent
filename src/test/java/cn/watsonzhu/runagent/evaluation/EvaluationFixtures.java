@@ -48,13 +48,7 @@ public final class EvaluationFixtures implements AutoCloseable {
     public final PromptCatalog prompts;
 
     public EvaluationFixtures() throws Exception {
-        for (String name : FILES) {
-            byte[] bytes;
-            try (var input = new ClassPathResource("evaluation/" + name).getInputStream()) { bytes = input.readAllBytes(); }
-            var tree = JSON.readTree(bytes);
-            identities.put(name, new DatasetIdentity(tree.path("datasetVersion").asText(), EvaluationReportWriter.checksum(bytes)));
-            datasets.put(name, tree);
-        }
+        for (String name : FILES) load(name);
         activities = Files.createTempFile("runagent-synthetic-", ".json");
         Files.writeString(activities, datasets.get("synthetic-activities.json").path("activities").toString());
         running = new RunningDataService(new RunningDataProperties(activities.toString()), JSON);
@@ -75,6 +69,29 @@ public final class EvaluationFixtures implements AutoCloseable {
         prompts = new PromptCatalog(prompt("run-agent-system.txt"), prompt("running-intent-system.txt"), prompt("run-agent-agent-system.txt"),
                 java.time.Clock.fixed(java.time.Instant.parse("2026-04-01T00:00:00Z"), java.time.ZoneOffset.UTC));
     }
+    // Load the development dialogues only for runners that score them.
+    List<SiteDialogueEvaluation.Dialogue> dialogues() throws java.io.IOException {
+        load(SiteDialogueEvaluation.DATASET);
+        return cases(SiteDialogueEvaluation.DATASET, SiteDialogueEvaluation.Dialogue.class);
+    }
+
+    List<LiveSiteDialogueEvaluation.Group> holdout() throws java.io.IOException {
+        var name = LiveSiteDialogueEvaluation.HOLDOUT;
+        load(name);
+        if (!identities.get(name).sha256().equals("204a1f2a3b8d09b58571354f77eec82e01860d41abeaa80667b0a8a2d969cdd1")) {
+            throw new IllegalArgumentException("Frozen dialogue set changed");
+        }
+        return cases(name, LiveSiteDialogueEvaluation.Group.class);
+    }
+
+    private void load(String name) throws java.io.IOException {
+        byte[] bytes;
+        try (var input = new ClassPathResource("evaluation/" + name).getInputStream()) { bytes = input.readAllBytes(); }
+        var tree = JSON.readTree(bytes);
+        identities.put(name, new DatasetIdentity(tree.path("datasetVersion").asText(), EvaluationReportWriter.checksum(bytes)));
+        datasets.put(name, tree);
+    }
+
     private static ByteArrayResource prompt(String name) throws Exception {
         String content = new ClassPathResource("prompts/" + name).getContentAsString(StandardCharsets.UTF_8);
         return new ByteArrayResource(content.replace("{{CURRENT_DATE}}", "2026-04-01").getBytes(StandardCharsets.UTF_8));

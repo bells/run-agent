@@ -136,3 +136,14 @@ tasks.register('reliabilityVerification', JavaExec) {
             project.version.toString(), mode[0]
     }
 }
+
+tasks.register('liveSiteDialogueEvaluation', JavaExec) {
+    group = 'verification'
+    description = 'Opt-in paired dialogue replay with synthetic tools. Report only.'
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty 'logback.configurationFile', file('src/test/resources/logback-dialogue.xml').absolutePath
+    mainClass = 'cn.watsonzhu.runagent.evaluation.LiveSiteDialogueEvaluation'
+    args layout.buildDirectory.dir('reports/run-agent-evaluation/site-dialogue').get().asFile.absolutePath,
+        project.version.toString()
+}

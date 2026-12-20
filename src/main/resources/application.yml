@@ -57,6 +57,8 @@ run-agent:
     web-enabled: ${RUN_AGENT_SITE_WEB_ENABLED:${RUN_AGENT_MARATHON_UPDATES_ENABLED:false}}
     enabled: ${RUN_AGENT_PRIVATE_CHAT_ENABLED:false}
     token: ${RUN_AGENT_PRIVATE_CHAT_TOKEN:}
+    forecast-paused: ${RUN_AGENT_SITE_CHAT_FORECAST_PAUSED:false}
+    understanding-mode: ${RUN_AGENT_SITE_CHAT_UNDERSTANDING_MODE:OFF}
     intent-model-enabled: ${RUN_AGENT_SITE_CHAT_INTENT_MODEL_ENABLED:true}
     intent-model-disable-thinking: ${RUN_AGENT_SITE_CHAT_INTENT_MODEL_DISABLE_THINKING:false}
     answer-disable-thinking: ${RUN_AGENT_SITE_CHAT_ANSWER_DISABLE_THINKING:false}

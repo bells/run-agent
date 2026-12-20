@@ -17,14 +17,14 @@ import static cn.watsonzhu.runagent.evaluation.EvaluationModels.safeId;
 
 /**
  * One visitor question with the behaviour the site chat must show for it. ruleIntent, the route flags and followUp
- * describe the rule layer; expects describes the answer; offTopic marks a question unrelated to running. model is the
- * routing decision a correct classifier returns.
+ * describe the rule layer. ruleStats marks an answer available before classification. expects describes the final
+ * answer, offTopic marks an unrelated question and model is the routing decision a correct classifier returns.
  */
 public record SiteChatCase(String id, Intent intent, String message, AdviceContext context, List<ChatHistory.Entry> history,
                            Intent ruleIntent, Boolean forecast, Boolean books, Boolean visitorHistory, Boolean siteFeatures,
                            Boolean urgentInjury, boolean followUp, boolean offTopic, Set<Expect> expects, JsonNode model,
                            Integer maxLatencyMs, Integer maxChars, List<String> excludes, Integer httpStatus, Raw raw,
-                           boolean comparison, JsonNode athleteResult) {
+                           boolean comparison, boolean ruleStats, JsonNode athleteResult) {
     private static final JsonMapper JSON = new JsonMapper();
 
     /** Bodies that must be rejected before routing or any model call. */
@@ -87,7 +87,8 @@ public record SiteChatCase(String id, Intent intent, String message, AdviceConte
                 item.has("maxLatencyMs") ? item.path("maxLatencyMs").asInt() : null,
                 item.has("maxChars") ? item.path("maxChars").asInt() : null, excludes,
                 item.has("httpStatus") ? item.path("httpStatus").asInt() : null, raw,
-                item.path("comparison").asBoolean(false), item.has("athleteResult") ? item.path("athleteResult") : null);
+                item.path("comparison").asBoolean(false), item.path("ruleStats").asBoolean(false),
+                item.has("athleteResult") ? item.path("athleteResult") : null);
     }
 
     private static Boolean flag(JsonNode item, String name) {
@@ -96,15 +97,16 @@ public record SiteChatCase(String id, Intent intent, String message, AdviceConte
 
     Intent expectedRuleIntent() { return ruleIntent == null ? intent : ruleIntent; }
 
-    /**
-     * The production flow asks the classifier only when the rules leave the intent open or point at race facts. A
-     * comparison follow-up is answered from the snapshots before either runs.
-     */
     boolean classifierDecides() {
+        return classifierDecides(SiteChatRoute.Mode.OFF);
+    }
+
+    boolean classifierDecides(SiteChatRoute.Mode mode) {
         if (raw != null || comparison) return false;
         var rules = SiteChatRoute.detect(message);
-        return !rules.visitorHistory() && !rules.siteFeatures()
-                && (rules.intent() == Intent.UNDETERMINED || rules.intent() == Intent.RACE_AND_ATHLETE_INFO);
+        boolean owner = rules.intent() == Intent.OWNER_ACTIVITY;
+        return rules.needsClassification(mode, owner, ruleStats,
+                SiteChatRoute.asksTrainingAdvice(message));
     }
 
     /** True when the classify task must judge whether the classifier names a public runner's result for this case. */

@@ -51,6 +51,11 @@ public class SiteTrainingChat {
     private static final Pattern UNSCOPED_DETAIL = Pattern.compile(
             "(?:最近|近期|这段时间)?\\s*(?:的)?\\s*(?:通常|经常|常)?\\s*(?:" + DETAIL.pattern() + ")");
     private static final Pattern TREND = Pattern.compile("状态|如何|怎么样|趋势|变化|对比|相比|情况");
+    private static final Pattern PURE_METRIC = Pattern.compile(
+            "的?(?:已经|一共|总共|总计|累计|平均|总)?(?:跑量|里程|跑步(?:次数|记录|状态|情况)|训练(?:量|记录|情况)|配速|"
+                    + "跑(?:了|过)?(?:多少|几)(?:次|公里|千米)?|跑得(?:怎么样|如何)|最长距离|长距离|明细|路线|城市|"
+                    + "(?:通常|经常|常)?(?:在|去)?哪(?:里|儿|些城市)跑(?:步)?|(?:全马|半马|全程马拉松|半程马拉松|(?:5|10)(?:公里|[kK]))的?"
+                    + "(?:(?i:PB)|个人最佳|最好成绩))(?:[是有]?多少|怎么样|如何|呢)?[?。]?");
 
     private final McpRunningStatistics statistics;
     private final boolean enabled;
@@ -91,10 +96,29 @@ public class SiteTrainingChat {
         }
     }
 
-    public Optional<String> answer(String message, boolean ownerAuthorized) {
+    private static String normalizeQuestion(String message, boolean ownerAuthorized) {
         String text = QUESTION_PREFIX.matcher(Normalizer.normalize(message, Normalizer.Form.NFKC).strip()).replaceFirst("");
         if (SiteChatRoute.implicitOwner(text)) text = "站主最近30天在哪里跑步";
         if (ownerAuthorized) text = text.replaceFirst("^(?:我自己|我|本人)(?:的)?(?=最近|近[0-9]|过去|今年|去年|上个?月|本月|上周|这周|全马|半马)", "站主");
+        return text;
+    }
+
+    /** Only a complete subject, period and metric can bypass classification. Never search past another subject. */
+    public static boolean pureStatistics(String message, boolean ownerAuthorized) {
+        String text = normalizeQuestion(message, ownerAuthorized).replaceAll("\\s+", "");
+        var subject = SUBJECT.matcher(text);
+        var period = PERIOD.matcher(text);
+        if (subject.lookingAt()) {
+            int start = subject.end();
+            if (period.region(start, text.length()).lookingAt()) start = period.end();
+            return PURE_METRIC.matcher(text).region(start, text.length()).matches();
+        }
+        return period.lookingAt() && subject.region(period.end(), text.length()).lookingAt()
+                && PURE_METRIC.matcher(text).region(subject.end(), text.length()).matches();
+    }
+
+    public Optional<String> answer(String message, boolean ownerAuthorized) {
+        String text = normalizeQuestion(message, ownerAuthorized);
         var subject = SUBJECT.matcher(text);
         boolean startsWithOwner = subject.lookingAt();
         if (startsWithOwner) {

@@ -1,0 +1,5 @@
+For a combined race question, organize actions by when the runner can take them. Give a direct priority,
+then short steps for the evening before, race morning and during the race as relevant. Include familiar
+food and kit, check the organizer's notice, work backwards from the confirmed start and ease into the pace.
+Do not invent a start time, aid stations, course conditions, finishing promise or personal record.
+An event mentioned by the user is context only. The host displays verified event facts separately.

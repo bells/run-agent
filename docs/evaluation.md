@@ -6,7 +6,7 @@ Evaluation 回答“系统做得对不对”；Observability 回答“执行中�
 
 1. Deterministic Evaluation：Java 判断 Tool 名称/参数、Running 计算、Workflow 路径、检索排名。
 2. LLM-as-a-Judge：判断 Answer Relevance、给定证据上的 Groundedness；默认关闭，只属于离线评估管线。
-3. Human Evaluation：人工判断训练建议的实用性、自然度、专业性和跑步经验适配。本阶段只说明方法，没有 Human Review 系统。
+3. Human Evaluation：人工判断训练建议的实用性、自然度、专业性和跑步经验适配。站点多轮对照可显式开启本机临时盲评。
 
 推荐每次变更遵循 Build → Evaluate → Observe → Find Problems → Improve → Regression Evaluate → Release。报告是定位回归的证据，不能替代真实模型及人工验收。
 
@@ -27,7 +27,7 @@ Evaluation 回答“系统做得对不对”；Observability 回答“执行中�
 ./gradlew evaluation -Devaluation.threshold.precisionAtK=0.8
 ```
 
-离线门槛还包括 `siteChatRuleAccuracy` 和 `siteChatContractAccuracy`，默认都是 1.0，见 [站点聊天评测集](#站点聊天评测集)。另有三个只出报告、不属于 build 的任务：`liveSiteChatEvaluation`、`localSiteChatRetrieval` 和 `siteChatProbe`。
+离线门槛还包括 `siteChatRuleAccuracy`、`siteChatContractAccuracy` 和 `siteDialogueContractAccuracy`，默认都是 1.0。详见[站点聊天评测集](#站点聊天评测集)和[多轮对照](#站点多轮对照)。四个独立任务 `liveSiteChatEvaluation`、`localSiteChatRetrieval`、`siteChatProbe` 和 `liveSiteDialogueEvaluation` 只出报告，不属于 build。
 
 可覆盖工具选择/参数、route、recall、precision、mrr 六个聚合阈值，值必须在 [0,1]。默认 Tool Selection、Tool Arguments、Workflow Route、Recall、MRR 为 1.0，合成 Precision 为 0.8。它们是合成回归门槛；没有任何“真实模型必须达到 95%”的生产承诺。
 
@@ -277,3 +277,35 @@ Performance optimization must pass Evaluation first. Faster ≠ Better。先在�
 评测集还有一处缺口：4 条访客自身记录用例都是规则层能直接识别的问法，没有「我昨天跑得怎么样」这类相对日期的问法。另有一处用例查不出来的取数问题：`weather-lives-in-beijing` 问的是「明天早上 7 点」，但数字和「点」之间有空格时，主机不按 7 点取预报，而是取当前钟点。
 
 局限：每个构建只探测了一轮，分类器和回答都有随机性，数字说明量级而不是精确值；本机对比不覆盖站主统计和天气就绪两类回答，发布后的线上冒烟各通过了一条，见 [deploy/README](../deploy/README.md#生产探测)；探测以匿名访客身份进行，不覆盖站主会话。改动前的线上基线只跑完 38 条（21 条通过），见 [deploy/README](../deploy/README.md#生产探测)。
+
+## 站点多轮对照
+
+`./gradlew evaluation` 加载开发集 `site-chat-dialogues.json`（`site-dialogue-v1`），用独立脚本模型配合真实 Session 和 SSE 回放 13 组、26 轮。访客和站主各跑 WEATHER 与 FULL，共 104 项 `SCRIPTED_SITE_DIALOGUE_CONTRACT`。`siteDialogueContractAccuracy` 以通过轮次除以全部轮次，超时、拒绝、工具错误和回答偏差都留在分母。门槛是 1.0，旧的 122 条单轮用例继续执行。脚本验证分类结果给定时的路由、权限、工具实参、证据与终态。真实分类器另跑 `./gradlew liveSiteChatEvaluation`，它不衡量生成质量。
+
+### 真实生成与人工盲评
+
+`./gradlew liveSiteDialogueEvaluation` 默认跳过。启用前须在当前环境显式配置 `AI_GATEWAY_BASE_URL`、`AI_GATEWAY_API_KEY`、`AI_GATEWAY_MODEL`。以下命令会产生真实模型请求和相应用量。仅在准备好对应评审时执行。
+
+```bash
+# M1 天气专项，默认 WEATHER，无评分窗口
+LIVE_EVALUATION_ENABLED=true ./gradlew liveSiteDialogueEvaluation
+
+# M2 冻结候选后一次性执行，评审人在本机桌面同步盲评
+LIVE_EVALUATION_ENABLED=true SITE_DIALOGUE_MODE=FULL SITE_DIALOGUE_BLIND_REVIEW=true \
+  ./gradlew liveSiteDialogueEvaluation
+```
+
+- M1 选开发集含天气的 10 组，两种身份分别执行。每版 40 轮，另有两轮纯统计对照。可同样加 `SITE_DIALOGUE_BLIND_REVIEW=true`。要求天气脚本全过，真实对照无错查，纯统计无需模型。
+- M2 单独加载 `site-chat-dialogues-holdout.json`（`site-dialogue-holdout-v1`），读取时校验固定 SHA-256。口语及错字、补给与补充剂、天气时间窗、人物切换与改口、故障与歧义、安全隐私各 5 组。访客和站主各 15 组，身份固定。每版 30 组 63 轮重复 3 次，主样本 90 组 189 轮。另有 11 个权限关键组反转身份重复 3 次，共 33 组 69 轮，加上两轮纯统计对照，每版共 260 轮。留出问法不得用于调提示。常规测试仅核对冻结文件结构与校验和。
+- 每组使用同一网关、模型、串行并发和夹具，OFF 与候选交替先跑。各组、版本、身份和重复次数分别维护历史。天气和提示时钟固定为北京时间 2026-12-19 13:21，统计使用固定年份。仅模型访问外部服务，书籍、天气与统计为合成数据，公开补查固定不可用。可选 `RUN_AGENT_SITE_CHAT_INTENT_MODEL_DISABLE_THINKING=true` 同时作用于两版分类器。没有线上站点、真实 MCP、HTTP 鉴权、SQLite 或浏览器验收。
+- 盲评仅在显式启用且本机有桌面时运行。两版生成结束后随机排列，在临时纯文本窗口逐轮显示问题、证据和回答，隐藏版本及耗时。只在无录屏、无旁观者的环境执行。对照对象与时间、证据支持、行动可执行、纠正生效、安全隐私逐项输入 1 或 0。仅标注纠正的轮次检查纠正，澄清轮省略行动。末尾附关键错误字母或无错误标记 `-`。例如四项全过填 `1111-`，安全项失败须附关键错误字母。流式中断或正文与终态不符时，临时窗口分别展示已显示的片段和终态正文。取消该轮或未启用窗口均记 `UNJUDGED`，不使用自动 Judge，不落盘问答，结束后无法补评。中断执行不保留本次结果。
+
+### 如何读报告
+
+`build/reports/run-agent-evaluation/site-dialogue/<WEATHER|FULL>/report.json` 仅保留安全标识、版本、模型名摘要、数据集校验和、评分、原因和指标。按模式分别看 `PRIMARY`、`MIRROR`、`CONTROL`，可按身份及场景拆分。`changes` 给出候选减 OFF 的通过组数、首段 p95 毫秒和调用数。有未评组时不计算通过组数差值。
+
+- 两版共用 `observableAccuracy` 比较意图、工具调用或免调用、地点、时间窗及终态。执行错误和不一致的流式正文计失败。纯统计对照检查调用次数与身份范围。
+- 候选的 `understandingAccuracy` 另查人物、主题、计划及分类次数与接受状态。所有轮次都计入分母，包括超时、拒绝及执行失败。OFF 没有计划，人物和主题不判错，逐轮 `understood` 和汇总 `understandingAccuracy` 均为 `null`。纯统计对照也不计算该项。引用内容由人工核对。
+- `scores` 分项列出适用、已评、通过轮数。整组每轮各适用项均通过，且无执行、工具、终态或关键错误才计入 `passedGroups`。自动标出可观察的错误城市、日期及越权调用，人工复核虚构测量、杜撰经历、危险建议和隐私问题。未评不能作为通过证据。
+- `firstMs` 和 `totalMs` 以本地 Session 开始至首条正文和流结束为准，用最近秩计算 p50/p95，缺测不补零，`measured` 列出有效样本数。`calls` 包含失败调用，每次流订阅算一次。`knownTokens` 仅合计可信用量，`unknownCalls` 单列缺失次数。`degradedRate` 以主机记录降级或执行失败的轮次除以总轮数。
+- 按[产品门槛](site-chat-understanding.md#4-如何判断值得上线)人工评审 M2。候选主样本理解率至少 95%，完整盲评至少 81/90 组通过，主样本和镜像均无关键错误。核对每类差异、首段 p95 增幅建议不超过 1000 ms、纯统计两种身份都零模型调用。任务成功退出只表示评测执行结束。

@@ -42,6 +42,7 @@ public final class BookCitationRenderer {
     public static final class Stream {
         private final HashMap<String, CitationCandidate> allowed = new HashMap<>();
         private final Predicate<String> allowsAnswer;
+        private final Predicate<String> allowsAdvice;
         private final LinkedHashMap<String, Citation> used = new LinkedHashMap<>();
         private final List<String> marked = new ArrayList<>();
         private final List<String> plain = new ArrayList<>();
@@ -50,6 +51,11 @@ public final class BookCitationRenderer {
         private boolean blocked;
 
         public Stream(List<CitationCandidate> candidates, Predicate<String> allowsAnswer) {
+            this(candidates, allowsAnswer, text -> true);
+        }
+
+        public Stream(List<CitationCandidate> candidates, Predicate<String> allowsAnswer, Predicate<String> allowsAdvice) {
+            this.allowsAdvice = allowsAdvice;
             for (int i = 0; i < candidates.size(); i++) allowed.put("E" + (i + 1), candidates.get(i));
             this.allowsAnswer = allowsAnswer;
         }
@@ -75,7 +81,9 @@ public final class BookCitationRenderer {
             }
             String text = paragraph.text().strip();
             // A copied passage can run across a paragraph boundary, so the guard sees the whole answer so far.
-            if (!allowsAnswer.test(String.join("\n\n", plain) + (plain.isEmpty() ? "" : "\n\n") + text)) {
+            String draft = String.join("\n\n", plain) + (plain.isEmpty() ? "" : "\n\n") + text;
+            if (!allowsAdvice.test(draft)) return null;
+            if (!allowsAnswer.test(draft)) {
                 blocked = true;
                 stopped = true;
                 return null;

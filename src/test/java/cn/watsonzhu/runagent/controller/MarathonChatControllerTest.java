@@ -8,6 +8,19 @@ import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+
+import cn.watsonzhu.runagent.config.RagProperties;
+import cn.watsonzhu.runagent.evidence.EvidenceTestSupport;
+import cn.watsonzhu.runagent.evidence.ForecastRequest;
+import cn.watsonzhu.runagent.mcp.McpCatalog;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics;
+import cn.watsonzhu.runagent.rag.KnowledgeSearchService;
+import cn.watsonzhu.runagent.service.AdviceCandidate;
+import cn.watsonzhu.runagent.service.AdvicePlanner;
+import cn.watsonzhu.runagent.service.SiteChatIntentRouter;
+import cn.watsonzhu.runagent.service.SiteChatRoute;
+import org.springframework.ai.tool.ToolCallback;
 
 import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
@@ -31,6 +44,130 @@ class MarathonChatControllerTest {
     private final MarathonService marathons = mock(MarathonService.class);
     private final WebTestClient client = WebTestClient.bindToController(new PrivateChatController(agent, TOKEN,
             evidence, true, 10, new MarathonChat(marathons, CLOCK))).build();
+
+    private ForecastRequest raceRequest(String question) {
+        var clock = Clock.fixed(Instant.parse("2026-12-26T05:21:00Z"), ZoneOffset.UTC);
+        var race = new MarathonChat(marathons, clock).query(question, AdviceContext.NONE, false).orElseThrow();
+        var plan = AdvicePlanner.resolve(question, List.of(), new AdviceContext("北京", null), Optional.empty());
+        return race.forecast(plan);
+    }
+
+    @Test
+    void verifiedRaceCannotReactivateConflictingWindows() {
+        calendar(LocalTime.of(8, 30));
+        for (var question : List.of("重庆半马上午还是下午的天气", "重庆半马上午八点还是九点的天气", "重庆半马25点天气")) {
+            var request = raceRequest(question);
+            assertThat(request.ready()).as(question).isFalse();
+            assertThat(request.day()).isEqualTo(ForecastRequest.Day.UNRESOLVED);
+            assertThat(request.city()).isEqualTo("重庆");
+        }
+    }
+
+    @Test
+    void verifiedStartTimeRequiresTheSameDateAndDoesNotOverrideExplicitPeriods() {
+        calendar(LocalTime.of(8, 30));
+        var start = raceRequest("明天重庆半马发枪时天气怎么样");
+        assertThat(start.kind()).isEqualTo(ForecastRequest.Kind.HOUR);
+        assertThat(start.time()).isEqualTo(LocalTime.of(8, 30));
+        assertThat(start.resolveDate(LocalDate.parse("2026-12-26"))).isEqualTo(LocalDate.parse("2026-12-27"));
+        assertThat(raceRequest("后天重庆半马发枪时天气怎么样").ready()).isFalse();
+        assertThat(raceRequest("重庆半马全天天气怎么样").kind()).isEqualTo(ForecastRequest.Kind.DAY);
+        assertThat(raceRequest("明天重庆半马全天的天气").kind()).isEqualTo(ForecastRequest.Kind.DAY);
+        assertThat(raceRequest("重庆半马比赛上午天气怎么样").window()).isEqualTo(ForecastRequest.Window.RACE_MORNING);
+        assertThat(raceRequest("明天重庆半马上午天气怎么样").window()).isEqualTo(ForecastRequest.Window.RACE_MORNING);
+    }
+
+    @Test
+    void morningReferenceDoesNotReplaceTheRequestedGunTime() {
+        calendar(LocalTime.of(8, 30));
+        var start = raceRequest("明早重庆半马发枪时天气怎么样");
+        assertThat(start.kind()).isEqualTo(ForecastRequest.Kind.HOUR);
+        assertThat(start.time()).isEqualTo(LocalTime.of(8, 30));
+        assertThat(start.window()).isNull();
+        assertThat(raceRequest("后天早上重庆半马发枪时天气怎么样").ready()).isFalse();
+        assertThat(raceRequest("明早重庆半马整个上午天气怎么样").window()).isEqualTo(ForecastRequest.Window.RACE_MORNING);
+        assertThat(raceRequest("重庆半马发枪时和整个上午天气怎么样").window())
+                .isEqualTo(ForecastRequest.Window.RACE_MORNING);
+    }
+
+    @Test
+    void verifiedGunTimeMustMatchTheRequestedPartOfTheRaceDay() {
+        calendar(LocalTime.of(15, 0));
+        var morning = raceRequest("明早重庆半马发枪时天气怎么样");
+        assertThat(morning.ready()).isFalse();
+        assertThat(morning.day()).isEqualTo(ForecastRequest.Day.UNRESOLVED);
+        assertThat(morning.time()).isNull();
+        var afternoon = raceRequest("明天下午重庆半马发枪时天气怎么样");
+        assertThat(afternoon.ready()).isTrue();
+        assertThat(afternoon.time()).isEqualTo(LocalTime.of(15, 0));
+        assertThat(afternoon.window()).isNull();
+    }
+
+    @Test
+    void earlyMorningStartIsValidEvenBeforeTheFirstWindowSample() {
+        calendar(LocalTime.of(6, 30));
+        assertThat(raceRequest("明早重庆半马发枪时天气怎么样").time()).isEqualTo(LocalTime.of(6, 30));
+        assertThat(raceRequest("明天下午重庆半马发枪时天气怎么样").ready()).isFalse();
+    }
+
+    @Test
+    void missingGunTimeCannotBePresentedAsAFullDayForecast() {
+        calendar(null);
+        assertThat(raceRequest("重庆半马发枪时天气怎么样").ready()).isFalse();
+        assertThat(raceRequest("明早重庆半马发枪时天气怎么样").ready()).isFalse();
+    }
+
+    @Test
+    void unverifiedRaceCannotBorrowTheUiCity() {
+        var question = "明天半马比赛上午天气怎么样？";
+        var advice = new AdviceCandidate(null, null, null,
+                new AdviceCandidate.TextRef(0, "半马"), null, null, null,
+                List.of(), null, null, null, null, null, null);
+        var decision = new SiteChatIntentRouter.Decision(SiteChatRoute.Intent.PERSONAL_TRAINING_DECISION,
+                null, false, true, null, null, advice);
+        var plan = AdvicePlanner.resolve(question, List.of(),
+                new AdviceContext("北京", null), Optional.of(decision));
+        var race = new MarathonChat.Reply("待核实", "", false, new AdviceContext("上海", null), "");
+        assertThat(race.forecast(plan).ready()).isFalse();
+        assertThat(race.forecast(plan).city()).isNull();
+    }
+
+    @Test
+    void raceShortcutKeepsExplicitWindow() {
+        calendar(LocalTime.of(8, 30));
+        var router = mock(SiteChatIntentRouter.class);
+        when(router.mode()).thenReturn(SiteChatRoute.Mode.WEATHER);
+        var catalog = mock(McpCatalog.class);
+        var search = mock(ToolCallback.class);
+        var forecast = mock(ToolCallback.class);
+        when(catalog.findTool("weather", "openmeteo_search_locations")).thenReturn(Optional.of(search));
+        when(catalog.findTool("weather", "openmeteo_get_forecast")).thenReturn(Optional.of(forecast));
+        when(search.call(any(), any())).thenReturn("""
+                {"results":[{"name":"重庆","latitude":30,"longitude":106,"timezone":"Asia/Shanghai"}]}
+                """);
+        when(forecast.call(any(), any())).thenReturn("""
+                {"hourly":{"time":["2026-12-27T07:00","2026-12-27T08:00","2026-12-27T09:00","2026-12-27T10:00"],
+                    "temperature_2m":[8,9,10,11]}}
+                """);
+        var clock = Clock.fixed(Instant.parse("2026-12-26T05:21:00Z"), ZoneOffset.UTC);
+        var metrics = SiteChatMetrics.defaultRegistry();
+        var service = EvidenceTestSupport.synthetic(mock(KnowledgeSearchService.class), mock(RagProperties.class),
+                metrics, catalog, clock);
+        try {
+            var api = WebTestClient.bindToController(new PrivateChatController(agent, TOKEN, service, true, 10,
+                    Optional.of(new MarathonChat(marathons, clock)), null, metrics, router)).build();
+            api.post().uri("/api/v1/chat").header("Content-Type", "application/json")
+                    .bodyValue(Map.of("message", "重庆半马比赛上午天气怎么样？", "context", Map.of("city", "北京")))
+                    .exchange().expectStatus().isOk().expectBody()
+                    .jsonPath("$.content").value(String.class, text -> assertThat(text)
+                            .contains("07、08、09、10 时", "8–11°C").doesNotContain("北京"))
+                    .jsonPath("$.evidence.weather.validAt").isEqualTo("2026-12-27T07:00");
+            verify(search).call(contains("重庆"), any());
+            verify(forecast).call(contains("hourly_variables"), any());
+        } finally {
+            EvidenceTestSupport.close(service);
+        }
+    }
 
     @Test
     void verifiedOwnerStatusAloneControlsTheReadOnlyBoundary() {

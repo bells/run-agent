@@ -4,6 +4,11 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
+import cn.watsonzhu.runagent.evidence.ForecastRequest;
+import cn.watsonzhu.runagent.evidence.TopicEvidence;
+import cn.watsonzhu.runagent.service.AdviceCandidate.Topic;
+import cn.watsonzhu.runagent.service.AdvicePlan;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Weather;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Bundle;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
 import cn.watsonzhu.runagent.marathon.MarathonChat.EvidenceOutcome;
@@ -71,6 +76,28 @@ public final class SiteChatMetrics {
     public void cited(CitedOutcome outcome) {
         meters.counter("runagent.chat.cited_answer", "outcome", label(outcome)).increment();
         if (outcome != CitedOutcome.PARSED) degraded(Stage.MODEL);
+    }
+
+    public enum UnderstandingOutcome {
+        ACCEPTED, REDACTED, PERMIT_REJECTED, TIMEOUT, PROVIDER_ERROR, INVALID_SCHEMA, SEMANTIC_REJECTED
+    }
+
+    public void plan(AdvicePlan plan) {
+        meters.counter("runagent.chat.advice.plan", "reason", label(plan.reason())).increment();
+    }
+
+    public void coverage(Topic topic, TopicEvidence.Status status) {
+        meters.counter("runagent.chat.topic.coverage", "topic", label(topic), "status", label(status)).increment();
+    }
+
+    public void forecast(ForecastRequest.Kind kind, Weather card) {
+        String outcome = card.failure() != null ? label(card.failure()) : label(card.status());
+        meters.counter("runagent.chat.forecast.plan", "kind", label(kind), "outcome", outcome).increment();
+    }
+
+    public void understanding(UnderstandingOutcome outcome) {
+        meters.counter("runagent.chat.understanding", "outcome", label(outcome)).increment();
+        if (outcome != UnderstandingOutcome.ACCEPTED) degraded(Stage.SITE_INTENT_MODEL);
     }
 
     public enum Stage { ROUTE, SITE_INTENT_MODEL, INTENT_MODEL, RACE, RACE_SEARCH, RACE_EXTRACT, OWNER_STATS, BOOKS, WEATHER, WEB_SEARCH, MODEL }

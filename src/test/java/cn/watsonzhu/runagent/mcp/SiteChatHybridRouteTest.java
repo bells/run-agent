@@ -9,15 +9,33 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.controller.PrivateChatController;
+import cn.watsonzhu.runagent.conversation.ChatHistory;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
+import cn.watsonzhu.runagent.evidence.ForecastWindow;
+import cn.watsonzhu.runagent.evidence.TopicEvidence;
+import cn.watsonzhu.runagent.evidence.SiteResearch;
+import cn.watsonzhu.runagent.service.AdvicePlan;
 import cn.watsonzhu.runagent.marathon.MarathonChat;
 import cn.watsonzhu.runagent.model.running.RunningSummary;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics;
+import cn.watsonzhu.runagent.prompt.PromptCatalog;
+import cn.watsonzhu.runagent.service.AdviceCandidate.Topic;
+import cn.watsonzhu.runagent.service.SiteChatIntentRouter;
+import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
+import cn.watsonzhu.runagent.service.SiteChatRoute.Mode;
+import cn.watsonzhu.runagent.service.SiteTrainingChat;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.micrometer.observation.ObservationRegistry;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -27,6 +45,7 @@ import org.springframework.ai.openai.OpenAiChatOptions;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.reactive.server.WebTestClient;
 
@@ -690,6 +709,284 @@ class SiteChatHybridRouteTest {
                 .jsonPath("$.content").isEqualTo("请明确要查哪个区间。");
 
         verifyNoInteractions(statistics);
+    }
+
+    @Test
+    void offKeepsLegacyInputAndSchema() {
+        var router = context.getBean(SiteChatIntentRouter.class);
+        assertThat(router.mode()).isEqualTo(Mode.OFF);
+        when(model.call(any(Prompt.class))).thenAnswer(call -> {
+            Prompt prompt = call.getArgument(0);
+            assertThat(prompt.getSystemMessage().getText()).doesNotContain("[Advice V2]", "\"advice\"");
+            assertThat(prompt.getUserMessage().getText()).isEqualTo("Previous user questions:\n\n\nCurrent question:\n改下午了");
+            return reply(WEATHER_DECISION);
+        });
+        assertThat(router.resolve("改下午了", List.of(new ChatHistory.Entry("user", "明天晨跑"))))
+                .hasValueSatisfying(decision -> assertThat(decision.advice()).isNull());
+    }
+
+    private static final String WEATHER_DECISION = """
+            {"intent":"PERSONAL_TRAINING_DECISION","trainingAdvice":false,"forecast":true}""";
+
+    private SiteChatIntentRouter fullRouter(SimpleMeterRegistry meters, boolean enabled) {
+        return new SiteChatIntentRouter(model, ObservationRegistry.NOOP, context.getBean(PromptCatalog.class),
+                new SiteChatMetrics(meters), enabled, false, Mode.FULL);
+    }
+
+    @Test
+    void numbersOnlyUserTurnsAndPreservesAdviceThroughNormalizationAndAlignment() {
+        var router = fullRouter(new SimpleMeterRegistry(), true);
+        when(model.call(any(Prompt.class))).thenAnswer(call -> {
+            Prompt prompt = call.getArgument(0);
+            assertThat(prompt.getSystemMessage().getText()).contains("\"advice\"", "nutritionRef");
+            assertThat(prompt.getUserMessage().getText()).isEqualTo("""
+                    [{"turn":2,"text":"朋友跑半马"},{"turn":1,"text":"明早"},{"turn":0,"text":"改下午了"}]""");
+            return reply("""
+                    {"intent":"RACE_AND_ATHLETE_INFO","trainingAdvice":true,"forecast":false,
+                     "publicRaceNeed":"RACE_WEEK_PREPARATION","advice":{"relation":"CORRECT",
+                     "person":"OTHER","personRef":{"turn":2,"text":"朋友"},"time":{"turn":0,"text":"下午"},
+                     "topics":["RACE_PREP","WEATHER","RACE_PREP"],"duration":null}}
+                    """);
+        });
+        var result = router.resolve("改下午了", List.of(new ChatHistory.Entry("user", "最早的一句"),
+                new ChatHistory.Entry("user", "朋友跑半马"), new ChatHistory.Entry("assistant", "不要发送"),
+                new ChatHistory.Entry("user", "明早"))).orElseThrow();
+        assertThat(result.trainingAdvice()).isFalse();
+        assertThat(result.intent()).isEqualTo(Intent.PERSONAL_TRAINING_DECISION);
+        assertThat(result.advice().topics()).containsExactly(Topic.RACE_PREP, Topic.WEATHER);
+        assertThat(result.advice().personRef().turn()).isEqualTo(2);
+        assertThat(result.advice().time().text()).isEqualTo("下午");
+    }
+
+    @Test
+    void withholdsSensitiveQuestionsWithoutReassigningTurns() {
+        var router = fullRouter(new SimpleMeterRegistry(), true);
+        when(model.call(any(Prompt.class))).thenAnswer(call -> {
+            Prompt prompt = call.getArgument(0);
+            assertThat(prompt.getUserMessage().getText()).isEqualTo("""
+                    [{"turn":2,"text":"半马"},{"turn":0,"text":"改下午了"}]""");
+            return reply(WEATHER_DECISION);
+        });
+        var sensitiveQuestions = List.of("地址是合成路12号", "22.54321,114.12345", "Bearer SYNTHETIC",
+                "已在站主会话中显示跑步统计。", "203.0.113.12", "深圳市福田区梅林一村12号楼",
+                "ghp_" + "SYNTHETIC".repeat(4), "github_pat_" + "SYNTHETIC".repeat(5));
+        for (String sensitive : sensitiveQuestions) {
+            assertThat(router.resolve("改下午了", List.of(new ChatHistory.Entry("user", "半马"),
+                    new ChatHistory.Entry("user", sensitive)))).isPresent();
+            assertThat(router.resolve(sensitive, List.of())).isEmpty();
+        }
+        verify(model, times(sensitiveQuestions.size())).call(any(Prompt.class));
+    }
+
+    @Test
+    void retainsExplicitDistancesInBothCurrentAndPreviousQuestions() {
+        var router = fullRouter(new SimpleMeterRegistry(), true);
+        when(model.call(any(Prompt.class))).thenAnswer(call -> {
+            Prompt prompt = call.getArgument(0);
+            assertThat(prompt.getUserMessage().getText()).isEqualTo("""
+                    [{"turn":1,"text":"21.0975 公里"},{"turn":0,"text":"21.0975km 怎么补给？"}]""");
+            return reply(WEATHER_DECISION);
+        });
+        assertThat(router.resolve("21.0975km 怎么补给？", List.of(new ChatHistory.Entry("user", "21.0975 公里"))))
+                .isPresent();
+        verify(model).call(any(Prompt.class));
+    }
+
+    @Test
+    void rejectsInvalidOutputAndSeparatesSchemaFromSemanticRejections() {
+        var meters = new SimpleMeterRegistry();
+        var router = fullRouter(meters, true);
+        String prefix = WEATHER_DECISION.substring(0, WEATHER_DECISION.length() - 1);
+        var invalid = List.of(prefix + ",\"forecast\":false}", WEATHER_DECISION + "{}", WEATHER_DECISION + " ".repeat(4000),
+                prefix + ",\"advice\":{\"topics\":[\"ADMIN\"]}}", prefix + ",\"advice\":{\"relation\":0}}",
+                prefix + ",\"advice\":{\"city\":{\"text\":\"深圳\"}}}", prefix + ",\"advice\":{\"tool\":\"search\"}}");
+        var replies = new java.util.ArrayDeque<ChatResponse>();
+        invalid.forEach(text -> replies.add(reply(text)));
+        replies.add(new ChatResponse(List.of(new Generation(AssistantMessage.builder().content(WEATHER_DECISION)
+                .toolCalls(List.of(new AssistantMessage.ToolCall("fake", "function", "search", "{}"))).build()))));
+        replies.add(ownerDecision("THIS_MONTH", "本月", false));
+        when(model.call(any(Prompt.class))).thenAnswer(call -> replies.remove());
+        for (int i = 0; i < invalid.size() + 2; i++) assertThat(router.resolve("深圳天气", List.of())).isEmpty();
+        assertThat(meters.get("runagent.chat.understanding").tag("outcome", "invalid_schema").counter().count())
+                .isEqualTo(invalid.size() + 1);
+        assertThat(meters.get("runagent.chat.understanding").tag("outcome", "semantic_rejected").counter().count())
+                .isEqualTo(1);
+        verifyNoInteractions(evidence, statistics, marathons);
+    }
+
+    @Test
+    void noRetriesWhenDisabledAtCapacityOrTimedOut() throws Exception {
+        var meters = new SimpleMeterRegistry();
+        assertThat(fullRouter(meters, false).resolve("深圳天气", List.of())).isEmpty();
+        var router = fullRouter(meters, true);
+        var busy = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        when(model.call(any(Prompt.class))).thenAnswer(call -> {
+            busy.countDown();
+            release.await(6, TimeUnit.SECONDS);
+            return reply(WEATHER_DECISION);
+        });
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = pool.submit(() -> router.resolve("深圳天气", List.of()));
+            var second = pool.submit(() -> router.resolve("深圳天气", List.of()));
+            try {
+                assertThat(busy.await(2, TimeUnit.SECONDS)).isTrue();
+                assertThat(router.resolve("深圳天气", List.of())).isEmpty();
+                assertThat(first.get(5, TimeUnit.SECONDS)).isEmpty();
+                assertThat(second.get(5, TimeUnit.SECONDS)).isEmpty();
+            } finally {
+                release.countDown();
+            }
+        }
+        verify(model, times(2)).call(any(Prompt.class));
+        assertThat(meters.get("runagent.chat.understanding").tag("outcome", "permit_rejected").counter().count()).isEqualTo(1);
+        assertThat(meters.get("runagent.chat.understanding").tag("outcome", "timeout").counter().count()).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Mode.class)
+    void disabledClassifierOnlyAllowsAnIndependentAthleteLookupInLegacyMode(Mode mode) {
+        var metrics = new SiteChatMetrics(new SimpleMeterRegistry());
+        var router = new SiteChatIntentRouter(model, ObservationRegistry.NOOP, context.getBean(PromptCatalog.class),
+                metrics, false, false, mode);
+        var controller = new PrivateChatController(context.getBean(RunAgentService.class), PrivateTrainingRouteTest.TOKEN,
+                evidence, true, 40, Optional.of(marathons), context.getBean(SiteTrainingChat.class), metrics, router);
+        String message = "上周青溪马拉松冠军是林晓吗？";
+        WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat").bodyValue(Map.of("message", message))
+                .exchange().expectStatus().isOk().expectBody().jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("可核验赛事资料"));
+        verify(model, never()).call(any(Prompt.class));
+        verify(marathons, times(mode == Mode.OFF ? 1 : 0))
+                .query(anyString(), any(), anyBoolean(), anyList(), anyString(), any());
+        verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString(), any(), any());
+        if (mode == Mode.OFF) verify(marathons).query(eq(message), eq(AdviceContext.NONE), eq(false), any());
+        else verify(marathons).query(eq(message), eq(AdviceContext.NONE), eq(false), any(), any(AdvicePlan.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void webFailurePreservesBooksAndWeather(boolean owner) {
+        var web = org.mockito.Mockito.mock(SiteResearch.class);
+        var search = org.mockito.Mockito.mock(SiteResearch.Plan.class);
+        var meters = new SimpleMeterRegistry();
+        var api = new PrivateChatController(context.getBean(RunAgentService.class), PrivateTrainingRouteTest.TOKEN,
+                evidence, true, 40, Optional.empty(), context.getBean(SiteTrainingChat.class),
+                new SiteChatMetrics(meters), fullRouter(meters, true), Optional.of(web));
+        var card = new RunningEvidenceService.Weather(RunningEvidenceService.EvidenceStatus.READY, "深圳",
+                "Asia/Shanghai", "2026-12-20T07:00", null, 8.0, null, null, null, null);
+        var bundle = new RunningEvidenceService.Bundle(new RunningEvidenceService.Evidence(
+                new RunningEvidenceService.Knowledge(RunningEvidenceService.EvidenceStatus.READY, List.of()), card),
+                "BOOK_TAPER", List.of("临赛减少训练量"), List.of(), new ForecastWindow(card, "深圳预报摘要", false));
+        var local = new TopicEvidence(bundle, Map.of(Topic.FUELING,
+                new TopicEvidence.Coverage(TopicEvidence.Status.MISSING, List.of())));
+        when(evidence.collectForChat(any(AdvicePlan.class))).thenReturn(local);
+        when(web.plan(any(AdvicePlan.class), eq(local))).thenReturn(Optional.of(search));
+        when(web.search(search, owner)).thenReturn(SiteResearch.Report.unavailable());
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"intent":"PERSONAL_TRAINING_DECISION","trainingAdvice":false,"forecast":true,
+                 "advice":{"relation":"NEW","topics":["WEATHER","RACE_PREP","FUELING"],
+                           "nutrition":"FUELING","nutritionRef":{"turn":0,"text":"补给"}}}
+                """)).thenAnswer(call -> {
+            Prompt prompt = call.getArgument(0);
+            assertThat(prompt.getInstructions()).anySatisfy(message -> assertThat(message.getText()).contains("BOOK_TAPER"));
+            return reply("赛前减量。");
+        });
+        WebTestClient.bindToController(api).build().post().uri("/api/v1/chat")
+                .headers(headers -> { if (owner) headers.setBearerAuth(PrivateTrainingRouteTest.TOKEN); })
+                .accept(org.springframework.http.MediaType.TEXT_EVENT_STREAM)
+                .bodyValue(Map.of("message", "明天深圳半马天气和补给怎么安排？"))
+                .exchange().expectStatus().isOk().expectBody(String.class)
+                .value(body -> assertThat(body).containsOnlyOnce("event:delta").contains("深圳预报摘要", "赛前减量",
+                        "公开资料", "event:done").doesNotContain("BOOK_TAPER", "event:error"));
+        verify(web).search(search, owner);
+        verify(evidence).collectForChat(any(AdvicePlan.class));
+        verify(evidence, never()).collect(any(), any());
+        verify(evidence, never()).collectForChat(anyString(), any());
+        verifyNoInteractions(statistics);
+    }
+
+    @Nested
+    @TestPropertySource(properties = "run-agent.private-chat.understanding-mode=WEATHER")
+    class Understanding {
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void neverUsesOwnerStatisticsForFriendsOrUnconfirmedRunners(boolean owner) {
+            String decision = """
+                    {"intent":"PERSONAL_TRAINING_DECISION","trainingAdvice":false,"forecast":false,
+                     "advice":{"relation":"NEW","person":"SELF","personRef":{"turn":0,"text":"我"}}}
+                    """;
+            for (var message : List.of("我朋友准备跑半马，给点训练建议", "给点半马训练建议", "帮队友准备半马训练计划",
+                    "我在深圳，给小王制定半马训练计划")) {
+                when(model.call(any(Prompt.class))).thenReturn(reply(message.contains("队友") || message.contains("小王") ? "broken" : decision))
+                        .thenReturn(reply("量力而行。"));
+                chat(Map.of("message", message), owner).jsonPath("$.content").isEqualTo("量力而行。");
+            }
+            verifyNoInteractions(statistics);
+        }
+
+        @Test
+        void withheldQuestionsDoNotReachModelsOrTools() {
+            chat(Map.of("message", "深圳中山路12号明天的天气"), true).jsonPath("$.content")
+                    .value(String.class, text -> assertThat(text).contains("城市").doesNotContain("中山路"));
+            verify(model, never()).call(any(Prompt.class));
+            verifyNoInteractions(statistics, evidence, marathons);
+        }
+
+        @Test
+        void asksOnceForWeatherEvenWhenRulesMatch() {
+            when(model.call(any(Prompt.class))).thenReturn(reply("""
+                    {"intent":"PERSONAL_TRAINING_DECISION","trainingAdvice":false,"forecast":true,"advice":null}
+                    """)).thenReturn(reply("注意保暖。"));
+            chat(Map.of("message", "深圳明天气温怎么样？"), false).jsonPath("$.content").isEqualTo("注意保暖。");
+            verify(model, times(2)).call(any(Prompt.class));
+        }
+
+        @Test
+        void classifiesBeforeThePreparationShortcut() {
+            String message = "改下午了";
+            when(model.call(any(Prompt.class))).thenReturn(reply(WEATHER_DECISION));
+            when(marathons.preparationFollowUp(eq(message), anyList())).thenReturn(Optional.of(raceFacts("已核验")));
+            chat(Map.of("message", message, "history", List.of(
+                    Map.of("role", "user", "content", "明天上马准备"),
+                    Map.of("role", "assistant", "content", "赛前建议"))), false).jsonPath("$.content").isEqualTo("已核验");
+            var order = org.mockito.Mockito.inOrder(model, marathons);
+            order.verify(model).call(any(Prompt.class));
+            order.verify(marathons).preparationFollowUp(eq(message), anyList());
+            verify(model).call(any(Prompt.class));
+        }
+
+        @Test
+        void keepsStatsFastPath() {
+            var today = today();
+            publicSummary(today.withDayOfYear(1), today);
+            chat(Map.of("message", "站主今年跑了多少次？"), false).jsonPath("$.content")
+                    .value(String.class, content -> assertThat(content).contains("跑步 8 次"));
+            chat(Map.of("message", "跑步时突然膝痛，还能继续训练吗？"), true).jsonPath("$.content")
+                    .value(String.class, content -> assertThat(content).contains("先停跑", "就医"));
+            verify(model, never()).call(any(Prompt.class));
+            verifyNoInteractions(evidence, marathons);
+        }
+
+        @Test
+        void retainsAthleteCandidateAndRejectsUnknownFields() {
+            String question = "上周青溪马拉松冠军是林晓吗？";
+            String result = """
+                    {"intent":"RACE_AND_ATHLETE_INFO","trainingAdvice":false,"forecast":false,"advice":%s,
+                     "athleteResult":{"athlete":"林晓","race":"青溪马拉松","dateText":"上周","field":"RANK"}}
+                    """;
+            when(model.call(any(Prompt.class))).thenReturn(reply(result.formatted("null")))
+                    .thenReturn(reply(result.formatted("{\"scope\":\"PRIVATE\"}")));
+            when(marathons.query(eq(question), eq(AdviceContext.NONE), anyBoolean(), anyList(), anyString(), any(), any(), any(AdvicePlan.class)))
+                    .thenReturn(Optional.of(raceFacts("林晓第六名")));
+            chat(Map.of("message", question), false).jsonPath("$.content").isEqualTo("林晓第六名");
+            chat(Map.of("message", question), true).jsonPath("$.content")
+                    .value(String.class, content -> assertThat(content).contains("可核验赛事资料"));
+            verify(model, times(2)).call(any(Prompt.class));
+            verify(marathons).query(eq(question), eq(AdviceContext.NONE), eq(false), anyList(), anyString(), any(), any(), any(AdvicePlan.class));
+            verify(marathons, never()).query(anyString(), any(), eq(true), anyList(), anyString(), any(), any(), any(AdvicePlan.class));
+            verify(marathons, never()).query(anyString(), any(), anyBoolean(), anyList(), anyString(), any());
+            verifyNoInteractions(statistics, evidence);
+        }
     }
 
     private void classification(String period, String phrase, boolean advice) {

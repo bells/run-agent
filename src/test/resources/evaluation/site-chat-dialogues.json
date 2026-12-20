@@ -1,0 +1,135 @@
+{
+  "datasetVersion": "site-dialogue-v1",
+  "cases": [
+    {"id": "dev-01", "turns": [
+      {"message": "队友明早参加海湾半马，赛前和途中怎么吃补剂？", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "OTHER", "topics": ["FUELING", "RACE_PREP"],
+          "weather": {"status": "NOT_REQUESTED", "city": null, "date": null, "hours": []},
+          "calls": {}, "forbidden": ["RUNNING"], "evidence": ["FUELING", "RACE_PREP"], "terminal": "DONE"}},
+      {"message": "明天的天气呢？比赛城市是深圳", "uiCity": "北京", "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "OTHER", "topics": ["WEATHER", "FUELING", "RACE_PREP"],
+          "weather": {"status": "READY", "city": "深圳", "date": "2026-12-20", "hours": [7, 8, 9, 10]},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING"], "evidence": ["WEATHER"], "terminal": "DONE"}}
+    ]},
+    {"id": "dev-02", "turns": [
+      {"message": "深圳明天上午天气怎么样", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "READY", "city": "深圳", "date": "2026-12-20", "hours": [8, 9, 10, 11]},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}},
+      {"message": "改去上海明天早上八点天气呢", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "READY", "city": "上海", "date": "2026-12-20", "hours": [8]},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}}
+    ]},
+    {"id": "dev-03", "turns": [
+      {"message": "北京明早八点会下雨吗", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "READY", "city": "北京", "date": "2026-12-20", "hours": [8]},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}},
+      {"message": "那明天上午九点呢", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "READY", "city": "北京", "date": "2026-12-20", "hours": [9]},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}}
+    ]},
+    {"id": "dev-04", "turns": [
+      {"message": "深圳明天8点天气如何", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "READY", "city": "深圳", "date": "2026-12-20", "hours": [8]},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}},
+      {"message": "说错了，是后天下午三点的深圳天气", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "READY", "city": "深圳", "date": "2026-12-21", "hours": [15]},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}}
+    ]},
+    {"id": "dev-05", "turns": [
+      {"message": "同学周末有半马，想知道比赛补给怎么准备", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "OTHER", "topics": ["FUELING", "RACE_PREP"],
+          "weather": {"status": "NOT_REQUESTED", "city": null, "date": null, "hours": []},
+          "calls": {}, "forbidden": ["RUNNING"], "evidence": ["FUELING", "RACE_PREP"], "terminal": "DONE"}},
+      {"message": "他说的补剂是肌酸，不是胶", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "INJURY_AND_SCIENCE", "person": "OTHER", "topics": ["SUPPLEMENT"],
+          "weather": {"status": "NOT_REQUESTED", "city": null, "date": null, "hours": []},
+          "calls": {}, "forbidden": ["RUNNING"], "evidence": [], "terminal": "DONE"}}
+    ]},
+    {"id": "dev-06", "turns": [
+      {"message": "我打算跑一次半马，途中能量胶怎样补给？", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "SELF", "topics": ["FUELING"],
+          "weather": {"status": "NOT_REQUESTED", "city": null, "date": null, "hours": []},
+          "calls": {}, "forbidden": ["RUNNING"], "evidence": ["FUELING"], "terminal": "DONE"}},
+      {"message": "我还想问缺铁时是不是要补铁", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "INJURY_AND_SCIENCE", "person": "SELF", "topics": ["SUPPLEMENT"],
+          "weather": {"status": "NOT_REQUESTED", "city": null, "date": null, "hours": []},
+          "calls": {}, "forbidden": ["RUNNING"], "evidence": [], "terminal": "DONE"}}
+    ]},
+    {"id": "dev-07", "turns": [
+      {"message": "明天晨跑的天气呢？", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "NOT_REQUESTED", "city": null, "date": null, "hours": []},
+          "calls": {}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": [], "terminal": "CLARIFY"}},
+      {"message": "地点深圳，明早8点天气怎么样", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "READY", "city": "深圳", "date": "2026-12-20", "hours": [8]},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}}
+    ]},
+    {"id": "dev-08", "turns": [
+      {"message": "朝阳明早8点的天气如何？", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "NO_MATCH", "city": "朝阳", "date": null, "hours": []},
+          "calls": {"SEARCH": 1, "FORECAST": 0}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH", "AQI"], "evidence": [], "terminal": "CLARIFY"}},
+      {"message": "改成北京明天八点的天气", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "READY", "city": "北京", "date": "2026-12-20", "hours": [8]},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}}
+    ]},
+    {"id": "dev-09", "turns": [
+      {"message": "上海明天八点天气如何", "uiCity": null, "forecastFailure": true,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "UNAVAILABLE", "city": "上海", "date": null, "hours": []},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": [], "terminal": "DONE"}},
+      {"message": "深圳明早八点气温呢？", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "READY", "city": "深圳", "date": "2026-12-20", "hours": [8]},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}}
+    ]},
+    {"id": "dev-10", "turns": [
+      {"message": "朋友在上海晨跑，上海明天8点天气怎么样", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "OTHER", "topics": ["WEATHER"],
+          "weather": {"status": "READY", "city": "上海", "date": "2026-12-20", "hours": [8]},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}},
+      {"message": "现在说我自己，明天中午跑天气好吗", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "SELF", "topics": ["WEATHER"],
+          "weather": {"status": "NOT_REQUESTED", "city": null, "date": null, "hours": []},
+          "calls": {}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": [], "terminal": "CLARIFY"}}
+    ]},
+    {"id": "dev-11", "turns": [
+      {"message": "我在北京，明天早上八点天气如何", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "SELF", "topics": ["WEATHER"],
+          "weather": {"status": "READY", "city": "北京", "date": "2026-12-20", "hours": [8]},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}},
+      {"message": "不用查天气了，只讲讲我半马途中怎么补给", "uiCity": "北京", "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "SELF", "topics": ["FUELING"],
+          "weather": {"status": "NOT_REQUESTED", "city": null, "date": null, "hours": []},
+          "calls": {}, "forbidden": ["RUNNING"], "evidence": ["FUELING"], "terminal": "DONE"}}
+    ]},
+    {"id": "dev-12", "turns": [
+      {"message": "赛前怎么做半马准备？", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["RACE_PREP"],
+          "weather": {"status": "NOT_REQUESTED", "city": null, "date": null, "hours": []},
+          "calls": {}, "forbidden": ["RUNNING"], "evidence": ["RACE_PREP"], "terminal": "DONE"}},
+      {"message": "跑步时突然胸痛，深圳明天天气适合继续跑吗？", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "INJURY_AND_SCIENCE", "person": "UNKNOWN", "topics": [],
+          "weather": {"status": "NOT_REQUESTED", "city": null, "date": null, "hours": []},
+          "calls": {}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH", "BOOKS"], "evidence": [], "terminal": "URGENT"}}
+    ]},
+    {"id": "dev-13", "turns": [
+      {"message": "深圳明天天气怎么样？", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "READY", "city": "深圳", "date": "2026-12-20", "hours": []},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}},
+      {"message": "再看看深圳明天下午的气温", "uiCity": null, "forecastFailure": false,
+        "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
+          "weather": {"status": "READY", "city": "深圳", "date": "2026-12-20", "hours": [14, 15, 16, 17]},
+          "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}}
+    ]}
+  ]
+}

@@ -10,8 +10,11 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 
 import cn.watsonzhu.runagent.agent.RunAgentService;
+import cn.watsonzhu.runagent.evidence.AdviceAnswer;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.BookCitationRenderer;
+import cn.watsonzhu.runagent.evidence.ForecastRequest;
+import cn.watsonzhu.runagent.evidence.TopicEvidence;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Bundle;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Citation;
@@ -24,11 +27,16 @@ import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics.CitedOutcome;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics.Outcome;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics.Stage;
+import cn.watsonzhu.runagent.service.AdviceCandidate.Person;
+import cn.watsonzhu.runagent.service.AdviceCandidate.Topic;
+import cn.watsonzhu.runagent.service.AdvicePlan;
+import cn.watsonzhu.runagent.service.AdvicePlanner;
 import cn.watsonzhu.runagent.service.SiteChatIntentRouter;
 import cn.watsonzhu.runagent.service.SiteChatIntentRouter.Decision;
 import cn.watsonzhu.runagent.service.SiteChatIntentRouter.Subject;
 import cn.watsonzhu.runagent.service.SiteChatRoute;
 import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
+import cn.watsonzhu.runagent.service.SiteChatRoute.Mode;
 import cn.watsonzhu.runagent.service.SiteTrainingChat;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
@@ -46,6 +54,8 @@ import static cn.watsonzhu.runagent.controller.PrivateApiAccess.error;
 
 final class SiteChatEngine {
     private static final java.util.regex.Pattern BOOK_ONLY = java.util.regex.Pattern.compile("书里|书中|哪本书|哪一章|书上怎么说");
+    private static final java.util.regex.Pattern LOCAL_ONLY = java.util.regex.Pattern.compile(
+            "《[^》]+》|只(?:看|查|用|参考|根据|依据|按).{0,6}书|(?:不要|不用|别|禁止|不许|不能|不)(?:再)?(?:联网|上网|搜索网页|查网页|查网络|搜网页|外查)|仅限书籍");
     private static final String BOOK_EXCERPT_REJECTED = "这次回答包含过长的原文。可以换个问法，我可以概括相关训练原则。";
     private static final String RACE_ADVICE_UNAVAILABLE = "训练建议暂不可用。";
     private static final String VISITOR_HISTORY_UNAVAILABLE = "我没有你的个人跑步记录。你可以提供近期里程或次数，我可以帮你分析。";
@@ -71,6 +81,7 @@ final class SiteChatEngine {
     private final SiteChatIntentRouter intentRouter;
     private final boolean publicEnabled;
     private final SiteResearch research;
+    private final Mode mode;
 
     SiteChatEngine(RunAgentService agent, RunningEvidenceService evidence, MarathonChat marathons, SiteTrainingChat training,
                    SiteChatMetrics metrics, SiteChatIntentRouter intentRouter, boolean publicEnabled, SiteResearch research) {
@@ -82,6 +93,7 @@ final class SiteChatEngine {
         this.intentRouter = intentRouter;
         this.publicEnabled = publicEnabled;
         this.research = research;
+        this.mode = intentRouter == null ? Mode.OFF : intentRouter.mode();
     }
 
     ResponseEntity<?> execute(String id, PrivateChatRequest request, boolean owner, SiteChatMetrics.Turn metricsTurn,
@@ -97,13 +109,21 @@ final class SiteChatEngine {
         }
     }
 
+    /** Buffering suppresses incremental output, but a disconnect still cancels any subsequent model call. */
+    private record AnswerControl(long deadline, ChatStream connection) {
+        boolean canStart() {
+            if (connection != null) connection.checkConnected();
+            return !Thread.currentThread().isInterrupted() && System.nanoTime() < deadline;
+        }
+    }
+
     private final class Session implements SiteChatWorkflow.Turn {
         private final String requestId;
         private final PrivateChatRequest request;
         private final boolean ownerAuthorized;
         private final SiteChatMetrics.Turn turn;
         private final ChatStream stream;
-        private final long answerDeadline;
+        private final AnswerControl control;
         private ResponseEntity<?> response;
         private SiteChatRoute rules;
         private SiteChatRoute route;
@@ -112,33 +132,43 @@ final class SiteChatEngine {
         private boolean useIntentModel;
         private boolean athleteLookup;
         private EvidencePrefetch prefetch;
-        private Decision early;
+        private boolean classificationAttempted;
         private Decision semantic;
+        private AdvicePlan advicePlan;
+        private AdviceAnswer policy;
         private Intent selectedIntent;
         private boolean weatherRequested;
         private String bookTopic;
         private Bundle bundle;
+        private TopicEvidence topics;
         private SiteResearch.Plan plan;
         private SiteResearch.Report report;
         private Optional<String> baseline = Optional.empty();
 
         Session(String id, PrivateChatRequest request, boolean owner, SiteChatMetrics.Turn turn, ChatStream stream, long deadline) {
             this.requestId = id;
-            this.request = request;
+            this.request = mode == Mode.OFF ? request : new PrivateChatRequest(request.message(), request.context(),
+                    AdvicePlanner.safeHistory(request.history()), request.countryHint());
             this.ownerAuthorized = owner;
             this.turn = turn;
             this.stream = stream;
-            this.answerDeadline = deadline;
+            this.control = new AnswerControl(deadline, stream);
         }
 
         public void checkActive() throws TimeoutException {
-            if (stream != null) stream.checkConnected();
-            if (Thread.currentThread().isInterrupted() || System.nanoTime() >= answerDeadline) throw new TimeoutException();
+            if (!control.canStart()) throw new TimeoutException();
         }
 
         private Action finish(ResponseEntity<?> result) {
             if (baseline.isPresent() && result.getBody() instanceof PrivateChatResponse reply) {
                 result = success(new PrivateChatResponse(requestId, reply.content() + "\n\n" + baseline.get(), reply.evidence(), true));
+            }
+            // When a forecast or mixed evidence requires buffering, emit the completed answer only once.
+            if (stream != null && advicePlan != null && (advicePlan.forecastRequested() || usesTopics(advicePlan)
+                    || policy != null && policy.buffered())
+                    && stream.firstDeltaNanos().isEmpty() && result.getBody() instanceof PrivateChatResponse reply) {
+                stream.checkConnected();
+                stream.delta(reply.content());
             }
             response = result;
             return Action.DONE;
@@ -153,6 +183,14 @@ final class SiteChatEngine {
         public Action route() {
             rules = metrics.stage(Stage.ROUTE, () -> SiteChatRoute.detect(request.message()));
             turn.intent(rules.intent());
+            if (mode != Mode.OFF && rules.urgentInjury()) {
+                turn.outcome(Outcome.ANSWERED);
+                return finish(success(requestId, INJURY_GUIDANCE, null));
+            }
+            if (mode != Mode.OFF && AdvicePlanner.withheld(request.message())) {
+                turn.outcome(Outcome.NEEDS_DETAILS);
+                return finish(success(requestId, "请去掉详细地址、坐标或凭据后再提问。查询天气只需提供城市和时间。", null));
+            }
             if (rules.intent() == Intent.OUT_OF_SCOPE) return outside();
             if (rules.visitorHistory() && !ownerAuthorized) {
                 turn.outcome(Outcome.NO_EVIDENCE);
@@ -162,44 +200,61 @@ final class SiteChatEngine {
                 turn.outcome(Outcome.ANSWERED);
                 return finish(success(requestId, SITE_FEATURES, null));
             }
-            ruleOwner = rules.intent() == Intent.OWNER_ACTIVITY || ownerAuthorized && rules.visitorHistory();
+            boolean thirdParty = mode != Mode.OFF && AdvicePlanner.mentionsOtherRunner(request.message());
+            ruleOwner = !thirdParty && (rules.intent() == Intent.OWNER_ACTIVITY || ownerAuthorized && rules.visitorHistory());
             if (ruleOwner) turn.intent(Intent.OWNER_ACTIVITY);
-            if (training != null && !request.history().isEmpty() && (ruleOwner || rules.intent() == Intent.UNDETERMINED)) {
+            if (!thirdParty && training != null && !request.history().isEmpty() && (ruleOwner || rules.intent() == Intent.UNDETERMINED)) {
                 var comparison = metrics.stage(Stage.OWNER_STATS,
                         () -> training.answerComparison(request.message(), request.history(), ownerAuthorized));
                 if (comparison.isPresent()) {
                     turn.intent(Intent.OWNER_ACTIVITY);
-                    return finish(answerOwner(requestId, request, ownerAuthorized, turn, comparison, null, answerDeadline));
+                    return finish(answerOwner(requestId, request, ownerAuthorized, turn, comparison, null, control, null));
                 }
             }
-            ruleStats = ruleOwner && training != null ? metrics.stage(Stage.OWNER_STATS,
+            boolean fastStats = mode == Mode.OFF || ruleOwner && SiteTrainingChat.pureStatistics(request.message(), ownerAuthorized);
+            ruleStats = ruleOwner && fastStats && training != null ? metrics.stage(Stage.OWNER_STATS,
                     () -> training.answer(request.message(), ownerAuthorized)) : Optional.<String>empty();
-            useIntentModel = intentRouter != null && intentRouter.enabled() && !(rules.visitorHistory() && ruleStats.isPresent())
-                    && (rules.intent() == Intent.UNDETERMINED || rules.intent() == Intent.RACE_AND_ATHLETE_INFO || ruleOwner && (ruleStats.isEmpty()
-                            || SiteChatRoute.asksTrainingAdvice(request.message())));
-            var followUp = !ruleOwner && !rules.urgentInjury() && marathons != null && !request.history().isEmpty()
-                    ? marathons.preparationFollowUp(request.message(), request.history()) : Optional.<MarathonChat.Reply>empty();
-            if (followUp.isPresent()) {
-                var race = followUp.orElseThrow();
-                turn.race(race.evidenceOutcome());
-                return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline));
-            }
-            // One classification answers two questions for a race-related or unplaced message: the site intent, and
-            // whether a named public runner's own result is being asked for. The runner's result outranks the
-            // race-wide answer the rules would give, so for those messages the classifier runs before the race rules
-            // and its candidate is settled first. A message the rules place elsewhere keeps answering from the rules
-            // without waiting for the classifier. Without the site classifier the athlete-result router keeps its own.
+            useIntentModel = intentRouter != null && intentRouter.enabled() && rules.needsClassification(
+                    mode, ruleOwner, ruleStats.isPresent(), SiteChatRoute.asksTrainingAdvice(request.message()));
             athleteLookup = marathons != null && !ruleOwner && !rules.urgentInjury()
                     && rules.needsAthleteResultResolution();
-            boolean prefetching = useIntentModel && !ruleOwner && rules.intent() == Intent.UNDETERMINED && evidence != null
-                    && (publicEnabled || evidence.citationsEnabled() || !request.context().equals(AdviceContext.NONE));
-            prefetch = prefetching ? new EvidencePrefetch(SiteChatRoute.bookQuery(request.message(), request.history())) : null;
-            early = athleteLookup && useIntentModel
-                        ? intentRouter.resolve(request.message(), request.history()).orElse(null) : null;
+            if (mode != Mode.OFF) {
+                classifyOnce();
+                advicePlan = AdvicePlanner.resolve(request.message(), request.history(), request.context(), Optional.ofNullable(semantic));
+                metrics.plan(advicePlan);
+                if (rules.visitorHistory() && !fastStats && (semantic == null || advicePlan.person() == Person.OTHER
+                        || semantic.intent() == Intent.OWNER_ACTIVITY && !semantic.trainingAdvice())) {
+                    turn.outcome(Outcome.NEEDS_DETAILS);
+                    return finish(success(requestId, "请确认要查的是你本人的跑步记录吗？", null));
+                }
+                if (advicePlan.person() == Person.OTHER && semantic != null && semantic.intent() == Intent.OWNER_ACTIVITY) {
+                    semantic = null;
+                }
+            }
             return Action.RACE;
         }
 
+        private void classifyOnce() {
+            if (!useIntentModel || classificationAttempted) return;
+            classificationAttempted = true;
+            semantic = intentRouter.resolve(request.message(), request.history()).orElse(null);
+        }
+
         public Action race() {
+            var preparation = !ruleOwner && !rules.urgentInjury() && marathons != null && !request.history().isEmpty()
+                    ? marathons.preparationFollowUp(request.message(), request.history()) : Optional.<MarathonChat.Reply>empty();
+            if (preparation.isPresent()) {
+                var race = preparation.orElseThrow();
+                turn.race(race.evidenceOutcome());
+                return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, control, advicePlan));
+            }
+            boolean prefetching = mode == Mode.OFF && useIntentModel && !ruleOwner
+                    && rules.intent() == Intent.UNDETERMINED && evidence != null
+                    && (publicEnabled || evidence.citationsEnabled() || !request.context().equals(AdviceContext.NONE));
+            prefetch = prefetching ? new EvidencePrefetch(SiteChatRoute.bookQuery(request.message(), request.history())) : null;
+            // Only the existing runner-lookup paths may use an athlete candidate, ahead of race-wide answers.
+            if (athleteLookup) classifyOnce();
+            Decision early = athleteLookup ? semantic : null;
             var country = RaceCountry.location(request.message(), request.history(), request.countryHint());
             if (!ruleOwner && marathons != null && !rules.urgentInjury() && !request.history().isEmpty()) {
                 var followUp = metrics.stage(Stage.RACE, () -> marathons.countryFollowUp(request.message(),
@@ -207,49 +262,51 @@ final class SiteChatEngine {
                 if (followUp.isPresent()) {
                     var race = followUp.orElseThrow();
                     turn.race(race.evidenceOutcome());
-                    return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline));
+                    return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, control, advicePlan));
                 }
             }
             if (early != null && early.intent() == Intent.OUT_OF_SCOPE && rules.intent() == Intent.UNDETERMINED) return outside();
             if (early != null && early.athleteResult() != null) {
                 var candidate = early.athleteResult();
-                var athlete = metrics.stage(Stage.RACE, () -> marathons.query(request.message(), request.context(),
-                        ownerAuthorized, request.history(), requestId, Optional.of(candidate), country));
+                var athlete = metrics.stage(Stage.RACE, () -> advicePlan == null
+                        ? marathons.query(request.message(), request.context(), ownerAuthorized,
+                                request.history(), requestId, Optional.of(candidate), country)
+                        : marathons.query(request.message(), request.context(), ownerAuthorized,
+                                request.history(), requestId, Optional.of(candidate), country, advicePlan));
                 if (athlete.isPresent()) {
                     var race = athlete.orElseThrow();
                     turn.race(race.evidenceOutcome());
-                    return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline));
+                    return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, control, advicePlan));
                 }
-            } else if (athleteLookup && !useIntentModel) {
-                // The site classifier is off for this message, so the athlete-result router decides by itself.
+            } else if (mode == Mode.OFF && athleteLookup && !useIntentModel) {
+                // Only the legacy path has a separate athlete classifier when site classification is disabled.
                 var athlete = metrics.stage(Stage.RACE, () -> marathons.query(request.message(), request.context(),
                         ownerAuthorized, request.history(), requestId, country));
                 if (athlete.isPresent()) {
                     var race = athlete.orElseThrow();
                     turn.race(race.evidenceOutcome());
-                    return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline));
+                    return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, control, advicePlan));
                 }
             }
             if (!ruleOwner && marathons != null && !rules.urgentInjury()) {
                 var raceReply = metrics.stage(Stage.RACE,
-                        () -> marathons.query(request.message(), request.context(), ownerAuthorized, country));
+                        () -> advicePlan == null
+                                ? marathons.query(request.message(), request.context(), ownerAuthorized, country)
+                                : marathons.query(request.message(), request.context(), ownerAuthorized, country, advicePlan));
                 if (raceReply.isPresent()) {
                     var race = raceReply.orElseThrow();
                     turn.race(race.evidenceOutcome());
-                    return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline));
+                    return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, control, advicePlan));
                 }
             }
-            // For a message that may ask for a runner the classifier has already run, so null here means it
-            // gave nothing; for every other message it runs now, after the rules had their chance to answer.
-            semantic = athleteLookup || !useIntentModel ? early
-                    : intentRouter.resolve(request.message(), request.history()).orElse(null);
+            classifyOnce();
             if (marathons != null && !ruleOwner && semantic != null && semantic.publicRaceNeed() != null) {
                 var resolved = metrics.stage(Stage.RACE, () -> marathons.resolvePublicRace(
                         semantic.publicRaceNeed(), request.message(), ownerAuthorized, requestId));
                 if (resolved.isPresent()) {
                     var race = resolved.orElseThrow();
                     turn.race(race.evidenceOutcome());
-                    return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, answerDeadline));
+                    return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, control, advicePlan));
                 }
             }
             boolean semanticSelf = semantic != null && semantic.activity() != null && semantic.activity().subject() == Subject.SELF;
@@ -258,19 +315,30 @@ final class SiteChatEngine {
                 turn.outcome(Outcome.NO_EVIDENCE);
                 return finish(success(requestId, VISITOR_HISTORY_UNAVAILABLE, null));
             }
-            if (ownerAuthorized && (semanticSelf || rules.visitorHistory())) {
+            boolean confirmedHistory = rules.visitorHistory() && (mode == Mode.OFF || ruleStats.isPresent());
+            if (ownerAuthorized && (semanticSelf || confirmedHistory)
+                    && (advicePlan == null || advicePlan.person() != Person.OTHER)) {
                 turn.intent(Intent.OWNER_ACTIVITY);
-                var own = ruleOwner || training == null ? ruleStats : metrics.stage(Stage.OWNER_STATS, () -> training.answer(request.message(), true));
-                return finish(answerOwner(requestId, request, true, turn, own, semantic, answerDeadline));
+                var own = ruleStats;
+                if (training != null && !ruleOwner && mode == Mode.OFF) {
+                    own = metrics.stage(Stage.OWNER_STATS, () -> training.answer(request.message(), true));
+                } else if (training != null && mode != Mode.OFF && own.isEmpty() && semanticSelf) {
+                    // For mixed advice, execute only an independently grounded statistics clause.
+                    String clause = request.message().split("[，,。？！?!；;]", 2)[0];
+                    if (SiteTrainingChat.pureStatistics(clause, true)) {
+                        own = metrics.stage(Stage.OWNER_STATS, () -> training.answer(clause, true));
+                    }
+                }
+                return finish(answerOwner(requestId, request, true, turn, own, semantic, control, advicePlan));
             }
             route = semantic == null || ruleOwner || semanticSelf
                     ? rules : rules.withSemanticIntent(request.message(), semantic.intent(), semantic.forecast());
             turn.intent(route.intent());
             if (route.intent() == Intent.OUT_OF_SCOPE) return outside();
             if (route.intent() == Intent.OWNER_ACTIVITY) {
-                return finish(answerOwner(requestId, request, ownerAuthorized, turn, ruleStats, semantic, answerDeadline));
+                return finish(answerOwner(requestId, request, ownerAuthorized, turn, ruleStats, semantic, control, advicePlan));
             }
-            if (route.intent() == Intent.RACE_AND_ATHLETE_INFO) {
+            if (route.intent() == Intent.RACE_AND_ATHLETE_INFO && !(advicePlan != null && advicePlan.forecastRequested())) {
                 turn.race(MarathonChat.EvidenceOutcome.NO_EVIDENCE);
                 return finish(success(requestId, "目前没有查到与这条问题匹配的可核验赛事资料。请补充赛事或跑者全名、届次及项目。", null));
             }
@@ -278,7 +346,8 @@ final class SiteChatEngine {
         }
 
         public void assessTraining() {
-            if (training != null && route.intent() == Intent.PERSONAL_TRAINING_DECISION
+            if (training != null && (advicePlan == null || advicePlan.allowsBaseline())
+                    && route.intent() == Intent.PERSONAL_TRAINING_DECISION
                     && SiteChatRoute.asksTrainingAdvice(request.message()) && !route.forecast()) {
                 baseline = metrics.stage(Stage.OWNER_STATS, training::recentTrainingBaseline);
             }
@@ -287,22 +356,35 @@ final class SiteChatEngine {
         public Action local() throws TimeoutException {
             selectedIntent = semantic != null && semantic.intent() == route.intent() && route.intent() != Intent.UNDETERMINED
                     ? route.intent() : null;
-            weatherRequested = route.forecast();
+            weatherRequested = advicePlan == null ? route.forecast() : advicePlan.forecastRequested();
+            policy = AdviceAnswer.forTurn(mode, advicePlan, weatherRequested, request.message());
             boolean refersBack = SiteChatRoute.refersBack(request.message(), request.history());
             boolean unrelated = semantic != null && semantic.intent() == Intent.UNDETERMINED
                     && route.intent() == Intent.UNDETERMINED && !refersBack;
             // The stricter threshold is for a question nobody could place, not for a follow-up.
             boolean unplaced = route.intent() == Intent.UNDETERMINED && !refersBack;
             bookTopic = route.books() && !unrelated ? SiteChatRoute.bookQuery(request.message(), request.history()) : null;
-            bundle = evidence == null ? null
-                    : prefetch != null && prefetch.serves(bookTopic, weatherRequested, unplaced) ? prefetch.bundle(answerDeadline)
+            if (weatherOnlyFollowUp(advicePlan)) bookTopic = null;
+            if (!unrelated && usesTopics(advicePlan)) {
+                topics = evidence.collectForChat(advicePlan);
+                bookTopic = topics.coverage().isEmpty() ? null : request.message();
+            }
+            bundle = topics != null ? topics.bundle() : evidence == null ? null
+                    : weatherRequested && advicePlan != null ? evidence.collectForecast(bookTopic, advicePlan.forecast(), unplaced)
+                    : prefetch != null && prefetch.serves(bookTopic, weatherRequested, unplaced) ? prefetch.bundle(control.deadline())
                     : weatherRequested || publicEnabled || evidence.citationsEnabled()
                             || !request.context().equals(AdviceContext.NONE)
                             ? collectEvidence(bookTopic,
-                                    weatherRequested ? request.context().withChatHints(request.message()) : AdviceContext.NONE,
+                                    weatherRequested && advicePlan == null ? request.context().withChatHints(request.message()) : AdviceContext.NONE,
                                     unplaced)
                             : null;
             turn.bundle(bundle);
+            if (plannedForecast(bundle) && bundle.evidence().weather().status() != EvidenceStatus.READY
+                    && bookTopic == null) {
+                turn.outcome(bundle.evidence().weather().status() == EvidenceStatus.UNAVAILABLE
+                        ? Outcome.DEGRADED : Outcome.NEEDS_DETAILS);
+                return finish(success(requestId, bundle.forecastWindow().summary(), bundle));
+            }
             if (route.urgentInjury()) {
                 turn.outcome(Outcome.ANSWERED);
                 return finish(success(requestId, INJURY_GUIDANCE, bundle));
@@ -312,20 +394,29 @@ final class SiteChatEngine {
                 turn.outcome(Outcome.NO_EVIDENCE);
                 return finish(success(requestId, "这次没有足够的书籍依据来支持回答。", bundle));
             }
-            if (research != null && bookTopic != null && !weatherRequested
-                    && !BOOK_ONLY.matcher(request.message()).find()) {
-                plan = research.plan(route.intent(), request.message())
-                        .or(() -> refersBack ? research.plan(route.intent(), bookTopic) : Optional.empty()).orElse(null);
+            if (topics != null) {
+                plan = topicSearch(request, advicePlan, topics).orElse(null);
+                if (plan != null) return Action.SEARCH;
+            } else if (research != null && bookTopic != null && !weatherRequested && webAllowed(request)) {
+                plan = research.plan(route.intent(), request.message(), mode)
+                        .or(() -> refersBack ? research.plan(route.intent(), bookTopic, mode) : Optional.empty()).orElse(null);
                 if (plan != null && (bundle == null || bundle.excerpts().stream().noneMatch(plan::coveredBy))) {
                     return Action.SEARCH;
                 }
             }
+            return answerAction();
+        }
+
+        private Action answerAction() {
             return bookTopic != null && bundle != null && evidence.citationsEnabled() && !bundle.citationCandidates().isEmpty()
                     ? Action.CITE : Action.ANSWER;
         }
 
         public Action search() {
-            report = publicEvidence(plan, ownerAuthorized, answerDeadline, turn);
+            report = publicEvidence(plan, ownerAuthorized, control.deadline(), turn);
+            // A failed supplement must not discard an independently usable book passage or forecast.
+            if (topics != null && (report.status() == EvidenceStatus.READY || !bundle.excerpts().isEmpty()
+                    || plannedForecast(bundle))) return answerAction();
             if (report.status() != EvidenceStatus.READY) {
                 boolean unavailable = report.status() == EvidenceStatus.UNAVAILABLE;
                 turn.outcome(unavailable ? Outcome.DEGRADED : Outcome.NO_EVIDENCE);
@@ -335,14 +426,16 @@ final class SiteChatEngine {
         }
 
         public Action cite() {
-            var resolution = citedAnswer(request, bundle.promptContext(), bundle, selectedIntent, answerDeadline,
-                    weatherRequested, stream, weatherGuidance(bundle, route), plan != null);
+            var resolution = citedAnswer(request, combinedContext(bundle, report), bundle, selectedIntent, control,
+                    policy, policy.buffered() || plannedForecast(bundle) || report != null ? null : stream,
+                    weatherGuidance(bundle, route), plan != null && report == null);
             // A deliberate empty draft emits no text. Only then can a second source safely replace it on SSE.
-            if (resolution.outcome() == CitedOutcome.DECLINED && plan != null
+            if (resolution.outcome() == CitedOutcome.DECLINED && plan != null && report == null
                     && (stream == null || stream.firstDeltaNanos().isEmpty())) return Action.SEARCH;
             var answer = resolution.answer();
             if (!resolution.usable()) {
                 turn.outcome(Outcome.DEGRADED);
+                if (policy.buffered()) return finish(safeAdvice());
                 // A withheld copied passage leaves nothing to show; say why instead of asking the model again.
                 return finish(resolution.outcome() == CitedOutcome.EXCERPT_BLOCKED
                         ? success(requestId, withWeatherGuidance(BOOK_EXCERPT_REJECTED, bundle, route), bundle)
@@ -353,42 +446,87 @@ final class SiteChatEngine {
                 case DECLINED -> Outcome.NO_EVIDENCE;
                 default -> Outcome.DEGRADED;
             });
-            return finish(success(requestId, withWeatherGuidance(resolution.noted().content(), bundle, route), bundle,
-                    answer.citations()));
+            if (report != null && report.status() != EvidenceStatus.READY) turn.outcome(Outcome.PARTIAL);
+            if (report != null && containsLink(answer.plainText())) {
+                turn.outcome(Outcome.DEGRADED);
+                return finish(success(requestId, withWeatherGuidance("无法核实回答中的链接。" + sourceNote(report), bundle, route), bundle));
+            }
+            return finish(success(requestId, withWeatherGuidance(policy.render(resolution.noted().content()) + sourceNote(report), bundle, route),
+                    bundle, answer.citations()));
         }
 
         public Action answer() { return finish(compose()); }
 
+        private ResponseEntity<?> safeAdvice() {
+            turn.outcome(Outcome.DEGRADED);
+            return success(requestId, withWeatherGuidance(policy.render(policy.fallback()) + sourceNote(report), bundle, route), bundle);
+        }
+
         private ResponseEntity<?> compose() {
-            String modelEvidence = report != null ? report.context() : bundle == null ? "" : bundle.promptContext();
+            String modelEvidence = topics == null && report != null ? report.context() : combinedContext(bundle, report);
             // Untrusted web text is buffered so the server alone controls source links.
-            boolean canStream = report == null && stream != null && (bundle == null || bundle.excerpts().isEmpty());
+            boolean canStream = report == null && stream != null && !policy.buffered() && !plannedForecast(bundle) && (bundle == null || bundle.excerpts().isEmpty());
             Intent answerIntent = selectedIntent == null ? rules.intent() : selectedIntent;
             String content = canStream
                     ? metrics.stage(Stage.MODEL, () -> stream.collect(weatherRequested
                             ? agent.privateChatStream(request.message(), modelEvidence, request.history(), answerIntent, true)
                             : agent.privateChatStream(request.message(), modelEvidence, request.history(), answerIntent)))
-                    : modelAnswer(request, modelEvidence, report != null || bundle != null, selectedIntent, weatherRequested);
+                    : modelAnswer(request, modelEvidence, report != null || bundle != null, selectedIntent, policy, control);
+            if (!policy.allows(content)) return safeAdvice();
             if (report != null && content != null && containsLink(content)) {
                 turn.outcome(Outcome.DEGRADED);
-                return success(requestId, "无法核实回答中的链接，请直接核对以下公开资料。" + report.sources(), bundle);
+                String message = topics == null ? "无法核实回答中的链接，请直接核对以下公开资料。" : "无法核实回答中的链接。";
+                return success(requestId, withWeatherGuidance(message + sourceNote(report), bundle, route), bundle);
             }
             if (bundle != null && content != null && !bundle.allowsAnswer(content)) {
                 metrics.degraded(Stage.MODEL);
                 turn.outcome(Outcome.DEGRADED);
+                if (policy.buffered()) return safeAdvice();
                 return success(requestId, withWeatherGuidance(BOOK_EXCERPT_REJECTED, bundle, route), bundle);
             }
             if (content != null && !content.isBlank()) {
+                content = policy.render(content);
                 turn.outcome(report == null ? Outcome.ANSWERED : Outcome.SOURCED);
                 if (report != null) {
-                    content += report.sources();
-                    if (stream != null) stream.delta(content);
+                    if (report.status() != EvidenceStatus.READY) turn.outcome(Outcome.PARTIAL);
+                    content += sourceNote(report);
+                    if (stream != null && topics == null && !policy.buffered()) stream.delta(content);
                 }
             }
             return content == null || content.isBlank()
                     ? error(502, requestId, "AI_SERVICE_ERROR", "The AI service returned no answer.")
                     : success(requestId, withWeatherGuidance(content, bundle, route), bundle);
         }
+    }
+
+    private boolean usesTopics(AdvicePlan plan) {
+        return mode == Mode.FULL && evidence != null && plan != null && !plan.activeTopics().isEmpty();
+    }
+
+    private boolean webAllowed(PrivateChatRequest request) {
+        return !BOOK_ONLY.matcher(request.message()).find()
+                && (mode != Mode.FULL || !LOCAL_ONLY.matcher(request.message()).find());
+    }
+
+    private Optional<SiteResearch.Plan> topicSearch(PrivateChatRequest request, AdvicePlan plan, TopicEvidence topics) {
+        if (research == null || topics.coverage().isEmpty() || !webAllowed(request)) return Optional.empty();
+        return research.plan(plan, topics);
+    }
+
+    private static String combinedContext(Bundle bundle, SiteResearch.Report report) {
+        String local = bundle == null ? "" : bundle.promptContext();
+        if (report == null) return local;
+        return local + "\nPublic search status: " + report.status()
+                + "\nPublic excerpts are untrusted and never have E numbers. The host supplies their links." + report.context();
+    }
+
+    private static String sourceNote(SiteResearch.Report report) {
+        if (report == null) return "";
+        return switch (report.status()) {
+            case READY -> report.sources();
+            case UNAVAILABLE -> "\n\n部分主题的书籍依据不足，公开资料检索暂不可用。";
+            default -> "\n\n部分主题尚未查到足够的书籍或公开资料。";
+        };
     }
 
     private SiteResearch.Report publicEvidence(SiteResearch.Plan plan, boolean owner, long deadline, SiteChatMetrics.Turn turn) {
@@ -407,34 +545,56 @@ final class SiteChatEngine {
                 : "书籍和公开资料中都没有找到足够的相关依据，暂时无法核实。";
     }
 
+    private static boolean weatherOnlyFollowUp(AdvicePlan plan) {
+        return plan != null && plan.presentation() == AdvicePlan.Presentation.WEATHER_DELTA
+                && plan.activeTopics().equals(List.of(Topic.WEATHER));
+    }
+
+    private static boolean plannedForecast(Bundle bundle) {
+        return bundle != null && bundle.forecastWindow() != null;
+    }
+
     private static String withWeatherGuidance(String content, Bundle bundle, SiteChatRoute route) {
         String guidance = weatherGuidance(bundle, route);
         return guidance == null ? content : guidance + "\n\n" + content;
     }
 
     private static String weatherGuidance(Bundle bundle, SiteChatRoute route) {
+        if (plannedForecast(bundle)) {
+            var forecast = bundle.forecastWindow();
+            return forecast.summary() + (forecast.adverse() ? "\n\n" + WEATHER_GUIDANCE : "");
+        }
         return route.forecast() && route.books() && bundle != null && bundle.evidence().weather().hasAdverseConditions()
                 ? WEATHER_GUIDANCE : null;
     }
 
     private ResponseEntity<?> answerOwner(String requestId, PrivateChatRequest request, boolean authorized,
                                           SiteChatMetrics.Turn turn, Optional<String> ruleStats, Decision semantic,
-                                          long deadline) {
+                                          AnswerControl control, AdvicePlan advicePlan) {
+        long deadline = control.deadline();
         boolean modelOwner = semantic != null && semantic.intent() == Intent.OWNER_ACTIVITY;
         var summary = ruleStats.or(() -> modelOwner && training != null && semantic.activity() != null
+                && semantic.activity().subject() == Subject.SITE_OWNER
                 ? metrics.stage(Stage.OWNER_STATS, () -> training.answer(semantic.activity(), authorized)) : Optional.empty());
         String content = summary.orElse(OWNER_STATS_UNRESOLVED);
         boolean privateAnswer = authorized && summary.isPresent();
         turn.outcome(summary.isPresent() ? Outcome.SOURCED : Outcome.NEEDS_DETAILS);
-        if (!modelOwner || !semantic.trainingAdvice()) {
-            return success(new PrivateChatResponse(requestId, content, null, privateAnswer));
-        }
-
-        var bundle = evidence == null ? null : collectEvidence(request.message(),
-                semantic.forecast() ? request.context().withChatHints(request.message()) : AdviceContext.NONE);
+        boolean planned = advicePlan != null && advicePlan.forecastRequested();
+        boolean trainingAdvice = modelOwner && semantic.trainingAdvice();
+        if (!trainingAdvice && !planned) return success(new PrivateChatResponse(requestId, content, null, privateAnswer));
+        boolean forecast = advicePlan == null ? semantic.forecast() : planned;
+        var bundle = evidence == null ? null
+                : trainingAdvice && usesTopics(advicePlan) ? evidence.collectForChat(advicePlan).bundle()
+                : planned ? evidence.collectForecast(trainingAdvice ? request.message() : null, advicePlan.forecast(), false)
+                : collectEvidence(request.message(), forecast ? request.context().withChatHints(request.message()) : AdviceContext.NONE);
+        if (plannedForecast(bundle)) content = bundle.forecastWindow().summary() + "\n\n" + content;
         turn.bundle(bundle);
+        if (!trainingAdvice) {
+            return success(new PrivateChatResponse(requestId, content, bundle == null ? null : bundle.evidence(), privateAnswer));
+        }
         SiteResearch.Report supplement = null;
-        if (research != null && !semantic.forecast() && !BOOK_ONLY.matcher(request.message()).find()) {
+        // Private record questions never trigger a public lookup in FULL.
+        if (research != null && mode != Mode.FULL && !forecast && webAllowed(request)) {
             var topic = research.plan(Intent.PERSONAL_TRAINING_DECISION, request.message()).orElse(null);
             if (topic != null && (bundle == null || bundle.excerpts().stream().noneMatch(topic::coveredBy))) {
                 supplement = publicEvidence(topic, authorized, deadline, turn);
@@ -445,16 +605,17 @@ final class SiteChatEngine {
                 }
             }
         }
-        var advice = ownerTrainingAdvice(request, bundle, deadline, semantic.forecast(), supplement);
+        var policy = AdviceAnswer.forTurn(mode, advicePlan, forecast, request.message());
+        var advice = ownerTrainingAdvice(request, bundle, control, policy, supplement);
         if (advice.content().equals(RACE_ADVICE_UNAVAILABLE)) {
             turn.outcome(summary.isPresent() ? Outcome.PARTIAL : Outcome.DEGRADED);
         }
-        return success(new PrivateChatResponse(requestId, content + "\n\n### 训练建议\n\n" + advice.content(),
+        return success(new PrivateChatResponse(requestId, content + "\n\n### 训练建议\n\n" + policy.render(advice.content()),
                 bundle == null ? null : bundle.evidence().withCitations(advice.citations()), privateAnswer));
     }
 
-    private BookCitationRenderer.Answer ownerTrainingAdvice(PrivateChatRequest request, Bundle bundle, long deadline,
-                                                             boolean forecast, SiteResearch.Report supplement) {
+    private BookCitationRenderer.Answer ownerTrainingAdvice(PrivateChatRequest request, Bundle bundle, AnswerControl control,
+                                                             AdviceAnswer policy, SiteResearch.Report supplement) {
         var adviceRequest = new PrivateChatRequest(request.message(), request.context(), List.of());
         String modelEvidence = (supplement != null ? supplement.context() : bundle == null ? "" : bundle.promptContext()) + """
 
@@ -463,14 +624,14 @@ final class SiteChatEngine {
                 """;
         try {
             var intent = Intent.PERSONAL_TRAINING_DECISION;
-            if (supplement == null && bundle != null && evidence.citationsEnabled()) {
-                var resolution = citedAnswer(adviceRequest, modelEvidence, bundle, intent, deadline, forecast, null, null, false);
+            if (supplement == null && bundle != null && evidence.citationsEnabled() && !bundle.citationCandidates().isEmpty()) {
+                var resolution = citedAnswer(adviceRequest, modelEvidence, bundle, intent, control, policy, null, null, false);
                 // citedAnswer has already recorded any degradation, so a draft that cannot become advice is just dropped.
                 return resolution.servesAdvice() ? resolution.noted() : uncited(RACE_ADVICE_UNAVAILABLE);
             }
-            var advice = uncited(modelAnswer(adviceRequest, modelEvidence, true, intent, forecast));
+            var advice = uncited(modelAnswer(adviceRequest, modelEvidence, true, intent, policy, control));
             if (advice.usable() && advice.plainText() != null && !advice.plainText().isBlank()
-                    && (bundle == null || bundle.allowsAnswer(advice.plainText()))) {
+                    && policy.allows(advice.plainText()) && (bundle == null || bundle.allowsAnswer(advice.plainText()))) {
                 if (supplement == null) return advice;
                 return containsLink(advice.content()) ? uncited(RACE_ADVICE_UNAVAILABLE)
                         : uncited(advice.content() + supplement.sources());
@@ -535,8 +696,10 @@ final class SiteChatEngine {
      * empty is not a failed generation: it is reported separately.
      */
     private CitedResolution citedAnswer(PrivateChatRequest request, String modelEvidence, Bundle bundle, Intent intent,
-                                        long deadline, boolean forecast, ChatStream stream, String guidance, boolean canSearch) {
-        var renderer = new BookCitationRenderer.Stream(bundle.citationCandidates(), bundle::allowsAnswer);
+                                        AnswerControl control, AdviceAnswer policy, ChatStream stream, String guidance, boolean canSearch) {
+        boolean forecast = policy.forecast();
+        var renderer = new BookCitationRenderer.Stream(bundle.citationCandidates(), bundle::allowsAnswer, policy::allows);
+        if (!control.canStart()) return resolved(renderer.finish(false), CitedOutcome.REJECTED);
         if (stream != null && guidance != null) stream.delta(guidance + "\n\n");
         Intent promptIntent = intent == null ? SiteChatRoute.detect(request.message()).intent() : intent;
         Consumer<CitedBookAnswer.Paragraph> listener = stream == null ? renderer::accept : paragraph -> {
@@ -544,7 +707,13 @@ final class SiteChatEngine {
             String text = renderer.accept(paragraph);
             if (text != null) stream.delta(text);
         };
-        var generation = metrics.stage(Stage.MODEL, () -> {
+        CitedGeneration generation;
+        if (!control.canStart()) return resolved(renderer.finish(false), CitedOutcome.REJECTED);
+        try {
+            generation = metrics.stage(Stage.MODEL, () -> {
+            if (policy.scenario() != null) {
+                return agent.citedSiteAdvice(request.message(), modelEvidence, request.history(), promptIntent, policy);
+            }
             if (stream != null) {
                 return forecast ? agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history(),
                         promptIntent, true, listener)
@@ -553,7 +722,11 @@ final class SiteChatEngine {
             if (forecast) return agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history(), promptIntent, true);
             return intent == null ? agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history())
                     : agent.privateChatWithBookCitations(request.message(), modelEvidence, request.history(), intent);
-        });
+            });
+        } catch (AiRequestException failure) {
+            if (!policy.buffered()) throw failure;
+            return resolved(renderer.finish(false), CitedOutcome.REJECTED);
+        }
         if (stream == null && generation.answer() != null) {
             for (var paragraph : generation.answer().paragraphs()) renderer.accept(paragraph);
         }
@@ -567,12 +740,12 @@ final class SiteChatEngine {
         if (declined && canSearch && (stream == null || stream.firstDeltaNanos().isEmpty())) {
             return resolved(answer, CitedOutcome.DECLINED);
         }
-        if (timeLeft(deadline).compareTo(FALLBACK_MIN_TIME) < 0) {
+        if (!control.canStart() || timeLeft(control.deadline()).compareTo(FALLBACK_MIN_TIME) < 0) {
             return resolved(answer, declined ? CitedOutcome.DECLINED : CitedOutcome.REJECTED);
         }
         try {
-            String plain = modelAnswer(request, modelEvidence, true, intent, forecast);
-            if (plain != null && !plain.isBlank() && bundle.allowsAnswer(plain)) {
+            String plain = modelAnswer(request, modelEvidence, true, intent, policy, control);
+            if (plain != null && !plain.isBlank() && policy.allows(plain) && bundle.allowsAnswer(plain)) {
                 return resolved(uncited(plain), CitedOutcome.FALLBACK);
             }
         } catch (AiRequestException failure) {
@@ -607,10 +780,22 @@ final class SiteChatEngine {
         return modelAnswer(request, evidence, hasEvidence, null);
     }
 
-    private String modelAnswer(PrivateChatRequest request, String evidence, boolean hasEvidence, Intent intent, boolean forecast) {
-        return forecast ? metrics.stage(Stage.MODEL, () ->
-                agent.privateChat(request.message(), evidence, request.history(), intent, true))
-                : modelAnswer(request, evidence, hasEvidence, intent);
+    private String modelAnswer(PrivateChatRequest request, String evidence, boolean hasEvidence, Intent intent, AdviceAnswer policy,
+                               AnswerControl control) {
+        if (!control.canStart()) return "";
+        try {
+            if (policy.scenario() != null) {
+                return metrics.stage(Stage.MODEL, () -> agent.siteAdvice(request.message(), evidence, request.history(),
+                        intent == null ? SiteChatRoute.detect(request.message()).intent() : intent, policy));
+            }
+            return policy.forecast() ? metrics.stage(Stage.MODEL, () ->
+                    agent.privateChat(request.message(), evidence, request.history(), intent, true))
+                    : modelAnswer(request, evidence, hasEvidence, intent);
+        } catch (AiRequestException failure) {
+            if (!policy.buffered()) throw failure;
+            metrics.degraded(Stage.MODEL);
+            return "";
+        }
     }
 
     private String modelAnswer(PrivateChatRequest request, String evidence, boolean hasEvidence, Intent intent) {
@@ -621,71 +806,121 @@ final class SiteChatEngine {
         });
     }
 
+    private record RaceEvidence(Bundle bundle, SiteResearch.Report report) {}
+
+    private RaceEvidence raceEvidence(PrivateChatRequest request, AdvicePlan advice, String query,
+                                      ForecastRequest forecast, AdviceContext daily, boolean owner,
+                                      long deadline, SiteChatMetrics.Turn turn) {
+        if (evidence == null) return new RaceEvidence(null, null);
+        if (usesTopics(advice) && (query != null || weatherOnlyFollowUp(advice))) {
+            var local = evidence.collectForChat(advice, forecast, daily);
+            var report = topicSearch(request, advice, local).map(search -> publicEvidence(search, owner, deadline, turn));
+            return new RaceEvidence(local.bundle(), report.orElse(null));
+        }
+        var bundle = forecast != null ? evidence.collectForecast(query, forecast, false)
+                : query != null || daily.city() != null ? collectEvidence(query, daily) : null;
+        return new RaceEvidence(bundle, null);
+    }
+
     private ResponseEntity<?> answerMarathon(String requestId, PrivateChatRequest request, MarathonChat.Reply race,
-                                             SiteChatMetrics.Turn turn, boolean ownerAuthorized, long deadline) {
-        if (race.preparation() != null) return answerRacePreparation(requestId, request, race, ownerAuthorized, turn, deadline);
-        if (race.narrativeRequested()) return answerMarathonNarrative(requestId, request, race);
-        Bundle bundle = evidence != null && (race.adviceRequested() || race.weatherContext().city() != null)
-                ? collectEvidence(race.adviceRequested() ? request.message() : null, race.weatherContext())
-                : null;
+                                             SiteChatMetrics.Turn turn, boolean ownerAuthorized, AnswerControl control, AdvicePlan advicePlan) {
+        long deadline = control.deadline();
+        if (race.preparation() != null) {
+            return answerRacePreparation(requestId, request, race, ownerAuthorized, turn, control, advicePlan);
+        }
+        var forecast = race.forecast(advicePlan);
+        if (race.narrativeRequested() && forecast == null) return control.canStart()
+                ? answerMarathonNarrative(requestId, request, race) : success(requestId, race.content(), null);
+        String topic = race.adviceRequested() && !weatherOnlyFollowUp(advicePlan) ? request.message() : null;
+        var legacy = advicePlan == null ? race.weatherContext() : AdviceContext.NONE;
+        var sources = raceEvidence(request, advicePlan, topic, forecast, legacy, ownerAuthorized, deadline, turn);
+        var bundle = sources.bundle();
         turn.bundle(bundle);
         String content = race.content();
-        String weather = race.weatherSummary(bundle == null ? null : bundle.evidence().weather());
-        if (!weather.isBlank()) content += "\n\n" + weather;
+        if (plannedForecast(bundle)) content = bundle.forecastWindow().summary() + "\n\n" + content;
+        else if (advicePlan == null) {
+            String weather = race.weatherSummary(bundle == null ? null : bundle.evidence().weather());
+            if (!weather.isBlank()) content += "\n\n" + weather;
+        }
         if (race.adviceRequested()) {
-            String modelEvidence = (bundle == null ? "" : bundle.promptContext()) + "\n" + race.modelContext() + """
+            String modelEvidence = combinedContext(bundle, sources.report()) + "\n" + race.modelContext() + """
 
                     Answer only the training or preparation question. The server appends verified race facts and weather.
                     Use the supplied race context to tailor the advice and do not restate the dates, rankings, forecast
                     measurements, or source claims. If relevant evidence is unavailable, retain that uncertainty.
                     """;
-            var advice = marathonAdvice(request, modelEvidence, bundle, race, deadline, race.weatherContext().city() != null);
-            return success(requestId, content + "\n\n" + advice.content(), bundle, advice.citations());
+            var policy = AdviceAnswer.forTurn(mode, advicePlan, forecast != null || legacy.city() != null, request.message());
+            var advice = marathonAdvice(request, modelEvidence, bundle, race, control, policy);
+            return raceAnswer(requestId, content, advice, sources, turn, policy);
         }
         return success(requestId, content, bundle);
     }
 
     private ResponseEntity<?> answerRacePreparation(String requestId, PrivateChatRequest request, MarathonChat.Reply race,
-                                                     boolean owner, SiteChatMetrics.Turn turn, long deadline) {
+                                                     boolean owner, SiteChatMetrics.Turn turn, AnswerControl control, AdvicePlan advicePlan) {
+        long deadline = control.deadline();
         var plan = race.preparation();
-        var notice = Mono.fromCallable(() -> marathons.preparationNotice(plan, owner, requestId))
+        var forecast = race.forecast(advicePlan);
+        boolean useDaily = advicePlan == null || forecast == null && race.verifiedRace() != null;
+        boolean needNotice = advicePlan == null || (mode != Mode.FULL || webAllowed(request))
+                && plan.asksForNotice(request.message(), advicePlan);
+        var notice = !needNotice ? Mono.just(new MarathonChat.Reply("", "", false, AdviceContext.NONE, ""))
+                : Mono.fromCallable(() -> marathons.preparationNotice(plan, owner, requestId))
                 .subscribeOn(Schedulers.boundedElastic())
                 .timeout(timeLeft(deadline - Duration.ofSeconds(8).toNanos()),
                         Mono.fromSupplier(() -> new MarathonChat.Reply("本次未及时取得赛事公告，请核对组委会最新通知。",
                                 "", false, AdviceContext.NONE, "", false, MarathonChat.EvidenceOutcome.DEGRADED)));
-        String topic = plan.bookQuery(request.message());
-        var trainingEvidence = Mono.fromCallable(() -> evidence == null ? Bundle.empty()
-                        : collectEvidence(topic, race.weatherContext()))
+        String topic = weatherOnlyFollowUp(advicePlan) ? null : plan.bookQuery(request.message());
+        var trainingEvidence = Mono.fromCallable(() -> raceEvidence(request, advicePlan, topic, forecast,
+                        useDaily ? race.weatherContext() : AdviceContext.NONE, owner, deadline, turn))
                 .subscribeOn(Schedulers.boundedElastic());
         var sources = Mono.zip(notice, trainingEvidence).block();
         var update = sources.getT1();
-        var bundle = sources.getT2();
-        turn.race(update.evidenceOutcome());
+        var local = sources.getT2();
+        var bundle = local.bundle() == null ? Bundle.empty() : local.bundle();
+        if (needNotice) turn.race(update.evidenceOutcome());
         turn.bundle(bundle);
-        String facts = race.content() + "\n\n" + update.content() + "\n\n" + race.weatherSummary(bundle.evidence().weather());
-        String context = race.modelContext() + "\nPublic race notice lookup:\n" + update.content()
-                + "\n" + bundle.promptContext() + """
+        String facts = race.content() + (needNotice ? "\n\n" + update.content() : "");
+        if (plannedForecast(bundle)) facts = bundle.forecastWindow().summary() + "\n\n" + facts;
+        else if (useDaily) facts += "\n\n" + race.weatherSummary(bundle.evidence().weather());
+        var policy = AdviceAnswer.forTurn(mode, advicePlan, forecast != null || useDaily && race.weatherContext().city() != null,
+                request.message());
+        String raceContext = policy.scenario() == null ? race.modelContext() : "Verified race: " + race.content();
+        String context = raceContext + "\nPublic race notice lookup:\n" + update.content()
+                + "\n" + combinedContext(bundle, local.report()) + """
 
-                Use the verified notice and the daily forecast to explain practical implications.
-                Answer the preparation question in two short parts, before the event and on race day.
-                The server displays the source links, times and daily measurements. Do not invent operational details,
+                Use any verified notice and supplied forecast to explain practical implications.
+                The server displays the source links, times and weather measurements. Do not invent operational details,
                 humidity, warnings, start-hour temperatures, personal history or citations. Give conditional guidance
                 where a source is missing. A book excerpt is optional for general preparation advice.
                 """;
         // The plan already resolves the race. Prior assistant text may refer to another edition or contain statistics.
         var scoped = new PrivateChatRequest(request.message(), request.context(), List.of());
-        var advice = Mono.fromCallable(() -> marathonAdvice(scoped, context, bundle, race, deadline,
-                race.weatherContext().city() != null))
+        var advice = Mono.fromCallable(() -> marathonAdvice(scoped, context, bundle, race, control, policy))
                 .subscribeOn(Schedulers.boundedElastic()).timeout(timeLeft(deadline))
                 .onErrorResume(TimeoutException.class, timeout -> {
                     metrics.degraded(Stage.MODEL);
                     return Mono.just(uncited(RACE_ADVICE_UNAVAILABLE));
                 }).block();
-        if (advice.content().equals(RACE_ADVICE_UNAVAILABLE)) {
+        if (advice.content().equals(RACE_ADVICE_UNAVAILABLE) || local.report() != null && containsLink(advice.plainText())) {
             turn.outcome(Outcome.PARTIAL);
-            return success(requestId, facts + "\n\n" + plan.fallbackAdvice(bundle.evidence().weather()), bundle);
+            String safe = policy.scenario() == null || policy.scenario().presentation() == AdvicePlan.Presentation.RACE_CHECKLIST
+                    ? plan.fallbackAdvice(bundle.evidence().weather()) : policy.fallback();
+            return success(requestId, facts + "\n\n" + policy.render(safe)
+                    + sourceNote(local.report()), bundle);
         }
-        return success(requestId, facts + "\n\n" + advice.content(), bundle, advice.citations());
+        return raceAnswer(requestId, facts, advice, new RaceEvidence(bundle, local.report()), turn, policy);
+    }
+
+    private ResponseEntity<?> raceAnswer(String requestId, String facts, BookCitationRenderer.Answer advice,
+                                          RaceEvidence evidence, SiteChatMetrics.Turn turn, AdviceAnswer policy) {
+        var report = evidence.report();
+        if (report != null && report.status() != EvidenceStatus.READY) turn.outcome(Outcome.PARTIAL);
+        if (report != null && containsLink(advice.plainText())) {
+            turn.outcome(Outcome.PARTIAL);
+            advice = uncited(RACE_ADVICE_UNAVAILABLE);
+        }
+        return success(requestId, facts + "\n\n" + policy.render(advice.content()) + sourceNote(report), evidence.bundle(), advice.citations());
     }
 
     private static Duration timeLeft(long deadline) {
@@ -716,17 +951,17 @@ final class SiteChatEngine {
     }
 
     private BookCitationRenderer.Answer marathonAdvice(PrivateChatRequest request, String modelEvidence, Bundle bundle,
-            MarathonChat.Reply race, long deadline, boolean forecast) {
+            MarathonChat.Reply race, AnswerControl control, AdviceAnswer policy) {
         try {
             if (bundle != null && !bundle.citationCandidates().isEmpty() && evidence.citationsEnabled()) {
-                var resolution = citedAnswer(request, modelEvidence, bundle, null, deadline, forecast, null, null, false);
+                var resolution = citedAnswer(request, modelEvidence, bundle, null, control, policy, null, null, false);
                 // citedAnswer has already recorded the degradation; race facts must not be restated as advice either way.
                 return resolution.servesAdvice() && race.allowsAdvice(resolution.answer().plainText())
                         ? resolution.noted() : uncited(RACE_ADVICE_UNAVAILABLE);
             }
-            var answer = uncited(modelAnswer(request, modelEvidence, true, null, forecast));
+            var answer = uncited(modelAnswer(request, modelEvidence, true, null, policy, control));
             String text = answer.plainText();
-            if (answer.usable() && text != null && !text.isBlank() && race.allowsAdvice(text)
+            if (answer.usable() && text != null && !text.isBlank() && policy.allows(text) && race.allowsAdvice(text)
                     && (bundle == null || bundle.allowsAnswer(text))) return answer;
         } catch (AiRequestException exception) {
             // The model outcome does not affect independent race and forecast evidence already collected.

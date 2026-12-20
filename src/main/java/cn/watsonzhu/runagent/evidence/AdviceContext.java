@@ -86,10 +86,6 @@ public record AdviceContext(String city, LocalDateTime runningAt, String goal, R
         // Strip “查一下” before interpreting “下周末”, so “查一下周末” still refers to this week.
         String placeHint = REQUEST_PREFIX.matcher(message).replaceAll("$1");
         ForecastPeriod period = ForecastPeriod.detect(placeHint);
-        placeHint = CLOCK_HINT.matcher(placeHint).replaceAll("");
-        if (period != null) {
-            placeHint = WEEKEND.matcher(TWO_DAY_HINT.matcher(placeHint).replaceAll("")).replaceAll("");
-        }
         String resolvedCity = resolveCity(placeHint, period);
         if (period != null) return new AdviceContext(resolvedCity, null, goal, null, null, period);
         RelativeTime explicit = relativeTime(resolvedCity == null ? message : message.replace(resolvedCity, ""));
@@ -97,7 +93,17 @@ public record AdviceContext(String city, LocalDateTime runningAt, String goal, R
         return new AdviceContext(resolvedCity, explicit == null && !requestsCurrentTime ? runningAt : null, goal, explicit);
     }
 
+    /** A place hint only. The planner validates it separately and never uses the legacy hour defaults. */
+    public static String explicitCity(String message) {
+        String hint = REQUEST_PREFIX.matcher(message).replaceAll("$1");
+        return NONE.resolveCity(hint, ForecastPeriod.detect(hint));
+    }
+
     private String resolveCity(String placeHint, ForecastPeriod period) {
+        placeHint = CLOCK_HINT.matcher(placeHint).replaceAll("");
+        if (period != null) {
+            placeHint = WEEKEND.matcher(TWO_DAY_HINT.matcher(placeHint).replaceAll("")).replaceAll("");
+        }
         var residence = CHAT_CITY.matcher(placeHint);
         if (residence.find()) return residence.group(1).strip();
         if (period != null) {
@@ -136,7 +142,7 @@ public record AdviceContext(String city, LocalDateTime runningAt, String goal, R
         return new RelativeTime(days, LocalTime.of(hour, minute));
     }
 
-    private static int hour(String text) {
+    static int hour(String text) {
         if (text.charAt(0) >= '0' && text.charAt(0) <= '9') return Integer.parseInt(text);
         String digits = "零一二三四五六七八九";
         String normalized = text.replace('两', '二');

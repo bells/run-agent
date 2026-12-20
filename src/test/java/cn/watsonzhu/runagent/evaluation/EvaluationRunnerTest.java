@@ -16,15 +16,36 @@ class EvaluationRunnerTest {
         assertThat(report.metrics()).containsEntry("toolSelectionAccuracy", 1.0).containsEntry("toolArgumentAccuracy", 1.0)
             .containsEntry("workflowRouteAccuracy", 1.0).containsEntry("recallAtK", 1.0).containsEntry("mrr", 1.0);
         assertThat(report.metrics().get("precisionAtK")).isCloseTo(5.0 / 6, within(1e-9));
-        assertThat(report.datasets()).hasSize(9);
+        assertThat(report.datasets()).hasSize(10);
         // Every site chat case yields one rule result and one scripted result, whatever the set's size.
         try (var fixture = new EvaluationFixtures()) {
-            assertThat(report.caseCounts()).containsEntry("SITE_CHAT", 2 * SiteChatEvaluation.cases(fixture).size());
+            assertThat(report.caseCounts()).containsEntry("SITE_CHAT", 2 * SiteChatEvaluation.cases(fixture).size())
+                    .containsEntry("SITE_DIALOGUE", 104);
+            assertThat(report.cases().stream().filter(item -> item.category() == EvaluationModels.Category.SITE_DIALOGUE))
+                    .extracting(EvaluationModels.CaseResult::caseId).doesNotHaveDuplicates();
         }
-        assertThat(report.metrics()).containsEntry("siteChatRuleAccuracy", 1.0).containsEntry("siteChatContractAccuracy", 1.0);
+        assertThat(report.metrics()).containsEntry("siteChatRuleAccuracy", 1.0).containsEntry("siteChatContractAccuracy", 1.0)
+                .containsEntry("siteDialogueContractAccuracy", 1.0);
         assertThat(report.metrics()).containsEntry("multiAgentDelegationAccuracy", 1.0).containsEntry("multiAgentCapabilityIsolationAccuracy", 1.0).containsEntry("multiAgentCompletionAccuracy", 1.0);
         assertThat(Files.readString(directory.resolve("report.md"))).contains("SCRIPTED_MODEL_CONTRACT", "FAKE_EMBEDDING", "DETERMINISTIC_GRAPH", "SCRIPTED_MULTI_AGENT_CONTRACT",
             "DETERMINISTIC_RULES", "SCRIPTED_SITE_CHAT_CONTRACT");
+    }
+    @Test void failsWhenAnyDialogueTurnViolatesContract() throws Exception {
+        try (var fixture = org.mockito.Mockito.spy(new EvaluationFixtures())) {
+            var cases = new java.util.ArrayList<>(fixture.dialogues());
+            var first = cases.getFirst();
+            var turns = new java.util.ArrayList<>(first.turns());
+            var turn = turns.getLast();
+            // Alter only the label. A model scripted from the label would hide the regression.
+            turns.set(1, new SiteDialogueEvaluation.Turn(turn.message(), turn.uiCity(), false, turns.getFirst().expected()));
+            cases.set(0, new SiteDialogueEvaluation.Dialogue(first.id(), turns));
+            org.mockito.Mockito.doReturn(cases).when(fixture).dialogues();
+            assertThatThrownBy(() -> EvaluationRunner.run(directory, "test", Map.of(), fixture))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("Offline evaluation gate failed");
+        }
+        var report = EvaluationFixtures.JSON.readTree(directory.resolve("report.json").toFile());
+        assertThat(report.path("metrics").path("siteDialogueContractAccuracy").asDouble()).isBetween(0.01, 0.99);
+        assertThat(report.path("failedCases").asInt()).isGreaterThanOrEqualTo(2);
     }
     @Test void retrievalAndCalculationExceptionsBecomeSafeFailedCases() throws Exception {
         var item = new EvaluationModels.RagCase("rag-fault", "synthetic", java.util.Set.of("a"), 2, false, 1, 1);

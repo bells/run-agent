@@ -10,6 +10,7 @@ import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
 import cn.watsonzhu.runagent.evidence.SiteResearch.Page;
 import cn.watsonzhu.runagent.evidence.SiteResearch.Report;
 import cn.watsonzhu.runagent.prompt.PromptCatalog;
+import cn.watsonzhu.runagent.service.AdvicePlan.Supplement;
 import io.micrometer.observation.ObservationRegistry;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.ChatClientAttributes;
@@ -30,7 +31,7 @@ final class OwnerResearchAgent {
         prompt = prompts.ownerResearchPrompt();
     }
 
-    Report review(String topic, List<Page> pages) {
+    Report review(String topic, List<Page> pages, Supplement supplement) {
         String input = topic + "\n" + IntStream.range(0, pages.size())
                 .mapToObj(i -> i + " | " + pages.get(i).text()).collect(Collectors.joining("\n\n"));
         var result = Mono.fromCallable(() -> client.prompt().messages(new SystemMessage(prompt), new UserMessage(input))
@@ -45,6 +46,8 @@ final class OwnerResearchAgent {
         for (var item : result.entity().passages()) {
             if (item == null || item.source() == null || item.source() < 0 || item.source() >= pages.size()
                     || item.quote() == null || item.quote().length() < 25 || item.quote().length() > 400) continue;
+            // A page can discuss several products. Filter the exact quote before keeping one passage per page.
+            if (supplement != null && !supplement.mentions().matcher(item.quote()).find()) continue;
             var page = pages.get(item.source());
             if (page.text().contains(item.quote())) accepted.putIfAbsent(item.source(), new Page(page.url(), item.quote()));
         }

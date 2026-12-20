@@ -19,6 +19,12 @@ import cn.watsonzhu.runagent.evidence.RunningEvidenceService.*;
 import cn.watsonzhu.runagent.marathon.MarathonChat;
 import cn.watsonzhu.runagent.marathon.RaceCountry;
 import cn.watsonzhu.runagent.evidence.AdviceContext;
+import cn.watsonzhu.runagent.evidence.ForecastWindow;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics;
+import cn.watsonzhu.runagent.service.SiteChatIntentRouter;
+import cn.watsonzhu.runagent.service.SiteChatRoute;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import cn.watsonzhu.runagent.mcp.McpRunningStatistics;
 import cn.watsonzhu.runagent.model.running.RunningSummary;
 import cn.watsonzhu.runagent.service.SiteTrainingChat;
@@ -42,6 +48,34 @@ class ConversationControllerTest {
     private static final String ID = UUID.randomUUID().toString();
     private final RunAgentService agent = mock(RunAgentService.class);
     @TempDir Path directory;
+
+    @Test
+    void replayDoesNotRefetchWeather() throws IOException {
+        var mapper = new JsonMapper();
+        var store = new ConversationStore(directory.toString(), mapper);
+        var router = mock(SiteChatIntentRouter.class);
+        when(router.mode()).thenReturn(SiteChatRoute.Mode.WEATHER);
+        var evidence = mock(RunningEvidenceService.class);
+        var card = new Weather(EvidenceStatus.READY, "深圳", "Asia/Shanghai", "2026-12-20T07:00", null,
+                8.0, null, null, null, null);
+        when(evidence.collectForecast(any(), any(), anyBoolean())).thenReturn(new Bundle(
+                new Evidence(Bundle.empty().evidence().knowledge(), card), "", List.of(), List.of(),
+                new ForecastWindow(card, "深圳预报 8°C", false)));
+        when(agent.privateChat(anyString(), anyString(), anyList(), any(), eq(true))).thenReturn("气温 29°C。");
+        var chat = new PrivateChatController(agent, TOKEN, evidence, true, 40, Optional.empty(),
+                null, new SiteChatMetrics(new SimpleMeterRegistry()), router);
+        var client = WebTestClient.bindToController(new ConversationController(store, chat, TOKEN)).build();
+        String turnId = UUID.randomUUID().toString();
+        String body = request(turnId, "深圳明早天气如何", true);
+        var saved = sendStream(client, body).filter(e -> "done".equals(e.event())).single().block(Duration.ofSeconds(5));
+        var answer = mapper.readTree(saved.data());
+        assertThat(answer.path("answer").asString()).containsOnlyOnce("深圳预报 8°C").doesNotContain("29°C");
+        assertThat(store.findTurn(ID, turnId).requestId()).isEqualTo(answer.path("requestId").asString());
+        var replay = sendStream(client, body).filter(e -> e.event() != null).single().block(Duration.ofSeconds(5));
+        assertThat(mapper.readTree(replay.data())).isEqualTo(answer);
+        verify(evidence).collectForecast(any(), any(), anyBoolean());
+        verify(agent).privateChat(anyString(), anyString(), anyList(), any(), eq(true));
+    }
 
     @Test
     void ownerTurnAndVisitorUseOnlyTheirOwnRequestCountry() throws Exception {

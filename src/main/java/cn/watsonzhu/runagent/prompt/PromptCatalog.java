@@ -12,6 +12,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.ClassPathResource;
+import cn.watsonzhu.runagent.evidence.AdviceAnswer;
+import cn.watsonzhu.runagent.service.AdviceCandidate.Nutrition;
+import cn.watsonzhu.runagent.service.AdviceCandidate.Topic;
+import cn.watsonzhu.runagent.service.AdvicePlan.Presentation;
 import cn.watsonzhu.runagent.service.SiteChatRoute;
 import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
 import org.springframework.stereotype.Component;
@@ -24,6 +28,8 @@ public class PromptCatalog {
     private final String chatSystemPrompt;
     private final String siteChatSystemPrompt;
     private final String siteChatWeather;
+    private final String checklist = read(new ClassPathResource("prompts/site-chat/race-checklist.txt"));
+    private final String fueling = read(new ClassPathResource("prompts/site-chat/fueling.txt"));
     private final Map<Intent, String> siteChatIntents = new EnumMap<>(Intent.class);
     private final String siteChatRoutingPrompt;
     private final String athleteResultRoutingPrompt;
@@ -97,6 +103,30 @@ public class PromptCatalog {
         String prompt = siteChatSystemPrompt + (forecast ? "\n\n" + siteChatWeather : "") + "\n\n" + siteChatIntents.get(intent);
         return prompt.replace(CURRENT_DATE_TOKEN,
                 LocalDate.now(clock.withZone(ZoneId.of("Asia/Shanghai"))).toString());
+    }
+
+    public String siteAdvicePrompt(AdviceAnswer answer) {
+        var plan = answer.scenario();
+        if (plan == null) return "";
+        // Only host enums and presence flags go into system instructions. User quotes remain user data.
+        var text = new StringBuilder("\nValidated task: ").append(plan.presentation())
+                .append(", runner=").append(plan.person()).append(", nutrition=").append(plan.nutrition())
+                .append(", active topics=").append(plan.activeTopics()).append(", relation=").append(plan.relation())
+                .append(", duration known=").append(plan.quantities().durationHours() != null)
+                .append("\nGive qualitative actions only. Use short headings, no numbers or measurements.")
+                .append(" The host renders all quantities. Current corrections override earlier questions.");
+        if (plan.supplement() != null) text.append("\nSupplement: ").append(plan.supplement());
+        if (plan.presentation() == Presentation.WEATHER_DELTA) {
+            return text.append("\nOnly explain what changes with the forecast. Adapt waiting, effort, familiar fueling")
+                    .append(" and dry clothes after a race as relevant. Do not repeat the plan or ask for duration.").toString();
+        }
+        if (plan.presentation() == Presentation.CLARIFY) {
+            text.append("\nThe host displays the clarification. Do not add another question.");
+        }
+        if (plan.presentation() == Presentation.RACE_CHECKLIST) text.append("\n").append(checklist);
+        if (plan.nutrition() != Nutrition.NONE || plan.activeTopics().contains(Topic.FUELING)
+                || plan.activeTopics().contains(Topic.SUPPLEMENT)) text.append("\n").append(fueling);
+        return text.toString();
     }
 
     public String ownerResearchPrompt() { return ownerResearchPrompt; }

@@ -83,6 +83,28 @@ class SiteResearchTest {
     }
 
     @Test
+    void unknownVocabularyStillSearchesByValidatedPublicIntent() {
+        var web = research("Unrelated text about weather and other sports.", "sports.example");
+        var router = mock(SiteChatIntentRouter.class);
+        when(router.enabled()).thenReturn(true);
+        when(router.mode()).thenReturn(Mode.OFF);
+        when(router.resolve(anyString(), anyList())).thenReturn(Optional.of(new SiteChatIntentRouter.Decision(
+                Intent.GEAR_AND_METRICS, null, false, false, null, null)));
+        when(books.collect(anyString(), any())).thenReturn(Bundle.empty());
+        var controller = new PrivateChatController(coach, TOKEN, books, true, 10, Optional.empty(),
+                training, new SiteChatMetrics(meters), router, Optional.of(web));
+        WebTestClient.bindToController(controller).build().post().uri("/api/v1/chat")
+                .bodyValue(Map.of("message", "跑步时触地触底的左右平衡怎么看？"))
+                .exchange().expectStatus().isOk().expectBody().jsonPath("$.content")
+                .value(String.class, content -> assertThat(content).contains("没有找到"));
+        assertThat(calls).hasValue(1);
+        assertThat(web.fallback(Intent.INJURY_AND_SCIENCE).orElseThrow().domains()).contains("nih.gov");
+        assertThat(web.fallback(Intent.OWNER_ACTIVITY)).isEmpty();
+        assertThat(web.fallback(Intent.RACE_AND_ATHLETE_INFO)).isEmpty();
+        verifyNoInteractions(coach);
+    }
+
+    @Test
     void fillsOnlyHighestPriorityGapWithFixedTermsAndTrustedNutritionHosts() {
         var web = research("Carbohydrate fueling guideline from promotional landing page.", "nih.gov.example", "");
         var local = new TopicEvidence(new Bundle(Bundle.empty().evidence(), "私密膝痛原文"), Map.of(

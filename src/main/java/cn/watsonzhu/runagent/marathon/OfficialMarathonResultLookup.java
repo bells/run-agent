@@ -24,6 +24,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import cn.watsonzhu.runagent.observability.ToolObservation;
 import io.micrometer.observation.ObservationRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -65,6 +66,7 @@ public final class OfficialMarathonResultLookup implements MarathonResultLookup 
     private static final MediaType PNG = MediaType.IMAGE_PNG;
 
     private final String apiKey;
+    private final ObservationRegistry observations;
     private final ObjectMapper json;
     private final WebClient http;
     private final ChatClient extractor;
@@ -88,6 +90,7 @@ public final class OfficialMarathonResultLookup implements MarathonResultLookup 
 
     OfficialMarathonResultLookup(String apiKey, ObjectMapper json, ChatModel model, ObservationRegistry observations,
                                  Clock clock, WebClient http, OfficialMarathonImageNotice imageNotice) {
+        this.observations = observations;
         this.apiKey = apiKey == null ? "" : apiKey.strip();
         this.json = json;
         this.http = http;
@@ -257,14 +260,15 @@ public final class OfficialMarathonResultLookup implements MarathonResultLookup 
         var body = Map.of("query", names + " " + year + " " + project + target + " 官方成绩 official results",
                 "max_results", MAX_CANDIDATES, "include_domains", hosts,
                 "include_answer", false, "include_raw_content", false, "search_depth", "basic");
-        var response = request(http.post().uri(TAVILY_ENDPOINT).headers(headers -> headers.setBearerAuth(apiKey))
-                .contentType(MediaType.APPLICATION_JSON).accept(MediaType.APPLICATION_JSON).bodyValue(body),
-                MAX_SEARCH_BYTES, deadline, MediaType.APPLICATION_JSON);
-        if (response.isEmpty()) return List.of();
+        if (!withinDeadline(deadline)) return List.of();
         try {
-            JsonNode results = json.readTree(response.get().bytes()).path("results");
-            if (!results.isArray()) return List.of();
-            return results.valueStream().limit(MAX_CANDIDATES)
+            var request = http.post().uri(TAVILY_ENDPOINT).headers(headers -> headers.setBearerAuth(apiKey))
+                    .contentType(MediaType.APPLICATION_JSON).accept(MediaType.APPLICATION_JSON).bodyValue(body);
+            var response = ToolObservation.OFFICIAL.observe(observations,
+                    download(request, MAX_SEARCH_BYTES, deadline, MediaType.APPLICATION_JSON)
+                            .map(payload -> json.readTree(payload.bytes()))).block();
+            if (response == null || !response.path("results").isArray()) return List.of();
+            return response.path("results").valueStream().limit(MAX_CANDIDATES)
                     .map(node -> node.path("url").asString(""))
                     .map(url -> officialUri(url, hosts)).flatMap(Optional::stream)
                     .distinct().limit(MAX_PAGES).toList();
@@ -277,28 +281,33 @@ public final class OfficialMarathonResultLookup implements MarathonResultLookup 
     private Optional<Payload> request(WebClient.RequestHeadersSpec<?> request, int maxBytes,
                                       long deadline, MediaType... types) {
         if (!withinDeadline(deadline)) return Optional.empty();
-        Duration timeout = Duration.ofNanos(Math.min(REQUEST_TIMEOUT.toNanos(), Math.max(1, deadline - System.nanoTime())));
+        var operation = PNG.equals(types[0]) ? ToolObservation.IMAGE : ToolObservation.NOTICE;
         try {
-            return Optional.ofNullable(request.exchangeToMono(response -> {
-                var contentType = response.headers().contentType();
-                if (response.statusCode() != HttpStatus.OK || response.headers().contentLength().orElse(0) > maxBytes
-                        || contentType.isEmpty() || Arrays.stream(types).noneMatch(type -> type.isCompatibleWith(contentType.get()))) {
-                    return Mono.empty();
-                }
-                return DataBufferUtils.join(response.body(BodyExtractors.toDataBuffers()), maxBytes).map(buffer -> {
-                    try {
-                        var bytes = new byte[buffer.readableByteCount()];
-                        buffer.read(bytes);
-                        return new Payload(bytes, contentType.get());
-                    } finally {
-                        DataBufferUtils.release(buffer);
-                    }
-                });
-            }).timeout(timeout).block());
+            return Optional.ofNullable(operation.observe(observations, download(request, maxBytes, deadline, types)).block());
         } catch (RuntimeException exception) {
             log.debug("marathon_official_lookup status=HTTP_UNAVAILABLE");
             return Optional.empty();
         }
+    }
+
+    private Mono<Payload> download(WebClient.RequestHeadersSpec<?> request, int maxBytes, long deadline, MediaType... types) {
+        Duration timeout = Duration.ofNanos(Math.min(REQUEST_TIMEOUT.toNanos(), Math.max(1, deadline - System.nanoTime())));
+        return request.exchangeToMono(response -> {
+            var contentType = response.headers().contentType();
+            if (response.statusCode() != HttpStatus.OK || response.headers().contentLength().orElse(0) > maxBytes
+                    || contentType.isEmpty() || Arrays.stream(types).noneMatch(type -> type.isCompatibleWith(contentType.get()))) {
+                return Mono.empty();
+            }
+            return DataBufferUtils.join(response.body(BodyExtractors.toDataBuffers()), maxBytes).map(buffer -> {
+                try {
+                    var bytes = new byte[buffer.readableByteCount()];
+                    buffer.read(bytes);
+                    return new Payload(bytes, contentType.get());
+                } finally {
+                    DataBufferUtils.release(buffer);
+                }
+            });
+        }).timeout(timeout);
     }
 
     private List<VerifiedRow> extract(Series series, int year, Distance distance, Page page, long deadline) {

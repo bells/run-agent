@@ -115,8 +115,8 @@ public class RunningEvidenceService {
         return Mono.fromCallable(() -> {
             if (cancelled.get() || System.nanoTime() >= deadline || !knowledge.isAvailable()) return failed;
             if (cancelled.get() || System.nanoTime() >= deadline) return failed;
-            var matches = knowledge.retrieveBookEvidence(UUID.randomUUID().toString(),
-                    TopicEvidence.policy(topic, plan).query(), properties.similarityThreshold());
+            var matches = metrics.books(() -> knowledge.retrieveBookEvidence(UUID.randomUUID().toString(),
+                    TopicEvidence.policy(topic, plan).query(), properties.similarityThreshold()));
             return new TopicEvidence.Result(topic, matches.selected(), false);
         }).subscribeOn(io).doOnCancel(() -> cancelled.set(true))
                 .timeout(Duration.ofNanos(Math.max(1, deadline - System.nanoTime()))).onErrorReturn(failed);
@@ -198,7 +198,7 @@ public class RunningEvidenceService {
         if (!knowledge.isAvailable()) {
             return Books.withStatus(EvidenceStatus.UNAVAILABLE);
         }
-        var matches = knowledge.retrieveBookEvidence(UUID.randomUUID().toString(), topic, threshold).selected();
+        var matches = metrics.books(() -> knowledge.retrieveBookEvidence(UUID.randomUUID().toString(), topic, threshold)).selected();
         return books(matches, cite);
     }
 

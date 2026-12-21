@@ -6,6 +6,7 @@ import cn.watsonzhu.runagent.service.RunningDataService;
 import cn.watsonzhu.runagent.tool.RunningTools;
 import cn.watsonzhu.runagent.workflow.LocalRunningCapabilityGateway;
 import cn.watsonzhu.runagent.workflow.McpRunningCapabilityGateway;
+import io.micrometer.observation.ObservationRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.env.YamlPropertySourceLoader;
@@ -52,6 +53,7 @@ class RunningProfileTest {
                 .withUserConfiguration(PropertiesConfig.class, RunningTools.class, RunningDataService.class,
                         LocalRunningCapabilityGateway.class, McpRunningCapabilityGateway.class, McpRunningStatistics.class)
                 .withBean(tools.jackson.databind.ObjectMapper.class, JsonMapper::new)
+                .withBean(ObservationRegistry.class, ObservationRegistry::create)
                 .withInitializer(ctx -> {
                     try {
                         var loader = new YamlPropertySourceLoader();

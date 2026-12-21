@@ -30,6 +30,8 @@ class BuiltInObservationTest {
     @Autowired RunAgentService agent;
     @Autowired org.springframework.core.env.Environment environment;
     @Autowired MeterRegistry meters;
+    @Autowired io.micrometer.observation.ObservationRegistry observations;
+    @Autowired SiteChatMetrics siteMetrics;
     @Autowired InMemorySpanExporter exporter;
     @Autowired SdkTracerProvider provider;
     @Autowired cn.watsonzhu.runagent.workflow.TrainingAnalysisWorkflow workflow;
@@ -41,6 +43,47 @@ class BuiltInObservationTest {
         properties.add("AI_GATEWAY_BASE_URL", () -> "http://127.0.0.1:" + SERVER.getAddress().getPort() + "/v1");
     }
     @AfterAll static void close() throws Exception { SERVER.stop(0); Files.deleteIfExists(activities); }
+    @Test
+    void toolSpansBelongToOneChatEvenAcrossSchedulersAndNeverExportPayloads(
+            org.springframework.boot.test.system.CapturedOutput logs) {
+        String id = java.util.UUID.randomUUID().toString();
+        var http = org.springframework.web.reactive.function.client.WebClient.builder()
+                .exchangeFunction(request -> reactor.core.publisher.Mono.just(
+                        org.springframework.web.reactive.function.client.ClientResponse.create(org.springframework.http.HttpStatus.OK)
+                                .header("Content-Type", "application/json")
+                                .body("{\"results\":[{\"content\":\"tool-private-text\"}]}").build())).build();
+        try (var turn = siteMetrics.start(id)) {
+            turn.orchestration(false);
+            var search = cn.watsonzhu.runagent.evidence.TavilySearch.request(http, "tool-private-key",
+                    "tool-private-query", "general", 5, 2, List.of(), java.time.Duration.ofSeconds(2),
+                    ToolObservation.RESEARCH, observations);
+            search.subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()).block();
+            reactor.core.publisher.Mono.fromCallable(() -> siteMetrics.books(() -> "tool-private-book"))
+                    .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()).block();
+            assertThatThrownBy(() -> ToolObservation.FORECAST.call(observations, () -> {
+                throw new IllegalStateException("tool-private-error");
+            })).isInstanceOf(IllegalStateException.class);
+            turn.outcome(SiteChatMetrics.Outcome.PARTIAL);
+        }
+        provider.forceFlush().join(5, java.util.concurrent.TimeUnit.SECONDS);
+        var spans = exporter.getFinishedSpanItems().stream()
+                .filter(s -> s.getAttributes().asMap().containsValue(id)).toList();
+        var root = spans.stream().filter(s -> s.getName().equals("runagent.chat.turn")).findFirst().orElseThrow();
+        assertThat(root.getAttributes().toString()).contains("tavily.calls", "tool.calls");
+        assertThat(spans.stream().filter(s -> s.getName().equals("runagent.tool.call"))).hasSize(3)
+                .allSatisfy(s -> {
+                    assertThat(s.getParentSpanId()).isEqualTo(root.getSpanId());
+                    assertThat(s.getTraceId()).isEqualTo(root.getTraceId());
+                    assertThat(s.getAttributes().toString()).contains("operation", "outcome");
+                });
+        assertThat(exporter.getFinishedSpanItems()).allSatisfy(s ->
+                assertThat(s.getAttributes().toString() + s.getEvents()).doesNotContain("tool-private-"));
+        assertThat(logs.getAll()).contains("chat_tools requestId=" + id, "calls=3 tavilyCalls=1")
+                .doesNotContain("tool-private-");
+        assertThat(meters.getMeters()).allSatisfy(m -> assertThat(m.getId().getTags().toString())
+                .doesNotContain(id, "tool-private-"));
+    }
+
     @Test void actualGatewayProducesBuiltInModelToolUsageAndBusinessSpansWithoutContent() {
         var http = org.springframework.test.web.reactive.server.WebTestClient.bindToServer()
             .baseUrl("http://127.0.0.1:" + environment.getRequiredProperty("local.server.port")).build();

@@ -162,6 +162,20 @@ final class AthleteResultRouter {
         return new Dates(from, to);
     }
 
+    static Optional<LocalDate> raceDay(String phrase, LocalDate today) {
+        try {
+            if ("明天".equals(phrase)) return Optional.of(today.plusDays(1));
+            if ("后天".equals(phrase)) return Optional.of(today.plusDays(2));
+            var absolute = ABSOLUTE_DATE.matcher(phrase);
+            if (absolute.matches()) return Optional.of(LocalDate.of(Integer.parseInt(absolute.group(1)),
+                    Integer.parseInt(absolute.group(2)), Integer.parseInt(absolute.group(3))));
+            var dates = currentDates(phrase, today);
+            return dates != null && dates.from().equals(dates.to()) ? Optional.of(dates.from()) : Optional.empty();
+        } catch (DateTimeException invalid) {
+            return Optional.empty();
+        }
+    }
+
     private static Dates currentDates(String phrase, LocalDate today) {
         var monthDay = MONTH_DAY.matcher(phrase);
         if (monthDay.matches()) {

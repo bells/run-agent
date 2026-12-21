@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -232,6 +233,66 @@ public final class MarathonChat {
                         .orElseGet(() -> athleteResults.resolve(message, history, LocalDate.now(clock.withZone(CHINA)), requestId))
                         .map(resolution -> resolution.query() == null ? Reply.facts(resolution.clarification(), NEEDS_DETAILS)
                                 : athleteResult(resolution.query(), owner, requestId)), plan);
+    }
+
+    public Optional<Reply> raceResults(String message, List<ChatHistory.Entry> history,
+                                       SiteChatIntentRouter.RaceResultCandidate candidate, boolean owner,
+                                       String requestId, boolean webAllowed, BooleanSupplier active) {
+        if (updates == null || matches(WEATHER, message) || matches(ADVICE, message)
+                || RaceCountry.explicit(message) != null || RaceCountry.domestic(message)) return Optional.empty();
+        var today = LocalDate.now(clock.withZone(CHINA));
+        var target = RaceReport.target(message, history, candidate, today, this::mentionedRaces,
+                literal -> marathons.series().stream().flatMap(item -> Stream.concat(Stream.of(item.name()), item.aliases().stream()))
+                        .anyMatch(name -> name.equalsIgnoreCase(literal)));
+        if (target == null) return Optional.empty();
+        String race = target.name();
+        var day = target.day();
+        Integer edition = day == null ? year(message, today) : Integer.valueOf(day.getYear());
+        if (day != null && day.isAfter(today) || edition != null && edition > today.getYear()) {
+            return Optional.of(Reply.facts(race + " 尚未开赛，暂未产生正式成绩。", NO_EVIDENCE));
+        }
+        var series = marathons.series().stream().filter(item -> item.name().equals(race)).findFirst();
+        boolean officialOnly = message.matches("(?s).*(?:只|仅)(?:看|要|查|认|用|限)(?:官方|官网).*");
+        String project = project(message + " " + race);
+        String verified = "";
+        if (series.isPresent()) {
+            var result = marathons.podium(race, edition, category(message), distance(message + " " + race),
+                    webAllowed && active.getAsBoolean(), owner && message.contains("刷新"));
+            String answer = MarathonAnswerText.podium(result, null, category(message));
+            var officialDay = result.podium() == null ? result.raceDate() : result.podium().raceDate();
+            if (day != null && officialDay != null && !day.equals(officialDay)) {
+                return Optional.of(Reply.facts(race + " 的比赛日为 " + officialDay
+                        + "，与提问日期 " + day + " 不同。请确认要查哪一场。", NEEDS_DETAILS));
+            }
+            if (!webAllowed || officialOnly || result.status() == Status.NOT_STARTED || result.status() == Status.INVALID
+                    || result.status() == Status.AMBIGUOUS || result.status() == Status.PENDING && officialDay == null) {
+                return Optional.of(Reply.facts(answer, outcome(result.status())));
+            }
+            if (edition == null && result.unverifiedLaterYear() != null) {
+                // A verified older edition is not evidence for the latest race.
+                edition = result.unverifiedLaterYear();
+            } else {
+                if (result.podium() != null) {
+                    if (result.status() == Status.READY || result.podium().groups().stream()
+                            .anyMatch(group -> !group.withdrawals().isEmpty())) {
+                        return Optional.of(Reply.facts(answer, outcome(result.status())));
+                    }
+                    verified = answer;
+                }
+                if (day == null) day = officialDay;
+                if (edition == null) edition = result.selectedYear();
+            }
+        } else if (!webAllowed || officialOnly) {
+            return Optional.of(Reply.facts("本地未收录" + race + "的官方成绩。", NO_EVIDENCE));
+        }
+        if (!active.getAsBoolean()) return Optional.of(Reply.facts(verified + "未能在时限内补查公开赛报。", DEGRADED));
+        var query = new MarathonUpdates.Query(MarathonUpdates.Kind.RACE_REPORT, race,
+                edition == null ? today.getYear() : edition, day, day, project,
+                series.map(Series::aliases).orElse(List.of()), series.map(Series::officialHosts).orElse(List.of()));
+        boolean retryMiss = message.contains("搜") || message.contains("刷新");
+        var report = updates.answerWithEvidence(query, owner, requestId, retryMiss);
+        return Optional.of(verified.isEmpty() ? Reply.facts(report)
+                : Reply.facts(verified + "\n\n" + report.content(), PARTIAL));
     }
 
     public Optional<Reply> countryFollowUp(String message, List<ChatHistory.Entry> history, boolean owner, RaceCountry location) {

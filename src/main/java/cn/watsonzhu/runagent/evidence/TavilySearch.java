@@ -8,6 +8,8 @@ import java.util.Locale;
 import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
+import cn.watsonzhu.runagent.observability.ToolObservation;
+import io.micrometer.observation.ObservationRegistry;
 import org.springframework.http.MediaType;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
@@ -20,7 +22,8 @@ public final class TavilySearch {
     private TavilySearch() {}
 
     public static Mono<JsonNode> request(WebClient http, String apiKey, String searchText, String topic,
-                                         int limit, int chunks, List<String> domains, Duration timeout) {
+                                         int limit, int chunks, List<String> domains, Duration timeout,
+                                         ToolObservation operation, ObservationRegistry observations) {
         var body = new LinkedHashMap<String, Object>();
         body.put("query", searchText);
         body.put("topic", topic);
@@ -30,13 +33,14 @@ public final class TavilySearch {
         body.put("include_answer", false);
         body.put("include_raw_content", false);
         if (!domains.isEmpty()) body.put("include_domains", domains);
-        return http.post().uri(ENDPOINT).headers(headers -> headers.setBearerAuth(apiKey))
+        var request = http.post().uri(ENDPOINT).headers(headers -> headers.setBearerAuth(apiKey))
                 .contentType(MediaType.APPLICATION_JSON).accept(MediaType.APPLICATION_JSON).bodyValue(body)
                 .exchangeToMono(result -> result.statusCode().is2xxSuccessful()
                         ? result.bodyToMono(JsonNode.class)
                         : Mono.error(new IllegalStateException("Public search failed")))
                 .switchIfEmpty(Mono.error(new IllegalStateException("Empty public search response")))
-                .timeout(timeout)
+                .timeout(timeout);
+        return operation.observe(observations, request)
                 .onErrorMap(TimeoutException.class,
                         failure -> new IllegalStateException("Public search timed out", failure));
     }

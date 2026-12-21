@@ -7,12 +7,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
+import cn.watsonzhu.runagent.observability.ToolObservation;
 import cn.watsonzhu.runagent.exception.RunningDataUnavailableException;
 import cn.watsonzhu.runagent.model.running.DistanceType;
 import cn.watsonzhu.runagent.model.running.PersonalBest;
 import cn.watsonzhu.runagent.model.running.PublicActivityProfile;
 import cn.watsonzhu.runagent.model.running.RunningSummary;
 import cn.watsonzhu.runagent.model.running.RunningActivitySummary;
+import io.micrometer.observation.ObservationRegistry;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
@@ -26,7 +29,15 @@ public class McpRunningStatistics {
     private final ObjectProvider<McpCatalog> catalog;
     private final ObjectMapper json;
 
+    private final ObservationRegistry observations;
+
     public McpRunningStatistics(ObjectProvider<McpCatalog> catalog, ObjectMapper json) {
+        this(catalog, json, ObservationRegistry.NOOP);
+    }
+
+    @Autowired
+    public McpRunningStatistics(ObjectProvider<McpCatalog> catalog, ObjectMapper json, ObservationRegistry observations) {
+        this.observations = observations;
         this.catalog = catalog;
         this.json = json;
     }
@@ -177,7 +188,14 @@ public class McpRunningStatistics {
         var available = catalog.getIfAvailable();
         if (available == null) throw unavailable();
         var callback = available.findTool("running", tool).orElseThrow(McpRunningStatistics::unavailable);
-        var blocks = json.readTree(callback.call(json.writeValueAsString(arguments), new ToolContext(Map.of())));
+        var operation = switch (tool) {
+            case "getRunningSummary" -> ToolObservation.SUMMARY;
+            case "getPersonalBest" -> ToolObservation.BEST;
+            case "getRecentRuns" -> ToolObservation.RECENT;
+            default -> throw unavailable();
+        };
+        String input = json.writeValueAsString(arguments);
+        var blocks = json.readTree(operation.call(observations, () -> callback.call(input, new ToolContext(Map.of()))));
         // Spring AI 2.0.1 exposes a JSON array of MCP content blocks, with or without the text discriminator.
         if (!blocks.isArray() || blocks.size() != 1) throw unavailable();
         var block = blocks.get(0);

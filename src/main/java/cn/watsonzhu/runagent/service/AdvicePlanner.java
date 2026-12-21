@@ -202,7 +202,7 @@ public final class AdvicePlanner {
 
     private record Location(String city, Reason reason) {}
 
-    private static boolean place(String city) {
+    public static boolean place(String city) {
         return city != null && PLACE.matcher(city).matches() && !NOT_PLACE.matcher(city).find()
                 && !ForecastRequest.hasTimeExpression(city) && !INSTRUCTION.matcher(city).find() && !withheld(city);
     }

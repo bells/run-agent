@@ -121,9 +121,10 @@ public class SiteChatIntentRouter {
         List<String> previous;
         String input;
         if (mode == Mode.OFF) {
-            previous = isFollowUp(message) ? history.stream().filter(entry -> "user".equals(entry.role()))
-                    .map(ChatHistory.Entry::content).toList() : List.of();
-            previous = previous.subList(Math.max(0, previous.size() - 2), previous.size());
+            var questions = AdviceCandidate.safeQuestions(message, history);
+            boolean raceContext = questions.size() > 1 && questions.get(1).matches("(?s).*(?:马拉松|半马|全马).*");
+            int count = isFollowUp(message) ? 2 : raceContext ? 1 : 0;
+            previous = questions.stream().skip(1).limit(count).filter(q -> !q.isBlank()).toList().reversed();
             input = "Previous user questions:\n" + String.join("\n", previous) + "\n\nCurrent question:\n" + message;
         } else {
             var questions = AdviceCandidate.safeQuestions(message, history);
@@ -202,7 +203,7 @@ public class SiteChatIntentRouter {
         boolean otherIntent = decision.intent() != Intent.OWNER_ACTIVITY;
         if (!(otherIntent ? activity != null || decision.trainingAdvice() : empty)) return decision;
         return new Decision(decision.intent(), null, false, decision.forecast(), decision.publicRaceNeed(),
-                decision.athleteResult(), decision.advice());
+                decision.athleteResult(), decision.advice(), decision.raceResult());
     }
 
     /**
@@ -217,7 +218,7 @@ public class SiteChatIntentRouter {
         if (need == null || intent != Intent.RACE_AND_ATHLETE_INFO && intent != Intent.PERSONAL_TRAINING_DECISION
                 || intent == need.intent()) return decision;
         return new Decision(need.intent(), decision.activity(), decision.trainingAdvice(), decision.forecast(), need,
-                decision.athleteResult(), decision.advice());
+                decision.athleteResult(), decision.advice(), decision.raceResult());
     }
 
     private static boolean valid(Decision decision, String message, List<String> previous) {
@@ -254,7 +255,7 @@ public class SiteChatIntentRouter {
         var locationQuery = new Activity(activity.subject(), Metric.LOCATION, activity.period(), activity.periodText(),
                 activity.days(), activity.startDate(), activity.endDate(), null);
         return new Decision(decision.intent(), locationQuery, decision.trainingAdvice(), decision.forecast(), null,
-                decision.athleteResult(), decision.advice());
+                decision.athleteResult(), decision.advice(), decision.raceResult());
     }
 
     private static String previousSubject(List<String> previous) {
@@ -388,23 +389,33 @@ public class SiteChatIntentRouter {
     public record AthleteResultCandidate(String athlete, String race, String dateText, String from, String to,
                                          String projectText, ResultField field) {}
 
+    public record RaceResultCandidate(String race, String dateText) {}
+
     private record Question(int turn, String text) {}
 
     private record LegacyDecision(Intent intent, Activity activity, boolean trainingAdvice, boolean forecast,
-                                  PublicRaceNeed publicRaceNeed, AthleteResultCandidate athleteResult) {
+                                  PublicRaceNeed publicRaceNeed, AthleteResultCandidate athleteResult,
+                                  RaceResultCandidate raceResult) {
         Decision decision() {
-            return new Decision(intent, activity, trainingAdvice, forecast, publicRaceNeed, athleteResult);
+            return new Decision(intent, activity, trainingAdvice, forecast, publicRaceNeed, athleteResult, null, raceResult);
         }
     }
 
     public record Decision(Intent intent, Activity activity, boolean trainingAdvice, boolean forecast,
-                           PublicRaceNeed publicRaceNeed, AthleteResultCandidate athleteResult, AdviceCandidate advice) {
+                           PublicRaceNeed publicRaceNeed, AthleteResultCandidate athleteResult, AdviceCandidate advice,
+                           RaceResultCandidate raceResult) {
+        public Decision(Intent intent, Activity activity, boolean trainingAdvice, boolean forecast,
+                        PublicRaceNeed publicRaceNeed, AthleteResultCandidate athleteResult, AdviceCandidate advice) {
+            this(intent, activity, trainingAdvice, forecast, publicRaceNeed, athleteResult, advice, null);
+        }
+
         public Decision(Intent intent, Activity activity, boolean trainingAdvice, boolean forecast,
                         PublicRaceNeed publicRaceNeed, AthleteResultCandidate athleteResult) {
             this(intent, activity, trainingAdvice, forecast, publicRaceNeed, athleteResult, null);
         }
 
         public Decision {
+            if (intent != Intent.RACE_AND_ATHLETE_INFO || publicRaceNeed != null || athleteResult != null) raceResult = null;
             Intent target = publicRaceNeed == null ? intent : publicRaceNeed.intent();
             if (target == Intent.OUT_OF_SCOPE || target == Intent.RACE_AND_ATHLETE_INFO
                     || target == Intent.OWNER_ACTIVITY && !trainingAdvice) advice = null;

@@ -11,6 +11,7 @@ import java.util.Optional;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import cn.watsonzhu.runagent.observability.ToolObservation;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
 import cn.watsonzhu.runagent.service.SiteChatRoute;
 import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
@@ -54,6 +55,7 @@ public final class SiteResearch {
             new Topic("跑步损伤|膝关节|伤病|扭伤|拉伤|肌腱|胫骨", "running injury prevention", "running injuries|injury|tendon"),
             new Topic("训练|跑量|备赛|配速|计划|公里|长距离|长跑|10k|5k", "running training progression", "running|跑步"));
     private final WebClient http;
+    private final ObservationRegistry observations;
     private final OwnerResearchAgent reviewer;
     private final String key;
     private final Clock clock;
@@ -69,10 +71,16 @@ public final class SiteResearch {
                         @Value("${run-agent.private-chat.web-owner-limit:24}") int owners,
                         ChatModel model, ObservationRegistry observations, PromptCatalog prompts) {
         this(WebClient.builder().codecs(c -> c.defaultCodecs().maxInMemorySize(128 * 1024)).build(),
-                key, Clock.systemUTC(), visitors, owners, new OwnerResearchAgent(model, observations, prompts));
+                key, Clock.systemUTC(), visitors, owners, new OwnerResearchAgent(model, observations, prompts), observations);
     }
 
     SiteResearch(WebClient http, String key, Clock clock, int visitors, int owners, OwnerResearchAgent reviewer) {
+        this(http, key, clock, visitors, owners, reviewer, ObservationRegistry.NOOP);
+    }
+
+    private SiteResearch(WebClient http, String key, Clock clock, int visitors, int owners,
+                         OwnerResearchAgent reviewer, ObservationRegistry observations) {
+        this.observations = observations;
         this.reviewer = reviewer;
         this.http = http;
         this.key = key.strip();
@@ -93,6 +101,24 @@ public final class SiteResearch {
         var domains = health ? HEALTH : List.<String>of();
         return TOPICS.stream().filter(topic -> topic.matches.matcher(question).find()).findFirst()
                 .map(topic -> new Plan(topic.terms, topic.matches, topic.relevant, domains));
+    }
+
+    /** A recognized running intent can outlive the fine-grained vocabulary. Never search the raw question. */
+    public Optional<Plan> fallback(Intent intent) {
+        return switch (intent) {
+            case PERSONAL_TRAINING_DECISION -> Optional.of(general("distance running training principles",
+                    "跑步|训练|running|training", List.of()));
+            case GEAR_AND_METRICS -> Optional.of(general("running equipment and performance metrics",
+                    "跑步装备|运动指标|running (?:gear|equipment|metrics)|performance metrics", List.of()));
+            case INJURY_AND_SCIENCE -> Optional.of(general("distance running sports medicine exercise physiology",
+                    "运动医学|运动生理|running|sports medicine|exercise physiology", HEALTH));
+            default -> Optional.empty();
+        };
+    }
+
+    private static Plan general(String terms, String relevant, List<String> domains) {
+        var pattern = Pattern.compile(relevant, Pattern.CASE_INSENSITIVE);
+        return new Plan(terms, pattern, pattern, domains);
     }
 
     public Optional<Plan> plan(AdvicePlan advice, TopicEvidence evidence) {
@@ -120,7 +146,8 @@ public final class SiteResearch {
         if (key.isEmpty() || !admit(owner)) return Report.unavailable();
         try {
             String query = LocalDate.now(clock).getYear() + " running " + plan.terms;
-            var response = TavilySearch.request(http, key, query, "general", 5, 2, plan.domains, Duration.ofSeconds(5)).block();
+            var response = TavilySearch.request(http, key, query, "general", 5, 2, plan.domains, Duration.ofSeconds(5),
+                    ToolObservation.RESEARCH, observations).block();
             if (response == null || !response.path("results").isArray()) return Report.unavailable();
             var pages = response.path("results").valueStream().limit(5).map(node -> {
                 var url = TavilySearch.sourceUrl(node.path("url").asString(""));

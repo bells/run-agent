@@ -18,11 +18,13 @@ import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
+import cn.watsonzhu.runagent.observability.ToolObservation;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.DailyForecast;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.EvidenceStatus;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Weather;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.WeatherFailure;
 import cn.watsonzhu.runagent.mcp.McpCatalog;
+import io.micrometer.observation.ObservationRegistry;
 import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -38,12 +40,19 @@ class WeatherEvidenceService {
     private final ObjectMapper json;
     private final Clock clock;
 
+    private final ObservationRegistry observations;
+
     @Autowired
-    WeatherEvidenceService(ObjectProvider<McpCatalog> catalogs, ObjectMapper json) {
-        this(catalogs, json, Clock.systemUTC());
+    WeatherEvidenceService(ObjectProvider<McpCatalog> catalogs, ObjectMapper json, ObservationRegistry observations) {
+        this(catalogs, json, Clock.systemUTC(), observations);
     }
 
     WeatherEvidenceService(ObjectProvider<McpCatalog> catalogs, ObjectMapper json, Clock clock) {
+        this(catalogs, json, clock, ObservationRegistry.NOOP);
+    }
+
+    private WeatherEvidenceService(ObjectProvider<McpCatalog> catalogs, ObjectMapper json, Clock clock, ObservationRegistry observations) {
+        this.observations = observations;
         this.catalogs = catalogs;
         this.json = json;
         this.clock = clock;
@@ -248,7 +257,14 @@ class WeatherEvidenceService {
         }
         String raw;
         try {
-            raw = callback.orElseThrow().call(json.writeValueAsString(arguments), new ToolContext(Map.of()));
+            var operation = switch (tool) {
+                case "openmeteo_search_locations" -> ToolObservation.LOCATION;
+                case "openmeteo_get_forecast" -> ToolObservation.FORECAST;
+                case "openmeteo_get_air_quality" -> ToolObservation.AIR;
+                default -> throw new IllegalArgumentException("Unknown weather tool");
+            };
+            String input = json.writeValueAsString(arguments);
+            raw = operation.call(observations, () -> callback.orElseThrow().call(input, new ToolContext(Map.of())));
         } catch (RuntimeException failure) {
             return new ToolResult(null, search ? WeatherFailure.SEARCH_FAILED : WeatherFailure.FORECAST_FAILED);
         }

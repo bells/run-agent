@@ -1,8 +1,11 @@
 package cn.watsonzhu.runagent.observability;
 
 import java.util.List;
-import java.util.Map;
 import cn.watsonzhu.runagent.evaluation.ScriptedChatModel;
+import cn.watsonzhu.runagent.marathon.MarathonChat;
+import io.micrometer.observation.ObservationRegistry;
+import reactor.core.publisher.Mono;
+import tools.jackson.databind.json.JsonMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -21,6 +24,8 @@ import static org.assertj.core.api.Assertions.*;
 class ManagementEndpointTest {
     @Autowired Environment environment;
     @Autowired RunAgentObservation observations;
+    @Autowired SiteChatMetrics siteMetrics;
+    @Autowired ObservationRegistry registry;
     @Test void managementExposesOnlyAllowlistedEndpointsAndPublishesRealBuckets() {
         int port = environment.getRequiredProperty("local.management.port", Integer.class);
         var client = WebTestClient.bindToServer().baseUrl("http://127.0.0.1:" + port).build();
@@ -30,11 +35,27 @@ class ManagementEndpointTest {
         for (String endpoint : List.of("env", "configprops", "beans", "heapdump", "threaddump", "loggers", "shutdown"))
             client.get().uri("/actuator/" + endpoint).exchange().expectStatus().isNotFound();
         observations.agent("synthetic-execution", () -> 3, () -> "synthetic");
+        try (var turn = siteMetrics.start("synthetic-private-request-id")) {
+            turn.orchestration(false);
+            turn.race(MarathonChat.EvidenceOutcome.NO_EVIDENCE);
+            ToolObservation.REPORT_WEB.observe(registry, Mono.just(new JsonMapper().readTree("{\"results\":[]}"))).block();
+        }
+        try (var turn = siteMetrics.start("synthetic-no-tool-id")) {
+            turn.orchestration(false);
+            turn.race(MarathonChat.EvidenceOutcome.NO_EVIDENCE);
+        }
         var yaml = new org.springframework.beans.factory.config.YamlPropertiesFactoryBean();
         yaml.setResources(new org.springframework.core.io.FileSystemResource("observability/prometheus.yml"));
         String metricsPath = yaml.getObject().getProperty("scrape_configs[0].metrics_path", "/metrics");
         String scrape = client.get().uri(metricsPath).exchange().expectStatus().isOk().expectBody(String.class).returnResult().getResponseBody();
         assertThat(scrape).contains("runagent_agent_seconds_bucket", "runagent_agent_tool_calls_count").doesNotContain("synthetic-execution", "synthetic-test-key");
+        assertThat(scrape).doesNotContain("synthetic-private-request-id", "synthetic-no-tool-id");
+        assertThat(scrape.lines().filter(line -> line.startsWith("runagent_tool_call_seconds_count{")))
+                .anySatisfy(line -> assertThat(line).contains("tool=\"tavily\"", "operation=\"race_report_web\"", "outcome=\"empty\""));
+        for (String status : List.of("called", "not_called")) {
+            assertThat(scrape.lines().filter(line -> line.startsWith("runagent_chat_turn_seconds_count{")))
+                    .anySatisfy(line -> assertThat(line).contains("tavily=\"" + status + "\"", "outcome=\"no_evidence\""));
+        }
         assertThat(environment.getProperty("management.server.address")).isEqualTo("127.0.0.1");
     }
     @TestConfiguration static class Models {

@@ -19,6 +19,12 @@ For a named public race, set publicRaceNeed to LINEUP when the user asks who is 
 or RACE_WEEK_PREPARATION when they want practical guidance for the days immediately before or during the event.
 Otherwise return null. The host resolves the race from its catalogue, dates and tool permissions independently.
 
+For race-wide results, winners, leading finishers or a request to search for them, use RACE_AND_ATHLETE_INFO
+with raceResult. Copy race verbatim (including city or district, excluding date, time of day and question words).
+Copy dateText only from the CURRENT question, e.g. 今天, 昨天 or 12月20日, otherwise null. A short follow-up
+like 去搜索查下前几名是谁 can reuse the race from the immediately preceding user question. A new race overrides it.
+Leave raceResult null for a named runner, private results, forecasts, preparation or other race topics.
+
 A question may ask for a named public runner's past race, placing or finish time. When it does, also fill
 athleteResult, and keep the intent that the whole question mainly asks for:
 - athlete: the runner's literal name from the question or recent questions, never guess an identity.

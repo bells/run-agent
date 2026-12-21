@@ -38,6 +38,8 @@ import cn.watsonzhu.runagent.service.SiteChatRoute;
 import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
 import cn.watsonzhu.runagent.service.SiteChatRoute.Mode;
 import cn.watsonzhu.runagent.service.SiteTrainingChat;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 import reactor.core.publisher.Mono;
@@ -53,6 +55,7 @@ import cn.watsonzhu.runagent.service.SiteChatWorkflow.Action;
 import static cn.watsonzhu.runagent.controller.PrivateApiAccess.error;
 
 final class SiteChatEngine {
+    private static final Logger LOG = LoggerFactory.getLogger(SiteChatEngine.class);
     private static final java.util.regex.Pattern BOOK_ONLY = java.util.regex.Pattern.compile("书里|书中|哪本书|哪一章|书上怎么说");
     private static final java.util.regex.Pattern LOCAL_ONLY = java.util.regex.Pattern.compile(
             "《[^》]+》|只(?:看|查|用|参考|根据|依据|按).{0,6}书|(?:不要|不用|别|禁止|不许|不能|不)(?:再)?(?:联网|上网|搜索网页|查网页|查网络|搜网页|外查)|仅限书籍");
@@ -265,6 +268,17 @@ final class SiteChatEngine {
                     return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, control, advicePlan));
                 }
             }
+            if (athleteLookup && (early == null || early.athleteResult() == null && early.publicRaceNeed() == null
+                    && early.intent() != Intent.OWNER_ACTIVITY && early.intent() != Intent.OUT_OF_SCOPE)) {
+                var result = metrics.stage(Stage.RACE, () -> marathons.raceResults(request.message(), request.history(),
+                        early == null ? null : early.raceResult(), ownerAuthorized, requestId, webAllowed(request),
+                        control::canStart));
+                if (result.isPresent()) {
+                    var race = result.orElseThrow();
+                    turn.race(race.evidenceOutcome());
+                    return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, control, advicePlan));
+                }
+            }
             if (early != null && early.intent() == Intent.OUT_OF_SCOPE && rules.intent() == Intent.UNDETERMINED) return outside();
             if (early != null && early.athleteResult() != null) {
                 var candidate = early.athleteResult();
@@ -339,6 +353,7 @@ final class SiteChatEngine {
                 return finish(answerOwner(requestId, request, ownerAuthorized, turn, ruleStats, semantic, control, advicePlan));
             }
             if (route.intent() == Intent.RACE_AND_ATHLETE_INFO && !(advicePlan != null && advicePlan.forecastRequested())) {
+                LOG.info("site_race requestId={} status=NO_RESOLVED_TARGET", requestId);
                 turn.race(MarathonChat.EvidenceOutcome.NO_EVIDENCE);
                 return finish(success(requestId, "目前没有查到与这条问题匹配的可核验赛事资料。请补充赛事或跑者全名、届次及项目。", null));
             }
@@ -399,7 +414,9 @@ final class SiteChatEngine {
                 if (plan != null) return Action.SEARCH;
             } else if (research != null && bookTopic != null && !weatherRequested && webAllowed(request)) {
                 plan = research.plan(route.intent(), request.message(), mode)
-                        .or(() -> refersBack ? research.plan(route.intent(), bookTopic, mode) : Optional.empty()).orElse(null);
+                        .or(() -> refersBack ? research.plan(route.intent(), bookTopic, mode) : Optional.empty())
+                        .or(() -> research.fallback(rules.intent() == Intent.INJURY_AND_SCIENCE
+                                ? Intent.INJURY_AND_SCIENCE : route.intent())).orElse(null);
                 if (plan != null && (bundle == null || bundle.excerpts().stream().noneMatch(plan::coveredBy))) {
                     return Action.SEARCH;
                 }
@@ -505,7 +522,7 @@ final class SiteChatEngine {
 
     private boolean webAllowed(PrivateChatRequest request) {
         return !BOOK_ONLY.matcher(request.message()).find()
-                && (mode != Mode.FULL || !LOCAL_ONLY.matcher(request.message()).find());
+                && !LOCAL_ONLY.matcher(request.message()).find();
     }
 
     private Optional<SiteResearch.Plan> topicSearch(PrivateChatRequest request, AdvicePlan plan, TopicEvidence topics) {

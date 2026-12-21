@@ -15,6 +15,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import cn.watsonzhu.runagent.observability.ToolObservation;
 import cn.watsonzhu.runagent.evidence.TavilySearch;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics.Stage;
@@ -80,6 +81,7 @@ final class MarathonUpdatesClient {
             """;
 
     private final String apiKey;
+    private final ObservationRegistry observations;
     private final ChatClient extractor;
     private final WebClient http;
     private final boolean disableThinking;
@@ -100,6 +102,7 @@ final class MarathonUpdatesClient {
     private MarathonUpdatesClient(String apiKey, ChatModel model, ObservationRegistry observations, WebClient http,
                                   boolean disableThinking, SiteChatMetrics metrics) {
         this.apiKey = apiKey.strip();
+        this.observations = observations;
         this.extractor = ChatClient.builder(model, observations, null, null).build();
         this.http = http;
         this.disableThinking = disableThinking;
@@ -109,8 +112,8 @@ final class MarathonUpdatesClient {
     Lookup lookup(Query query) {
         if (apiKey.isEmpty()) throw new IllegalStateException("Marathon updates search is not configured");
         List<Source> sources = metrics.stage(Stage.RACE_SEARCH, () -> search(query));
-        // Calendar rows are matched against the excerpts directly. No generative step can add a date or a link.
-        if (sources.isEmpty() || query.kind() == Kind.CALENDAR) return new Lookup(sources, List.of());
+        // Calendar and podium reports are checked directly against the excerpts.
+        if (sources.isEmpty() || query.kind() == Kind.CALENDAR || query.kind() == Kind.RACE_REPORT) return new Lookup(sources, List.of());
         var roster = sources.stream().flatMap(source -> MarathonEntryList.read(query, source).stream())
                 .map(MarathonEntryList.Entry::name).distinct().limit(24).toList();
         String excerpts = IntStream.range(0, sources.size()).mapToObj(index -> {
@@ -147,11 +150,13 @@ final class MarathonUpdatesClient {
     private List<Source> search(Query query) {
         if (query.kind() == Kind.CALENDAR) return calendarSources(query);
         var general = search(query, query.searchText(), false);
-        if (query.kind() == Kind.ATHLETE_RESULT) {
+        if (query.kind() == Kind.ATHLETE_RESULT || query.kind() == Kind.RACE_REPORT) {
             // News and general search index different publishers. Share one extraction and one deadline.
-            String scope = query.from().equals(query.to()) ? query.from().toString()
+            String scope = query.from() == null ? String.valueOf(query.year())
+                    : query.from().equals(query.to()) ? query.from().toString()
                     : query.from() + " 至 " + query.to();
-            String terms = query.subject() + " " + scope + " " + (query.race() == null ? "马拉松" : query.race())
+            String terms = query.kind() == Kind.RACE_REPORT ? query.subject() + " " + scope + " 男子 女子 夺冠 战报"
+                    : query.subject() + " " + scope + " " + (query.race() == null ? "马拉松" : query.race())
                     + (query.project() == null ? "" : " " + query.project()) + " 赛报 完赛 排名 成绩";
             var web = search(query, terms, false, "general");
             return Mono.zip(general.materialize(), web.materialize(), (news, pages) -> {
@@ -194,7 +199,8 @@ final class MarathonUpdatesClient {
         // A single wall-clock budget covers the entire fan-out, including queued searches.
         var searches = CalendarDiscovery.searches(query);
         var results = Flux.fromIterable(searches).flatMap(terms ->
-                        TavilySearch.request(http, apiKey, terms, "general", 6, 2, List.of(), SEARCH_TIMEOUT)
+                        TavilySearch.request(http, apiKey, terms, "general", 6, 2, List.of(), SEARCH_TIMEOUT,
+                                ToolObservation.CALENDAR, observations)
                                 .map(response -> readSources(query, response)).materialize(), 3)
                 .take(SEARCH_TIMEOUT).collectList().block();
         var unique = new LinkedHashMap<URI, Source>();
@@ -213,12 +219,16 @@ final class MarathonUpdatesClient {
 
     private Mono<List<Source>> search(Query query, String searchText, boolean officialLineup) {
         return search(query, searchText, officialLineup,
-                query.kind() == Kind.ATHLETE_RESULT || query.kind() == Kind.BRIEFING ? "news" : "general");
+                query.kind() == Kind.ATHLETE_RESULT || query.kind() == Kind.RACE_REPORT || query.kind() == Kind.BRIEFING ? "news" : "general");
     }
 
     private Mono<List<Source>> search(Query query, String searchText, boolean officialLineup, String topic) {
+        boolean news = topic.equals("news");
+        var operation = query.kind() == Kind.RACE_REPORT
+                ? (news ? ToolObservation.REPORT_NEWS : ToolObservation.REPORT_WEB)
+                : (news ? ToolObservation.UPDATES_NEWS : ToolObservation.UPDATES_WEB);
         return TavilySearch.request(http, apiKey, searchText, topic, officialLineup ? 3 : MAX_RESULTS, officialLineup ? 3 : 2,
-                        officialLineup ? List.of(WORLD_ATHLETICS) : List.of(), SEARCH_TIMEOUT)
+                        officialLineup ? List.of(WORLD_ATHLETICS) : List.of(), SEARCH_TIMEOUT, operation, observations)
                 .map(response -> readSources(query, response));
     }
 

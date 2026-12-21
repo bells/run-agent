@@ -131,6 +131,10 @@ final class MarathonUpdates {
     }
 
     Answer answerWithEvidence(Query query, boolean owner, String requestId) {
+        return answerWithEvidence(query, owner, requestId, false);
+    }
+
+    Answer answerWithEvidence(Query query, boolean owner, String requestId, boolean retryMiss) {
         LocalDate today = LocalDate.now(clock.withZone(CHINA));
         List<Supported> local = store == null || !query.persistFacts() ? List.of() : select(query, store.read(query), today);
         Set<Fact> missing = query.missing(local);
@@ -139,7 +143,7 @@ final class MarathonUpdates {
             return new Answer(render(query, local), SOURCED);
         }
 
-        Admission admission = admit(query, owner, requestId);
+        Admission admission = admit(query, owner, requestId, retryMiss);
         if (admission != null) {
             return admission.cached() || local.isEmpty() ? admission.answer()
                     : new Answer(render(query, local) + "\n\n" + admission.answer().content(), PARTIAL);
@@ -149,8 +153,9 @@ final class MarathonUpdates {
         try {
             Query search = missing.isEmpty() ? query : query.withRequested(missing);
             var result = lookup.apply(search);
-            if (query.kind() == Kind.CALENDAR) {
-                Answer answer = CalendarDiscovery.answer(query, result.sources(), today);
+            if (query.kind() == Kind.CALENDAR || query.kind() == Kind.RACE_REPORT) {
+                Answer answer = query.kind() == Kind.CALENDAR ? CalendarDiscovery.answer(query, result.sources(), today)
+                        : RaceReport.answer(query, result.sources(), today);
                 boolean found = answer.outcome() == SOURCED;
                 remember(query, answer, found ? POSITIVE_TTL : NEGATIVE_TTL);
                 logOutcome(query, answer.outcome().name(), requestId, started);
@@ -168,7 +173,9 @@ final class MarathonUpdates {
             return answer;
         } catch (RuntimeException failure) {
             logOutcome(query, "UNAVAILABLE", requestId, started);
-            String unavailable = "赛事动态查询暂时不可用，请稍后再试。";
+            String unavailable = query.kind() == Kind.RACE_REPORT
+                    ? query.scope() + "公开赛报检索暂时不可用，暂时无法核实完整排名。"
+                    : "赛事动态查询暂时不可用，请稍后再试。";
             return local.isEmpty() ? new Answer(unavailable, DEGRADED)
                     : new Answer(render(query, local) + "\n\n" + unavailable, PARTIAL);
         } finally {
@@ -185,11 +192,11 @@ final class MarathonUpdates {
         return "截至 " + today + "，未查到可核对的" + query.scope() + query.kind.label + "公开资料。";
     }
 
-    private synchronized Admission admit(Query query, boolean owner, String requestId) {
+    private synchronized Admission admit(Query query, boolean owner, String requestId, boolean retryMiss) {
         Instant now = clock.instant();
         cache.values().removeIf(entry -> !now.isBefore(entry.expires()));
         Cached cached = cache.get(query);
-        if (cached != null) {
+        if (cached != null && !(retryMiss && cached.answer().outcome() == NO_EVIDENCE)) {
             LOG.info("marathon_updates kind={} status=CACHE_HIT requestId={}", query.kind(), requestId);
             return new Admission(cached.answer(), true);
         }
@@ -743,6 +750,7 @@ final class MarathonUpdates {
         BRIEFING("赛前公告", "组委会 最新公告 起跑时间调整 交通 检录 安全提示"),
         LINEUP("精英阵容", "精英选手 特邀 参赛阵容 名单"),
         ATHLETE("参赛计划", "马拉松 参赛 下一站"),
+        RACE_REPORT("公开赛报", "男女 冠军 前三 成绩 赛报"),
         ATHLETE_RESULT("近期比赛成绩", "马拉松 最新比赛成绩 完赛 战报"),
         COURSE("赛道公开资料", "赛道 路线 爬升 竞赛规程"),
         CALENDAR("公开赛历", "马拉松 赛历 比赛日期 报名 组委会"),
@@ -822,7 +830,7 @@ final class MarathonUpdates {
 
         boolean persistFacts() {
             // A short stored quote omits roster headings and can outlive an amended race-week notice.
-            return kind != Kind.BRIEFING && kind != Kind.LINEUP && kind != Kind.CALENDAR;
+            return kind != Kind.BRIEFING && kind != Kind.LINEUP && kind != Kind.CALENDAR && kind != Kind.RACE_REPORT;
         }
 
         String storageKey() { return storageKey(project); }
@@ -858,7 +866,7 @@ final class MarathonUpdates {
                 terms = (race == null ? "马拉松" : race) + " " + terms
                         + (requested.contains(Fact.RANK) ? " 夺冠 成绩" : "");
             }
-            if (kind == Kind.BRIEFING) dateOrEdition = to.format(DateTimeFormatter.ofPattern("uuuu年M月d日"));
+            if (kind == Kind.BRIEFING || kind == Kind.RACE_REPORT && from != null) dateOrEdition = to.format(DateTimeFormatter.ofPattern("uuuu年M月d日"));
             if (kind == Kind.LINEUP && worldAthleticsLineupSearch().isEmpty()) {
                 terms += englishName().map(name -> " " + name + " elite field preview").orElse("");
             }

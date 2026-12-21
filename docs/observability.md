@@ -228,3 +228,39 @@ Observability告诉我们“发生了什么”，Governance规定“允许消耗
 | `PAUSED` | 站点预报已被配置暂停，未调用天气工具 |
 
 不记录问题、城市、坐标、原始载荷或异常正文。原因码不进入会话响应。可选的 AQI 缺失不会使有可用测量值的小时预报失败。
+
+## 站点工具调用
+
+验收以一次实际执行为单位。一次聊天可以没有工具调用，也可以调用多次。同一个 `requestId` 下，先查官网再并发查新闻和普通网页是三次 Tavily 尝试。缓存、缺少密钥、配额拦截和未订阅的请求不算调用。应用发起调用不能证明供应商已收到或计费。
+
+- `runagent.chat.turn` 标记站点聊天轮次，`runagent.tool.call` 在工具执行时产生。低基数维度只使用固定的 `tool`、`operation`、`outcome`。请求标识只用于日志和 Trace 高基数属性。日志和 Trace 均不得包含查询词、请求头、工具参数、结果正文或原始异常。
+- 以 `runagent_tool_call_seconds_count` 统计完成的调用，按结果拆分。Tavily 成功但无候选、请求失败、超时和取消分别统计。候选通过业务校验的情况仍看赛事或知识证据状态。MCP 统计回调的执行，书籍统计实际检索，后续内容校验另计。
+- 测试使用合成数据、本地 HTTP 替身和内存 OTel exporter，核对次数、父子关系、失败脱敏与标签。生产是否留存 Trace 取决于采样、导出和接收端配置。
+
+### 如何判断某轮是否联网
+
+在宿主机日志中按服务端返回的 `X-Request-Id` 过滤。先查 `chat_tools` 的 `calls` 和 `tavilyCalls`，再看同一 ID 的 `tool_call`。汇总为零表示该轮结束前未启动对应的受观测调用。缺少汇总日志时不能断言调用为零。定时任务没有站点轮次，工具计时仍会记录，查单轮要用日志或 Trace。
+
+| 工具 | 操作 |
+| --- | --- |
+| `tavily` | `official` 查官方域名，`race_report_news` 和 `race_report_web` 补查公开战报，`updates_news` 和 `updates_web` 查其他动态，`calendar` 补赛历，`research` 补普通跑步资料 |
+| `official` | `page` 与 `image` 直接读取赛事官网或图片 |
+| `weather_mcp` | `openmeteo_search_locations`、`openmeteo_get_forecast`、`openmeteo_get_air_quality` |
+| `running_mcp` | `getRunningSummary`、`getRecentRuns`、`getPersonalBest` |
+| `books` | `retrieve` 请求书籍证据 |
+
+工具成功表示完成调用，Tavily 空结果为 `empty`，其他状态有 `unavailable`、`invalid_response`、`timeout`、`cancelled` 和 `error`。同一份候选可能被业务校验全部拒绝。按请求继续看 `marathon_updates` 或天气失败原因。模型调用继续沿用 Spring AI 观测，不计入聊天工具次数。
+
+Prometheus 统计最近一小时每个操作的完成次数，包含后台调用。
+
+```promql
+sum by (tool, operation, outcome) (increase(runagent_tool_call_seconds_count[1h]))
+```
+
+只统计站点赛事轮次是否发起 Tavily 调用，可按 `tavily=called/not_called` 分组。
+
+```promql
+sum by (tavily, outcome) (increase(runagent_chat_turn_seconds_count{intent="race_and_athlete_info"}[1h]))
+```
+
+Trace 按 `requestId` 搜索 `runagent.chat.turn`，查看 `tavily.calls` 和 `tool.calls` 及下级 `runagent.tool.call`。站点轮次在执行聊天时开始，已保存的会话重放和入口鉴权拒绝不会重新执行。采样和导出关闭时使用日志与 Prometheus，不能从旧版本日志还原缺失的 Span。生产启用导出前需核实私有 OTLP 接收端、采样比例、保存期限和访问权限，不能把本地全采样配置直接套用到生产。

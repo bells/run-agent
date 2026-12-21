@@ -15,6 +15,9 @@ import cn.watsonzhu.runagent.marathon.MarathonChat.EvidenceOutcome;
 import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Metrics;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -25,9 +28,20 @@ public final class SiteChatMetrics {
     private static final Logger log = LoggerFactory.getLogger(SiteChatMetrics.class);
     private static final SiteChatMetrics DEFAULT = new SiteChatMetrics(Metrics.globalRegistry);
     private final MeterRegistry meters;
+    private final ObservationRegistry observations;
 
     public SiteChatMetrics(MeterRegistry meters) {
+        this(meters, ObservationRegistry.NOOP);
+    }
+
+    @Autowired
+    public SiteChatMetrics(MeterRegistry meters, ObservationRegistry observations) {
         this.meters = meters;
+        this.observations = observations;
+    }
+
+    public <T> T books(Supplier<T> action) {
+        return ToolObservation.BOOKS.call(observations, action);
     }
 
     public static SiteChatMetrics defaultRegistry() {
@@ -110,8 +124,16 @@ public final class SiteChatMetrics {
         private String path;
         private final String requestId;
 
+        private final Observation observation;
+        private final Observation.Scope scope;
+        private final ToolObservation.Counts counts = new ToolObservation.Counts();
+
         private Turn(String requestId) {
             this.requestId = requestId;
+            observation = Observation.createNotStarted("runagent.chat.turn", observations);
+            if (requestId != null) observation.highCardinalityKeyValue("requestId", requestId);
+            if (!observation.isNoop()) observation.getContext().put(ToolObservation.Counts.class, counts);
+            scope = observation.isNoop() ? Observation.Scope.NOOP : observation.start().openScope();
         }
 
         public void orchestration(boolean owner) { path = owner ? "owner_supervisor" : "visitor_workflow"; }
@@ -161,6 +183,21 @@ public final class SiteChatMetrics {
 
         @Override
         public void close() {
+            int tavily = counts.tavily.get();
+            int calls = counts.calls.get();
+            try {
+                observation.lowCardinalityKeyValue("intent", label(intent)).lowCardinalityKeyValue("outcome", label(outcome))
+                        .lowCardinalityKeyValue("tavily", tavily == 0 ? "not_called" : "called")
+                        .highCardinalityKeyValue("tavily.calls", Integer.toString(tavily))
+                        .highCardinalityKeyValue("tool.calls", Integer.toString(calls));
+                if (!observation.isNoop()) {
+                    log.info("chat_tools requestId={} intent={} outcome={} calls={} tavilyCalls={}",
+                            requestId, intent, outcome, calls, tavily);
+                }
+            } finally {
+                scope.close();
+                observation.stop();
+            }
             if (path != null) {
                 meters.timer("runagent.chat.path.duration", "path", path, "intent", label(intent), "outcome", label(outcome))
                         .record(System.nanoTime() - started, TimeUnit.NANOSECONDS);

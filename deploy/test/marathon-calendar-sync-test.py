@@ -2,7 +2,7 @@
 """Exercise scheduled publication and rollback of the marathon calendar without network sources."""
 
 from contextlib import ExitStack, redirect_stdout
-from datetime import datetime, timedelta
+from datetime import date, datetime, timezone
 import fcntl
 import importlib.util
 import io
@@ -16,7 +16,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
-from zoneinfo import ZoneInfo
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -24,7 +23,6 @@ JOB = REPOSITORY / "deploy" / "marathon-calendar-sync.py"
 FIXTURE = REPOSITORY / "src/test/resources/marathon/synthetic_calendar.json"
 LIST_URL = "https://calendar.example/"
 EVENT_URL = "https://calendar.example/events/123"
-SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 class CalendarSyncTest(unittest.TestCase):
@@ -39,8 +37,11 @@ class CalendarSyncTest(unittest.TestCase):
         self.data.mkdir(parents=True)
         self.active = self.data / "marathon_events.json"
         self.previous = self.data / ".marathon_events.previous.json"
-        # Ten days ahead keeps the one listed edition inside the three-month window on any day the test runs.
-        self.race_day = datetime.now(SHANGHAI).date() + timedelta(days=10)
+        # Keep both editions inside the job's three-month window regardless of when CI runs.
+        clock = patch.object(self.job, "datetime")
+        clock.start().now.return_value = datetime(2026, 12, 21, tzinfo=timezone.utc)
+        self.addCleanup(clock.stop)
+        self.race_day = date(2026, 12, 31)
         seed = json.loads(FIXTURE.read_text(encoding="utf-8"))
         edition = seed["events"][0]
         edition.update(event_id=f"fixture_half_{self.race_day.year}", year=self.race_day.year,
@@ -115,15 +116,26 @@ class CalendarSyncTest(unittest.TestCase):
         self.assertEqual(0o644, stat.S_IMODE(self.active.stat().st_mode), "the container reads the snapshot as another user")
         self.assertFalse(self.previous.exists())
 
-        self.race_day += timedelta(days=1)
+        self.race_day = date(2026, 12, 30)
         self.cards, self.details_page = self.listing(), self.details()
         self.job.refresh(fetch=self.fetch)
-        self.assertEqual(json.loads(self.active.read_text(encoding="utf-8"))["events"][0]["race_date"],
-                         self.race_day.isoformat())
+        events = json.loads(self.active.read_bytes())["events"]
+        self.assertEqual([(event["event_id"], event["race_date"]) for event in events],
+                         [("fixture_half_2026", "2026-12-30")])
         self.assertEqual(first, self.previous.read_bytes())
 
         self.assertIsNone(self.job.refresh(rollback=True))
         self.assertEqual(first, self.active.read_bytes())
+        self.assertEqual(first, self.previous.read_bytes())
+
+    def test_new_year_adds_an_edition_without_overwriting_the_previous_one(self):
+        first = self.job.refresh(fetch=self.fetch)
+        self.race_day = date(2027, 1, 1)
+        self.cards, self.details_page = self.listing(), self.details()
+        self.job.refresh(fetch=self.fetch)
+        events = json.loads(self.active.read_bytes())["events"]
+        self.assertEqual([(event["event_id"], event["race_date"]) for event in events],
+                         [("fixture_half_2026", "2026-12-31"), ("fixture_half_2027", "2027-01-01")])
         self.assertEqual(first, self.previous.read_bytes())
 
     def test_failed_or_unverifiable_source_keeps_active_snapshot(self):

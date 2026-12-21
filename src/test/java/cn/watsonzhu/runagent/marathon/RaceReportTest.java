@@ -30,6 +30,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import cn.watsonzhu.runagent.agent.RunAgentService;
+import cn.watsonzhu.runagent.conversation.ChatHistory;
 import cn.watsonzhu.runagent.controller.PrivateChatController;
 import cn.watsonzhu.runagent.marathon.MarathonUpdates.*;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
@@ -99,7 +100,7 @@ class RaceReportTest {
     }
     @Test
     @ExtendWith(OutputCaptureExtension.class)
-    void officialMissReallyPostsTwoUnrestrictedTavilyRequestsBeforeSseDone(CapturedOutput logs) throws Exception {
+    void officialMissPostsThreeDistinctSearchesAndCountsOnlyUniqueSourcesBeforeSseDone(CapturedOutput logs) throws Exception {
         var meters = new SimpleMeterRegistry();
         var registry = ObservationRegistry.create();
         registry.observationConfig().observationHandler(new DefaultMeterObservationHandler(meters));
@@ -115,7 +116,15 @@ class RaceReportTest {
                             + "女子组前三名均来自示例队。冠军李甲，成绩2小时32分22秒；亚军李乙，成绩2小时33分45秒。"
                             + "中国籍选手中，男子组第一名周甲，成绩2小时22分00秒。");
             boolean web = "general".equals(request.path("topic").asString(""));
-            byte[] response = json.writeValueAsBytes(Map.of("results", web ? List.of(article) : List.of()));
+            var extra = Map.of("title", "2026广州马拉松", "url", "https://city.example/awards",
+                    "content", "12月20日，2026广州马拉松完赛。女子组季军李丙，成绩2小时34分15秒。");
+            var prior = Map.of("title", "2025广州马拉松", "url", "https://old.example/news",
+                    "content", "12月20日，2025广州马拉松男子组季军周丙，成绩2小时14分05秒。");
+            var tracked = Map.of("title", article.get("title"), "url", "https://sports.example/news?utm_source=other",
+                    "content", article.get("content"));
+            var results = request.path("query").asString().contains("获奖名单") ? List.of(tracked, extra, prior)
+                    : web ? List.of(article) : List.of();
+            byte[] response = json.writeValueAsBytes(Map.of("results", results));
             exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, response.length);
             try (var out = exchange.getResponseBody()) {
@@ -141,14 +150,15 @@ class RaceReportTest {
                     .accept(MediaType.TEXT_EVENT_STREAM).bodyValue(Map.of("message", "那今天上午广州马拉松的成绩"))
                     .exchange().expectStatus().isOk().expectHeader().exists("X-Request-Id").expectBody().returnResult();
             String events = new String(response.getResponseBody(), java.nio.charset.StandardCharsets.UTF_8);
-            assertThat(events).contains("event:done", "林甲", "林乙", "李甲", "李乙", "sports.example")
-                    .doesNotContain("event:error", "周甲", "已过");
-            assertThat(requests).hasSize(3);
+            assertThat(events).contains("event:done", "林甲", "林乙", "李甲", "李乙", "sports.example",
+                            "李丙", "city.example", "筛选 3 篇资料", "列出 2 个来源")
+                    .doesNotContain("event:error", "周甲", "周丙", "old.example", "已过");
+            assertThat(requests).hasSize(4);
             String id = response.getResponseHeaders().getFirst("X-Request-Id");
-            assertThat(logs.getAll()).contains("chat_tools requestId=" + id, "tavilyCalls=3")
+            assertThat(logs.getAll()).contains("chat_tools requestId=" + id, "tavilyCalls=4")
                     .doesNotContain("林甲", "今天上午", "Authorization");
-            for (String operation : List.of("official", "race_report_news", "race_report_web")) {
-                String status = operation.equals("race_report_web") ? "success" : "empty";
+            for (String operation : List.of("official", "race_report_news", "race_report_web", "race_report_details")) {
+                String status = operation.equals("official") || operation.equals("race_report_news") ? "empty" : "success";
                 assertThat(meters.get("runagent.tool.call").tags("tool", "tavily", "operation", operation,
                         "outcome", status).timer().count()).isOne();
                 assertThat(logs.getAll()).contains("tool_call requestId=" + id + " tool=tavily operation=" + operation);
@@ -160,16 +170,29 @@ class RaceReportTest {
             WebTestClient.bindToController(cached).build().post().uri("/api/v1/chat")
                     .bodyValue(Map.of("message", "今天上午广州马拉松成绩？")).exchange().expectStatus().isOk()
                     .expectBody().jsonPath("$.content").value(String.class, answer -> assertThat(answer).contains("林甲"));
-            assertThat(requests).hasSize(3);
+            assertThat(requests).hasSize(4);
             assertThat(logs.getAll()).contains("status=CACHE_HIT", "tavilyCalls=0");
             assertThat(meters.find("runagent.tool.call").timers().stream()
-                    .mapToLong(io.micrometer.core.instrument.Timer::count).sum()).isEqualTo(3);
+                    .mapToLong(io.micrometer.core.instrument.Timer::count).sum()).isEqualTo(4);
 
             assertThat(requests.getFirst().path("include_domains").toString()).contains("guangzhou-marathon.com");
-            assertThat(requests.subList(1, 3)).allSatisfy(body -> {
+            assertThat(requests.subList(1, 4)).allSatisfy(body -> {
                 assertThat(body.has("include_domains")).isFalse();
                 assertThat(body.path("query").asString()).contains("广州马拉松", "2026").doesNotContain("上午", "今天", "那");
-            }).extracting(body -> body.path("topic").asString()).containsExactlyInAnyOrder("news", "general");
+            }).extracting(body -> body.path("topic").asString()).containsExactlyInAnyOrder("news", "general", "general");
+            var count = chat.raceResults("今天广州马拉松破三人数是多少？", List.of(),
+                    new SiteChatIntentRouter.RaceResultCandidate(GUANGZHOU, "今天"), true, "count", true, () -> true);
+            assertThat(count.orElseThrow().content()).isEqualTo("2026-12-20 广州马拉松暂时没有可核实的破三人数。");
+            assertThat(requests).hasSize(7);
+            assertThat(requests.subList(4, 7)).allSatisfy(body -> {
+                assertThat(body.has("include_domains")).isFalse();
+                assertThat(body.path("query").asString()).contains("广州马拉松", "2026", "破三")
+                        .doesNotContain("男子", "冠军", "夺冠", "前三", "今天");
+            }).extracting(body -> body.path("topic").asString()).containsExactlyInAnyOrder("news", "general", "general");
+            assertThat(requests.subList(1, 7)).extracting(body -> body.path("query").asString()).doesNotHaveDuplicates();
+            assertThat(requests.subList(4, 7)).anyMatch(body -> body.path("query").asString().contains("净成绩"));
+            assertThat(logs.getAll()).contains("reportFocus=SUB_THREE", "reportFocus=RESULTS")
+                    .doesNotContain("林甲", "破三人数", "Authorization");
             verifyNoInteractions(agent);
         } finally {
             server.stop(0);
@@ -269,5 +292,130 @@ class RaceReportTest {
         var mixed = new Source("2026青溪南山半马", source.url(), DAY,
                 "12月20日，2026青溪南山半马鸣枪。云河半马男子组冠军为赵丁，成绩为1小时10分02秒。");
         assertThat(RaceReport.answer(q, List.of(mixed), DAY).content()).doesNotContain("赵丁");
+    }
+
+    @Test
+    void fourTurnsSeparateResultsTopThreeAndCountsEvenWithWarmCache() {
+        var now = Clock.offset(CLOCK, java.time.Duration.ofDays(1));
+        var updates = new MarathonUpdates(now, 5, 5, query -> {
+            searches.add(query);
+            String title = "2026" + query.subject() + "赛报";
+            return new Lookup(List.of(
+                    new Source(title, URI.create("https://one.example/news"), DAY,
+                            "12月20日鸣枪。男子组冠军林甲，成绩1小时03分26秒。女子组冠军李甲，成绩1小时10分30秒。"),
+                    new Source(title, URI.create("https://two.example/news"), DAY,
+                            "12月20日开跑。男子组，林甲以 1 小时 03 分 26 秒夺冠，林乙、林丙分获二、三名。"
+                            + "女子组前三名均来自示例队。冠军李甲，成绩1小时10分30秒；亚军李乙，成绩1小时10分55秒；季军李丙，成绩1小时11分27秒。"),
+                    new Source(title, URI.create("https://stats.example/news"), DAY,
+                            "12月20日开跑。共有1234人破三。")), List.of());
+        });
+        client(now);
+        var seed = new MarathonCalendar(JsonMapper.builder().findAndAddModules().build(), null, now);
+        when(calendar.edition(any(), eq(2026))).thenReturn(seed.current().events().stream()
+                .filter(e -> e.eventId().equals("guangzhou_marathon_2026")).findFirst());
+        var chat = new MarathonChat(calendar, now, null, null, updates);
+        String first = "昨天上午深圳南山半马成绩？";
+        String second = "男女分别前三名呢？";
+        String third = "昨天广州马拉松的男女前三名呢？";
+        assertThat(ask(chat, first, null)).contains("one.example", "two.example", "林甲", "李甲");
+        assertThat(ask(chat, second, first)).contains("深圳南山半马", "林乙", "林丙", "李乙", "李丙");
+        assertThat(ask(chat, third, second)).contains("广州马拉松", "林乙", "李丙").doesNotContain("深圳");
+        var count = chat.raceResults("昨天广州马拉松破三人数是多少？", List.of(),
+                new SiteChatIntentRouter.RaceResultCandidate(GUANGZHOU, "昨天"), false, "test", true, () -> true);
+        assertThat(count.orElseThrow().content()).contains("1234", "破三", "口径", "stats.example")
+                .doesNotContain("林甲", "李甲", "冠军");
+        assertThat(ask(chat, "昨天广州马拉松破三人数是多少？", third)).contains("1234").doesNotContain("冠军");
+        assertThat(ask(chat, "那破三人数呢？", third)).contains("1234").doesNotContain("冠军");
+        assertThat(searches).hasSize(4);
+        assertThat(searches.get(1).searchText()).contains("亚军", "季军");
+        assertThat(searches.getLast().searchText()).contains("破三").doesNotContain("冠军", "前三");
+        verifyNoInteractions(agent);
+    }
+
+    @Test
+    void countsNeverUseParticipationTargetsSubgroupsOrConflictingFigures() {
+        client(CLOCK);
+        for (String excerpt : List.of("全场3万人参赛，为3小时以内完赛运动员定制破三服。", "预计有800人破三。",
+                "男子组有800人破三。", "超过800人破三。", "上届有800人破三。", "有800人破三。破三人数为810人。",
+                "有800人破三的目标。", "破三人数较去年增加800人。",
+                "根据排名推算，破三人数为800人。", "据跑友估算，全场共有800人破三。", "完赛规模30000人。",
+                "破三人数为800人，数据为非官方估计。", "按排名倒推。全场共有800人破三。")) {
+            var updates = new MarathonUpdates(CLOCK, 1, 1, q -> new Lookup(List.of(new Source("2026广州马拉松",
+                    URI.create("https://stats.example/news"), DAY, "12月20日开跑。" + excerpt)), List.of()));
+            var chat = new MarathonChat(calendar, CLOCK, null, null, updates);
+            assertThat(ask(chat, "今天广州马拉松有多少人破三？", null)).as(excerpt)
+                    .isEqualTo("2026-12-20 广州马拉松暂时没有可核实的破三人数。");
+        }
+        verifyNoInteractions(agent);
+    }
+
+    @Test
+    void missingPlacesAreExplicitAndSyndicatedQuotesAreDeduplicated() {
+        var updates = new MarathonUpdates(CLOCK, 1, 1, q -> new Lookup(List.of(
+                new Source("2026广州马拉松", URI.create("https://sport.example/a"), DAY,
+                        "12月20日开跑。男子组前三名由两队包揽，林甲以2小时10分01秒夺冠。"),
+                new Source("2026广州马拉松", URI.create("https://sport.example/a?src=feed"), DAY,
+                        "12月20日开跑。男子组前三名由两队包揽，林甲以2小时10分01秒夺冠。")), List.of()));
+        var chat = new MarathonChat(calendar, CLOCK, null, null, updates);
+        assertThat(ask(chat, "今天广州马拉松的男女前三名呢？", null)).containsOnlyOnce("林甲")
+                .containsOnlyOnce("sport.example/a").contains("亚军", "季军", "女子", "待核实");
+    }
+
+    @Test
+    void ownerFollowUpAnchorsYesterdayToTheOriginalQuestionAcrossMidnight() {
+        var chat = client(Clock.offset(CLOCK, java.time.Duration.ofDays(2)));
+        var prior = new ChatHistory.Entry("user",
+                "昨天上午深圳南山半马成绩？", Instant.parse("2026-12-21T14:17:00Z").toEpochMilli());
+        assertThat(chat.raceResults("男女分别前三名呢？", List.of(prior), null, true, "test", true, () -> true)
+                .orElseThrow().content()).contains("2026-12-20", "深圳南山半马");
+        assertThat(searches).singleElement().satisfies(q -> assertThat(q.from()).isEqualTo(DAY));
+    }
+
+    @Test
+    void preservesOverallStandingsAcrossHeadingsAndDropsDomesticSection() {
+        var q = Query.report("青溪南山半马", 2026, DAY, "半马", null, RaceReport.Focus.TOP_THREE, null);
+        var article = new Source("青溪南山半程马拉松", URI.create("https://sports.example/results"), DAY,
+                "12月20日，2026青溪南山半程马拉松开跑。南山半马2015年创办。"
+                + "# 成绩榜：全场与国内前三出炉 男子全场林甲以1小时03分26秒夺冠，林乙1小时03分35秒获亚军，林丙1小时03分37秒列第三。"
+                + " [...] 女子全场李甲以1小时10分30秒摘得桂冠，李乙1小时10分55秒获亚军；季军李丙1小时11分27秒。"
+                + "中国籍选手中，男子冠军周甲成绩1小时12分22秒。女子组冠军周乙成绩1小时13分11秒。");
+        assertThat(RaceReport.answer(q, List.of(article), DAY).content())
+                .contains("林甲", "林乙", "林丙", "李甲", "李乙", "李丙").doesNotContain("仍待核实", "周甲", "周乙");
+        var women = Query.report(q.subject(), q.year(), DAY, "半马", null, RaceReport.Focus.TOP_THREE, "Women");
+        assertThat(RaceReport.answer(women, List.of(article), DAY).content())
+                .contains("李丙").doesNotContain("林甲", "周乙", "男子");
+    }
+
+    @Test
+    void countsUseScopedExactFiguresAndRefuseConflicts() {
+        var q = Query.report(GUANGZHOU, 2026, DAY, "全马", null, RaceReport.Focus.SUB_THREE, null);
+        var one = new Source("2026广州马拉松", URI.create("https://one.example/results"), DAY,
+                "12月20日鸣枪。全场破三人数为2,010人。");
+        var two = new Source(one.title(), URI.create("https://two.example/results"), DAY,
+                "12月20日鸣枪。全场共有2010人破三。");
+        var three = new Source(one.title(), URI.create("https://three.example/results"), DAY,
+                "12月20日鸣枪。全场共有2011人破三。");
+        var other = new Source(one.title(), URI.create("https://other.example/results"), DAY,
+                "12月19日鸣枪。全场共有2012人破三。");
+        assertThat(RaceReport.answer(q, List.of(one, two, other), DAY).content())
+                .contains("2010", "one.example", "two.example", "口径").doesNotContain("other.example");
+        assertThat(RaceReport.answer(q, List.of(one, three), DAY).content())
+                .isEqualTo("2026-12-20 广州马拉松暂时没有可核实的破三人数。");
+    }
+
+    @Test
+    void subThreeRespectsDateNetworkAndOfficialOnlyAndDoesNotLoadPodiums() {
+        var json = JsonMapper.builder().findAndAddModules().build();
+        var service = new MarathonService(new MarathonCalendar(json, null, CLOCK),
+                new MarathonPodiumStore(json, null), null, CLOCK);
+        var chat = new MarathonChat(service, CLOCK, new MarathonSub3(json, null, CLOCK), null,
+                new MarathonUpdates(CLOCK, 3, 3, q -> { throw new AssertionError("No search allowed"); }));
+        assertThat(ask(chat, "昨天广州马拉松破三人数是多少？", null)).contains("比赛日", "不同");
+        assertThat(ask(chat, "不要联网，广州马拉松破三人数是多少？", null)).contains("暂时没有可核实的破三人数");
+        var candidate = new SiteChatIntentRouter.RaceResultCandidate(GUANGZHOU, null);
+        assertThat(chat.raceResults("广州马拉松破三人数是多少？只看官方", List.of(), candidate, true, "test", true, () -> true)
+                .orElseThrow().content()).contains("暂时没有可核实的破三人数");
+        assertThat(chat.raceResults("广州马拉松破三人数是多少？", List.of(), candidate, false, "test", true, () -> false)
+                .orElseThrow().content()).contains("暂时没有可核实的破三人数");
     }
 }

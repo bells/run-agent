@@ -65,6 +65,11 @@ public final class MarathonService {
         return calendar.current().series();
     }
 
+    Optional<Event> edition(Series series, int year) {
+        return calendar.current().events().stream()
+                .filter(event -> event.seriesId().equals(series.seriesId()) && event.year() == year).findFirst();
+    }
+
     public List<String> locations() {
         return calendar.current().events().stream()
                 .flatMap(event -> Stream.of(event.city(), event.province()))

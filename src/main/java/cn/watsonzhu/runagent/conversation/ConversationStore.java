@@ -105,7 +105,7 @@ public class ConversationStore {
     public List<ChatHistory.Entry> recent(String id) {
         return withConnection(connection -> {
             try (var statement = connection.prepareStatement("""
-                    SELECT question, answer FROM conversation_turns WHERE conversation_id = ?
+                    SELECT question, answer, asked_at FROM conversation_turns WHERE conversation_id = ?
                     ORDER BY sequence DESC LIMIT ?
                     """)) {
                 statement.setString(1, id);
@@ -114,7 +114,8 @@ public class ConversationStore {
                     List<ChatHistory.Entry> messages = new ArrayList<>();
                     while (rows.next()) {
                         messages.addFirst(new ChatHistory.Entry("assistant", ChatHistory.excerpt(rows.getString(2))));
-                        messages.addFirst(new ChatHistory.Entry("user", ChatHistory.excerpt(rows.getString(1))));
+                        messages.addFirst(new ChatHistory.Entry("user", ChatHistory.excerpt(rows.getString(1)),
+                                rows.getObject(3) == null ? null : rows.getLong(3)));
                     }
                     return messages;
                 }

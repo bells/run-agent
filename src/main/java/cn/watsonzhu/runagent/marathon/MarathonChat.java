@@ -238,7 +238,10 @@ public final class MarathonChat {
     public Optional<Reply> raceResults(String message, List<ChatHistory.Entry> history,
                                        SiteChatIntentRouter.RaceResultCandidate candidate, boolean owner,
                                        String requestId, boolean webAllowed, BooleanSupplier active) {
-        if (updates == null || matches(WEATHER, message) || matches(ADVICE, message)
+        boolean count = matches(SUB_THREE, message.toLowerCase(Locale.ROOT));
+        if (count && (!matches(SUB_THREE_STATS, message) || matches(SUB_THREE_LIST, message)
+                || matches(SUB_THREE_AREA, message) || matches(SUB_THREE_UNSUPPORTED, message))) return Optional.empty();
+        if ((!count && updates == null) || matches(WEATHER, message) || matches(ADVICE, message)
                 || RaceCountry.explicit(message) != null || RaceCountry.domestic(message)) return Optional.empty();
         var today = LocalDate.now(clock.withZone(CHINA));
         var target = RaceReport.target(message, history, candidate, today, this::mentionedRaces,
@@ -253,6 +256,10 @@ public final class MarathonChat {
         }
         var series = marathons.series().stream().filter(item -> item.name().equals(race)).findFirst();
         boolean officialOnly = message.matches("(?s).*(?:只|仅)(?:看|要|查|认|用|限)(?:官方|官网).*");
+        if (count) {
+            return Optional.of(subThreeCount(race, series.orElse(null), edition == null ? today.getYear() : edition,
+                    day, today, message, owner, requestId, webAllowed && !officialOnly, active));
+        }
         String project = project(message + " " + race);
         String verified = "";
         if (series.isPresent()) {
@@ -286,13 +293,43 @@ public final class MarathonChat {
             return Optional.of(Reply.facts("本地未收录" + race + "的官方成绩。", NO_EVIDENCE));
         }
         if (!active.getAsBoolean()) return Optional.of(Reply.facts(verified + "未能在时限内补查公开赛报。", DEGRADED));
-        var query = new MarathonUpdates.Query(MarathonUpdates.Kind.RACE_REPORT, race,
-                edition == null ? today.getYear() : edition, day, day, project,
-                series.map(Series::aliases).orElse(List.of()), series.map(Series::officialHosts).orElse(List.of()));
+        var focus = message.matches("(?s).*前[三3].*") ? RaceReport.Focus.TOP_THREE : RaceReport.Focus.RESULTS;
+        var query = MarathonUpdates.Query.report(race, edition == null ? today.getYear() : edition,
+                day, project, series.orElse(null), focus, category(message));
         boolean retryMiss = message.contains("搜") || message.contains("刷新");
         var report = updates.answerWithEvidence(query, owner, requestId, retryMiss);
         return Optional.of(verified.isEmpty() ? Reply.facts(report)
                 : Reply.facts(verified + "\n\n" + report.content(), PARTIAL));
+    }
+
+    private Reply subThreeCount(String race, Series series, int year, LocalDate day, LocalDate today, String message,
+                                boolean owner, String requestId, boolean webAllowed, BooleanSupplier active) {
+        if ("半马".equals(project(race)) || message.matches("(?s).*(?:男子|女子|男女|年龄组).*")) {
+            return Reply.facts("目前只支持全马全场破三人数统计。", NEEDS_DETAILS);
+        }
+        var event = series == null ? null : marathons.edition(series, year).orElse(null);
+        if (event != null) {
+            if (!event.distances().contains(Distance.MARATHON) || !"中国".equals(event.country())
+                    || event.status() == EventStatus.CANCELLED || event.status() == EventStatus.POSTPONED) {
+                return Reply.facts(race + " 本届暂无适用的全马破三统计。", NO_EVIDENCE);
+            }
+            if (day != null && !day.equals(event.raceDate())) {
+                return Reply.facts(race + " 的比赛日为 " + event.raceDate() + "，与提问日期 " + day + " 不同，请确认届次。", NEEDS_DETAILS);
+            }
+            day = event.raceDate();
+            if (day.isAfter(today)) return Reply.facts(race + " 尚未开赛，暂无破三人数。", NO_EVIDENCE);
+        }
+        String unavailable = RaceReport.noCount((day == null ? year + " 年" : day + " ") + race);
+        if (subThree != null) {
+            var local = subThree.answer(year, race, false, day);
+            if (local.evidenceOutcome() == SOURCED || local.evidenceOutcome() == PARTIAL
+                    || local.evidenceOutcome() == NEEDS_DETAILS) return local;
+        }
+        if (updates == null || !webAllowed) return Reply.facts(unavailable, NO_EVIDENCE);
+        if (!active.getAsBoolean()) return Reply.facts(unavailable, DEGRADED);
+        var query = MarathonUpdates.Query.report(race, year, day, "全马", series, RaceReport.Focus.SUB_THREE, null);
+        var result = updates.answerWithEvidence(query, owner, requestId, message.contains("搜") || message.contains("刷新"));
+        return Reply.facts(result);
     }
 
     public Optional<Reply> countryFollowUp(String message, List<ChatHistory.Entry> history, boolean owner, RaceCountry location) {

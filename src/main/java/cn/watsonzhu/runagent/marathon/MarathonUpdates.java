@@ -174,7 +174,7 @@ final class MarathonUpdates {
         } catch (RuntimeException failure) {
             logOutcome(query, "UNAVAILABLE", requestId, started);
             String unavailable = query.kind() == Kind.RACE_REPORT
-                    ? query.scope() + "公开赛报检索暂时不可用，暂时无法核实完整排名。"
+                    ? query.scope() + "公开赛报检索暂时不可用，暂时无法核实" + (query.report().subThree() ? "破三人数。" : "完整排名。")
                     : "赛事动态查询暂时不可用，请稍后再试。";
             return local.isEmpty() ? new Answer(unavailable, DEGRADED)
                     : new Answer(render(query, local) + "\n\n" + unavailable, PARTIAL);
@@ -197,7 +197,8 @@ final class MarathonUpdates {
         cache.values().removeIf(entry -> !now.isBefore(entry.expires()));
         Cached cached = cache.get(query);
         if (cached != null && !(retryMiss && cached.answer().outcome() == NO_EVIDENCE)) {
-            LOG.info("marathon_updates kind={} status=CACHE_HIT requestId={}", query.kind(), requestId);
+            LOG.info("marathon_updates kind={} status=CACHE_HIT requestId={} reportFocus={}", query.kind(), requestId,
+                    query.report() == null ? null : query.report().focus());
             return new Admission(cached.answer(), true);
         }
 
@@ -799,7 +800,13 @@ final class MarathonUpdates {
 
     record Query(Kind kind, String subject, int year, LocalDate from, LocalDate to, String project,
                  List<String> aliases, List<String> officialHosts, Set<Fact> requested, String race,
-                 CalendarDiscovery.Filter calendar) {
+                 CalendarDiscovery.Filter calendar, RaceReport.Request report) {
+        Query(Kind kind, String subject, int year, LocalDate from, LocalDate to, String project,
+              List<String> aliases, List<String> officialHosts, Set<Fact> requested, String race,
+              CalendarDiscovery.Filter calendar) {
+            this(kind, subject, year, from, to, project, aliases, officialHosts, requested, race, calendar, null);
+        }
+
         Query(Kind kind, String subject, int year, LocalDate from, LocalDate to, String project,
               List<String> aliases, List<String> officialHosts, Set<Fact> requested, String race) {
             this(kind, subject, year, from, to, project, aliases, officialHosts, requested, race, null);
@@ -817,6 +824,14 @@ final class MarathonUpdates {
 
         Query {
             requested = Set.copyOf(requested);
+            if (kind == Kind.RACE_REPORT && report == null) report = new RaceReport.Request(RaceReport.Focus.RESULTS, null);
+        }
+
+        static Query report(String race, int edition, LocalDate day, String project, MarathonData.Series series,
+                            RaceReport.Focus focus, String category) {
+            return new Query(Kind.RACE_REPORT, race, edition, day, day, project,
+                    series == null ? List.of() : series.aliases(), series == null ? List.of() : series.officialHosts(),
+                    Set.of(), null, null, new RaceReport.Request(focus, category));
         }
 
         String scope() {
@@ -845,7 +860,7 @@ final class MarathonUpdates {
         }
 
         Query withRequested(Set<Fact> facts) {
-            return new Query(kind, subject, year, from, to, project, aliases, officialHosts, facts, race);
+            return new Query(kind, subject, year, from, to, project, aliases, officialHosts, facts, race, calendar, report);
         }
 
         String searchText() {
@@ -866,6 +881,7 @@ final class MarathonUpdates {
                 terms = (race == null ? "马拉松" : race) + " " + terms
                         + (requested.contains(Fact.RANK) ? " 夺冠 成绩" : "");
             }
+            if (kind == Kind.RACE_REPORT) terms = report.terms(false);
             if (kind == Kind.BRIEFING || kind == Kind.RACE_REPORT && from != null) dateOrEdition = to.format(DateTimeFormatter.ofPattern("uuuu年M月d日"));
             if (kind == Kind.LINEUP && worldAthleticsLineupSearch().isEmpty()) {
                 terms += englishName().map(name -> " " + name + " elite field preview").orElse("");
@@ -914,7 +930,7 @@ final class MarathonUpdates {
     private record Admission(Answer answer, boolean cached) {}
 
     private static void logOutcome(Query query, String status, String requestId, long started) {
-        LOG.info("marathon_updates kind={} status={} requestId={} elapsedMs={}", query.kind(), status, requestId,
-                Duration.ofNanos(System.nanoTime() - started).toMillis());
+        LOG.info("marathon_updates kind={} status={} requestId={} elapsedMs={} reportFocus={}", query.kind(), status, requestId,
+                Duration.ofNanos(System.nanoTime() - started).toMillis(), query.report() == null ? null : query.report().focus());
     }
 }

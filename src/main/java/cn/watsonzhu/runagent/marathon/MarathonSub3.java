@@ -53,6 +53,10 @@ public final class MarathonSub3 {
     }
 
     MarathonChat.Reply answer(int year, String message, boolean leaderboard) {
+        return answer(year, message, leaderboard, null);
+    }
+
+    MarathonChat.Reply answer(int year, String message, boolean leaderboard, LocalDate day) {
         Snapshot snapshot = read(year);
         if (snapshot == null) return MarathonChat.Reply.facts(year + " 年的马拉松破三统计暂不可用。", DEGRADED);
         if (!leaderboard) {
@@ -62,6 +66,10 @@ public final class MarathonSub3 {
             if (matches.isEmpty()) return MarathonChat.Reply.facts(year + " 年快照中没有匹配赛事的破三数据，请核对赛事全称和届次。", NO_EVIDENCE);
             if (matches.size() > 1) return MarathonChat.Reply.facts("请指定一场赛事，或查询年度已核验破三榜。", NEEDS_DETAILS);
             var row = matches.getFirst();
+            if (day != null && row.raceDate() != null && !day.equals(row.raceDate())) {
+                return MarathonChat.Reply.facts(row.name() + " 的比赛日为 " + row.raceDate()
+                        + "，与提问日期 " + day + " 不同，请确认届次。", NEEDS_DETAILS);
+            }
             var outcome = switch (row.status()) {
                 case VERIFIED -> SOURCED;
                 case DISCLOSED -> PARTIAL;

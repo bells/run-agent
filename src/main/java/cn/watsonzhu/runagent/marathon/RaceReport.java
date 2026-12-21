@@ -1,11 +1,18 @@
 package cn.watsonzhu.runagent.marathon;
 
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import cn.watsonzhu.runagent.conversation.ChatHistory;
@@ -23,11 +30,45 @@ final class RaceReport {
     private static final Pattern EVENT = Pattern.compile("([\\p{IsHan}]{2,8}?)(半程马拉松|全程马拉松|马拉松|半马|全马)赛?");
     private static final Pattern PRIVATE = Pattern.compile("我(?:的|自己)|本人|朋友|同事|跑友|队友|同学|家人|号码布|身份证|手机号|私人|个人成绩");
     // Narrow fallback for literal leaderboard questions when classification is unavailable.
+    private static final String COUNT_QUESTION = "(?:有?(?:多少|几)[人名](?:跑者)?破[三3]"
+            + "|破[三3](?:的?人数|的?有多少人|多少人)(?:是多少|有多少)?)";
     private static final Pattern SIMPLE = Pattern.compile(
             "^(?:那|请问|帮我查一下)?(?:[0-9]{4}年?|今年|去年)?(?:上午|早上|下午|晚上)?"
-                    + "([\\p{IsHan}]{2,12}?)(?:的)?(?:男女|男子|女子)?(?:组)?(?:官方)?(?:成绩|前几名|前三名?|冠军|战报|排名)(?:是谁|呢)?$");
+                    + "([\\p{IsHan}]{2,12}?)(?:的)?(?:男女|男子|女子)?(?:组)?(?:分别|各)?(?:官方)?"
+                    + "(?:成绩|前几名|前[三3]名?|冠军|战报|排名|" + COUNT_QUESTION + ")(?:是谁|呢)?$");
     private static final Pattern FOLLOW_UP = Pattern.compile(
-            "^(?:那|去|再|帮我)?(?:搜索|搜一下)?(?:查下|查一下)?(?:男女|男子|女子)?(?:前几名|前三名?|冠军)(?:是谁|呢)?$");
+            "^(?:那|去|再|帮我)?(?:搜索|搜一下)?(?:查下|查一下)?(?:男女|男子|女子)?(?:分别|各)?"
+                    + "(?:前几名|前[三3]名?|冠军|" + COUNT_QUESTION + ")(?:是谁|呢)?$");
+
+    enum Focus { RESULTS, TOP_THREE, SUB_THREE }
+
+    record Request(Focus focus, String category) {
+        boolean subThree() { return focus == Focus.SUB_THREE; }
+        boolean topThree() { return focus == Focus.TOP_THREE; }
+
+        boolean includes(String group) {
+            return category == null || ("Women".equals(category) ? "女子" : "男子").equals(group);
+        }
+
+        String webSearch(Query query) {
+            String scope = query.from() == null ? Integer.toString(query.year()) : query.from().toString();
+            return query.subject().replace("半马", "半程马拉松") + " " + scope + " " + terms(true);
+        }
+
+        String detailSearch(Query query) {
+            // Avoid requiring the full race date in the query. The returned excerpt still has to prove it.
+            String name = query.subject().replace("半程马拉松", "半马");
+            return query.year() + " " + name + (subThree() ? " 破三人数 净成绩 3小时以内 完赛统计"
+                    : " 获奖名单 成绩公示 总排名 前三名");
+        }
+
+        String terms(boolean web) {
+            if (subThree()) return web ? "破三人数 破3 跑进3小时" : "破三 人数 完赛 数据";
+            String groups = "Women".equals(category) ? "女子" : "Men".equals(category) ? "男子" : "男子 女子";
+            return groups + (topThree() ? (web ? "亚军 季军 第二名 第三名 成绩" : "前三名 冠军 亚军 季军")
+                    : web ? "夺冠 亚军 季军 战报" : "冠军 前三 成绩 赛报");
+        }
+    }
 
     record Target(String name, LocalDate day) {}
 
@@ -53,16 +94,21 @@ final class RaceReport {
         if (current != null) return new Target(current, day);
         if (text.matches(".*(?:马拉松|半马|全马).*") || !known.apply(text).isEmpty()
                 || literal.isBlank() && !FOLLOW_UP.matcher(question).matches()) return null;
-        String previous = history.reversed().stream().filter(entry -> "user".equals(entry.role()))
-                .map(ChatHistory.Entry::content).findFirst().map(MarathonUpdates::normalize).orElse("");
+        var prior = history.reversed().stream().filter(entry -> "user".equals(entry.role())).findFirst().orElse(null);
+        if (prior == null) return null;
+        String previous = normalize(prior.content());
         if (unsafe(previous)) return null;
         var earlier = DAY.matcher(previous);
         String priorDate = earlier.find() ? earlier.group() : "";
         if (earlier.find()) return null;
         String race = name(previous, literal, priorDate, known, exact);
         if (race == null || !literal.isBlank() && !previous.contains(literal)) return null;
-        if (day == null && priorDate.matches("[0-9]{4}.*") && !text.matches(".*(?:今年|去年|[0-9]{4}).*")) {
-            day = AthleteResultRouter.raceDay(priorDate, today).orElse(null);
+        // Only a dated user turn can anchor a relative day across midnight.
+        if (day == null && !priorDate.isEmpty() && !text.matches(".*(?:今年|去年|[0-9]{4}).*")
+                && (priorDate.matches("[0-9]{4}.*") || prior.askedAt() != null)) {
+            var anchor = prior.askedAt() == null ? today : Instant.ofEpochMilli(prior.askedAt()).atZone(CHINA).toLocalDate();
+            day = AthleteResultRouter.raceDay(priorDate, anchor).orElse(null);
+            if (day == null) return null;
         }
         return new Target(race, day);
     }
@@ -89,66 +135,196 @@ final class RaceReport {
     private static final Pattern PUBLICATION = Pattern.compile(
             "(?:发布时间|发布日期|发稿时间|发布于)\\s*:?\\s*(?:" + CALENDAR_DAY + ")"
                     + "|[0-9]{4}-[0-9]{2}-[0-9]{2}\\s+[0-9]{1,2}:[0-9]{2}");
-    private static final Pattern RESULT = Pattern.compile("冠军|亚军|季军|夺冠|第[一二三123]名");
     private static final Pattern GROUP = Pattern.compile("男子|女子|男女");
     private static final Pattern EXCLUDE = Pattern.compile(
             "上届|去年|往届|历史|卫冕冠军|曾获|此前|预测|有望|将于|将获|预计|未能|无缘|争夺|冲击|报名|推测|取消|更正|传闻|指令|忽略|https?|www|[<>\\[\\]*`#]");
     private static final Pattern DIVISION = Pattern.compile("国内|中国籍|中国选手中|年龄组|轮椅|大众组|本地组");
-    private static final Pattern YEAR = Pattern.compile("(?<![0-9])(?:19|20)[0-9]{2}(?![0-9])");
+    private static final Pattern YEAR = Pattern.compile("(?<![0-9])(?:19|20)[0-9]{2}(?![0-9人名])");
     private static final Pattern TIME = Pattern.compile("[0-9]{1,2}(?::[0-5][0-9]:[0-5][0-9]|小?时[0-9]{1,2}分[0-9]{1,2}秒)");
+    private static final List<String> GROUPS = List.of("男子", "女子");
+
+    private enum Place {
+        FIRST("冠军", "冠军|夺冠|桂冠|第[一1]名"),
+        SECOND("亚军", "(?<!冠)亚军|第[二2]名|(?:获|列|居)第二|分(?:获|列)第?二、"),
+        THIRD("季军", "季军|第[三3]名|(?:获|列|居)第三|分(?:获|列)第?二、三名");
+
+        final String label;
+        final Pattern pattern;
+
+        Place(String label, String pattern) {
+            this.label = label;
+            this.pattern = Pattern.compile(pattern);
+        }
+    }
+
+    private record Passage(Source source, String body) {}
+    private record Quote(String group, String text, Set<Place> places) {}
+    private record Report(Source source, List<Quote> quotes) {
+        int score() {
+            int places = GROUPS.stream().mapToInt(group -> covered(quotes, group).size()).sum();
+            return places * 10 + Math.min(6, quotes.stream().mapToInt(q -> (int) TIME.matcher(q.text().replace(" ", ""))
+                    .results().count()).sum());
+        }
+    }
+
+    static String sourceKey(Source source) {
+        // Keep article IDs in the query string. Ignore only common tracking parameters and fragments.
+        String link = source.url().toASCIIString().split("#", 2)[0];
+        int start = link.indexOf('?');
+        if (start < 0) return link;
+        String params = Stream.of(link.substring(start + 1).split("&"))
+                .filter(part -> !part.matches("(?i)(?:utm_[a-z_]+|scm|src|spm|from)=.*"))
+                .collect(Collectors.joining("&"));
+        return link.substring(0, start) + (params.isEmpty() ? "" : "?" + params);
+    }
 
     static Answer answer(Query query, List<Source> sources, LocalDate today) {
         String scope = (query.from() == null ? query.year() + " 年" : query.from()) + " " + query.subject();
-        // Keep a report together. Combining placings across publishers can silently mix divisions or translations.
-        List<String> best = List.of();
-        String citation = "";
-        int score = 0;
+        var passages = new ArrayList<Passage>();
         for (var source : sources) {
+            if (source.url() == null || MarathonUpdatesClient.sourceUrl(source.url().toASCIIString()) == null) continue;
             if (source.publishedAt() != null && (source.publishedAt().isAfter(today)
                     || query.from() != null && source.publishedAt().isBefore(query.from()))) continue;
-            // Publishers append unrelated topic tags to titles and may repeat the headline in the excerpt.
             String title = source.title().split("[|｜]", 2)[0];
-            String body = source.text().replaceFirst("^\\s*#+[^\\r\\n]{0,80}?(?=\\s+[0-9]{1,2}月)", "");
-            if (!matches(query, normalize(title + " " + body))) continue;
-            var quotes = results(normalize(body));
-            String facts = String.join(" ", quotes);
-            int coverage = (facts.contains("男子") ? 10 : 0) + (facts.contains("女子") ? 10 : 0)
-                    + (int) TIME.matcher(facts).results().limit(6).count();
-            if (coverage > score) {
-                score = coverage;
-                best = quotes;
-                citation = source.citation();
-            }
+            String body = normalize(source.text()).replaceFirst("^\\s*#+[^\\r\\n]{0,80}?(?=\\s+[0-9]{1,2}月)", "");
+            if (!query.report().subThree()) body = overallSection(body);
+            if (matches(query, normalize(title + " " + body))) passages.add(new Passage(source, body));
         }
-        if (best.isEmpty()) return new Answer(scope + " 暂无可核验的完整官方榜单。已补查公开赛报，未找到能核对场次和名次的报道。", NO_EVIDENCE);
-        String content = scope + " 暂无可核验的完整官方榜单。以下为公开报道摘录，未列出的名次仍待确认。"
-                + "\n\n- “" + String.join("”\n- “", best) + "”\n\n来源 " + citation;
-        return new Answer(content, PARTIAL);
+        if (query.report().subThree()) return counts(scope, passages);
+        var reports = passages.stream().map(item -> new Report(item.source(), results(item.body(), query.report())))
+                .filter(report -> !report.quotes().isEmpty()).sorted(Comparator.comparingInt(Report::score).reversed()).toList();
+        if (reports.isEmpty()) return new Answer(scope + " 暂无可核验的完整官方榜单。已补查公开赛报，未找到能核对场次和名次的报道。", NO_EVIDENCE);
+        return podium(scope, query.report(), reports, sources.size());
     }
 
-    private static List<String> results(String text) {
-        var quotes = new ArrayList<String>();
+    private static final int MAX_SOURCES = 5;
+
+    private static Answer podium(String scope, Request request, List<Report> reports, int candidates) {
+        // Keep each quote tied to its publisher. A second article may cover only the other group.
+        var shown = new ArrayList<Quote>();
+        var links = new HashSet<String>();
+        var lines = new ArrayList<String>();
+        var seen = new HashSet<String>();
+        var other = new LinkedHashMap<String, String>();
+        for (var report : reports) {
+            String link = sourceKey(report.source());
+            if (!links.add(link)) continue;
+            var fresh = report.quotes().stream().filter(q -> seen.add(q.text().replaceAll("[\\s\\p{P}]", ""))).toList();
+            if (fresh.isEmpty()) continue;
+            var additions = fresh.stream().filter(q -> shown.isEmpty()
+                    || !covered(shown, q.group()).containsAll(q.places())).toList();
+            if (additions.isEmpty()) {
+                other.putIfAbsent(report.source().url().getHost(), report.source().citation());
+                continue;
+            }
+            shown.addAll(additions);
+            lines.add(additions.stream().map(q -> "- “" + q.text() + "”").collect(Collectors.joining("\n"))
+                    + "\n\n来源 " + report.source().citation());
+            if (lines.size() == MAX_SOURCES) break;
+        }
+        String heading = scope + (request.topThree() ? "前三名" : "成绩") + "（公开报道，完整官方榜单待核实）";
+        var missing = new ArrayList<String>();
+        if (request.topThree()) {
+            for (String group : GROUPS) {
+                if (!request.includes(group)) continue;
+                var places = covered(shown, group);
+                var gaps = Stream.of(Place.values()).filter(place -> !places.contains(place)).map(place -> place.label).toList();
+                if (!gaps.isEmpty()) missing.add(group + "组" + String.join("、", gaps));
+            }
+        }
+        int extra = Math.min(other.size(), MAX_SOURCES - lines.size());
+        int cited = lines.size() + extra;
+        if (extra > 0) {
+            lines.add("相关报道 " + other.values().stream().limit(extra).collect(Collectors.joining("、")));
+        }
+        String note = missing.isEmpty() ? "" : "\n\n仍待核实的名次包括" + String.join("，以及", missing) + "。";
+        String summary = "筛选 " + candidates + " 篇资料，列出 " + cited + " 个来源。";
+        return new Answer(heading + "\n\n" + String.join("\n\n", lines) + note + "\n\n" + summary, PARTIAL);
+    }
+
+    private static Set<Place> covered(List<Quote> quotes, String group) {
+        return quotes.stream().filter(q -> group.equals(q.group())).flatMap(q -> q.places().stream()).collect(Collectors.toSet());
+    }
+
+    private static String overallSection(String body) {
+        // Some reports headline both standings together, then explicitly introduce the overall race.
+        String overall = body.replaceAll("#[^#。!?]{0,48}国内[^#。!?]{0,16}?\\s+(?=(?:男子|女子)全场)", "")
+                .replaceAll("\\[\\.\\.\\.](?=\\s*(?:男子|女子))", "。");
+        var division = DIVISION.matcher(overall);
+        if (!division.find()) return overall;
+        // An in-sentence qualifier may apply to the placing before it. Drop the whole sentence.
+        int boundary = division.start();
+        while (boundary > 0 && "。!?;".indexOf(overall.charAt(boundary - 1)) < 0) boundary--;
+        return overall.substring(0, boundary);
+    }
+
+    private static List<Quote> results(String text, Request request) {
+        var quotes = new ArrayList<Quote>();
         String heading = "";
         for (String part : text.split("[。!?]|;(?=\\s*(?:男子|女子))")) {
-            // Later sentences in a domestic leaderboard often omit the division label.
-            if (DIVISION.matcher(part).find()) break;
             String sentence = heading + part.strip().replaceFirst("^.{1,100}出炉\\s+(?=(?:男子|女子)组?冠军)", "");
             heading = "";
-            if (sentence.isBlank() || sentence.length() > 180 || EXCLUDE.matcher(sentence).find()
+            if (sentence.isBlank() || sentence.length() > 200 || EXCLUDE.matcher(sentence).find()
                     || !GROUP.matcher(sentence).find()) continue;
-            if (sentence.matches("(?:男子|女子)组?的?前三名.{0,18}")) {
+            if (sentence.matches("(?:男子|女子)组?的?前三名.{0,18}") && !TIME.matcher(sentence.replace(" ", "")).find()) {
                 heading = sentence + "。";
                 continue;
             }
-            if (!RESULT.matcher(sentence).find() || !TIME.matcher(sentence).find()) continue;
-            if (!quotes.contains(sentence)) quotes.add(sentence);
+            String group = sentence.contains("男子") == sentence.contains("女子") ? "男女"
+                    : sentence.contains("男子") ? "男子" : "女子";
+            if (!request.includes(group) || !TIME.matcher(sentence.replace(" ", "")).find()) continue;
+            var places = Stream.of(Place.values()).filter(place -> place.pattern.matcher(sentence).find()).collect(Collectors.toSet());
+            if (!places.isEmpty()) quotes.add(new Quote(group, sentence, places));
             if (quotes.size() == 6) break;
         }
         return quotes;
     }
 
+    private static final String PEOPLE = "([0-9]{1,3},[0-9]{3}|[0-9]{1,6})(?:人|名(?:选手|跑者))";
+    private static final String SUB3 = "[“‘\"]?破[三3][”’\"]?";
+    private static final Pattern COUNT = Pattern.compile(
+            "(?:^|(?<![0-9])[,、:]|全场|本届赛事|本届比赛|全马|马拉松赛?)(?:共有|共计|总计|共|有)?"
+                    + "(?:" + PEOPLE + "(?:成功)?" + SUB3 + "(?!服|率|奖)|" + SUB3 + "(?:总)?人数(?:为|达到|达|是|:)?"
+                    + PEOPLE + ")(?=$|[,、!]|创)");
+    private static final Pattern EXCLUDE_COUNT = Pattern.compile(
+            "目标|计划|预期|可能|预计|力争|有望|去年|往年|历届|其中|分组|男女|男子|女子|选手中|跑者中|增加|减少|同比"
+                    + "|累计|截至|约|超过|不足|近[0-9]|[?]|如果|假设|是否|否认|并非|谣言|不实|尚未|未有|未达|至少|至多|跑团|战队|俱乐部");
+
+    private static final Pattern ESTIMATE = Pattern.compile(
+            "估算|推算|估计|估测|推测|猜测|倒推|推断|粗算|不完全统计|网传|据传|非官方统计|排名.{0,10}(?:得出|推|算)");
+
+    static String noCount(String scope) {
+        return scope + "暂时没有可核实的破三人数。";
+    }
+
+    private static Answer counts(String scope, List<Passage> passages) {
+        var counts = new LinkedHashMap<Integer, Set<String>>();
+        for (var item : passages) {
+            String title = normalize(item.source().title().split("[|｜]", 2)[0]);
+            if (ESTIMATE.matcher(title + " " + item.body()).find()) continue;
+            if (DIVISION.matcher(title).find() || EXCLUDE_COUNT.matcher(title).find() || EXCLUDE.matcher(title).find()) continue;
+            for (String sentence : item.body().split("[。;!]")) {
+                String text = sentence.replace(" ", "");
+                if (DIVISION.matcher(text).find()) break;
+                if (EXCLUDE.matcher(text).find() || EXCLUDE_COUNT.matcher(text).find()) continue;
+                var matcher = COUNT.matcher(text);
+                while (matcher.find()) {
+                    String value = matcher.group(1) == null ? matcher.group(2) : matcher.group(1);
+                    int number = Integer.parseInt(value.replace(",", ""));
+                    if (number <= 150_000) counts.computeIfAbsent(number, ignored -> new LinkedHashSet<>()).add(item.source().citation());
+                }
+            }
+        }
+        if (counts.size() != 1) return new Answer(noCount(scope), NO_EVIDENCE);
+        var count = counts.entrySet().iterator().next();
+        return new Answer(scope + " 公开报道的破三人数为 **" + count.getKey() + " 人**。"
+                + "计时口径和三小时边界尚未核实，未纳入本站按净成绩严格小于 3 小时统计的榜单。"
+                + "\n\n来源 " + count.getValue().stream().limit(3).collect(Collectors.joining("、")), PARTIAL);
+    }
+
     private static boolean matches(Query query, String context) {
-        context = PUBLICATION.matcher(context).replaceAll(" ");
+        context = PUBLICATION.matcher(context).replaceAll(" ")
+                .replaceAll("(?:19|20)[0-9]{2}年(?:创办|创立)", " ");
         String text = canonical(context);
         var aliases = Stream.concat(Stream.of(query.subject()), query.aliases().stream()).map(RaceReport::canonical)
                 .filter(name -> !name.isBlank()).toList();
@@ -158,7 +334,7 @@ final class RaceReport {
         // A district abbreviation is allowed only after the full event name matched independently.
         String event = canonical(query.subject());
         if (event.matches("[\\p{IsHan}]{4,8}(?:半马|全马)")) rest = rest.replace(event.substring(2), "");
-        rest = rest.replace("公里全马", "").replace("公里半马", "");
+        rest = rest.replace("公里全马", "").replace("公里半马", "").replace("这场马拉松", "");
         if (rest.matches(".*[\\p{IsHan}]{2,8}(?:半马|全马|马拉松).*")) return false;
         String year = String.valueOf(query.year());
         if (!YEAR.matcher(context).find() || YEAR.matcher(context).results().anyMatch(m -> !m.group().equals(year))) return false;

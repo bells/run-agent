@@ -209,7 +209,7 @@ class ConversationControllerTest {
                 .exchange().expectStatus().isOk().expectBody().jsonPath("$[0].answer").isEqualTo("每周训练三次")
                 .jsonPath("$[0].askedAt").isEqualTo(1700000000000L)
                 .jsonPath("$[0].requestId").isEqualTo(requestId);
-        var history = List.of(new ChatHistory.Entry("user", "半马目标"),
+        var history = List.of(new ChatHistory.Entry("user", "半马目标", 1700000000000L),
                 new ChatHistory.Entry("assistant", "每周训练三次"));
         when(agent.privateChat("那长跑呢", "", history)).thenReturn("周日安排长跑");
         send(restarted, request(UUID.randomUUID().toString(), "那长跑呢", false))

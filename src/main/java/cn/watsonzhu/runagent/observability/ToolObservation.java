@@ -20,6 +20,7 @@ public enum ToolObservation {
     OFFICIAL("tavily", "official"),
     REPORT_NEWS("tavily", "race_report_news"),
     REPORT_WEB("tavily", "race_report_web"),
+    REPORT_DETAILS("tavily", "race_report_details"),
     UPDATES_NEWS("tavily", "updates_news"),
     UPDATES_WEB("tavily", "updates_web"),
     CALENDAR("tavily", "calendar"),

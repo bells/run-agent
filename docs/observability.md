@@ -243,7 +243,7 @@ Observability告诉我们“发生了什么”，Governance规定“允许消耗
 
 | 工具 | 操作 |
 | --- | --- |
-| `tavily` | `official` 查官方域名，`race_report_news` 和 `race_report_web` 补查公开战报，`updates_news` 和 `updates_web` 查其他动态，`calendar` 补赛历，`research` 补普通跑步资料 |
+| `tavily` | `official` 查官方域名，`race_report_news`、`race_report_web` 和 `race_report_details` 分别补查新闻、网页和按年检索的赛果资料，`updates_news` 和 `updates_web` 查其他动态，`calendar` 补赛历，`research` 补普通跑步资料 |
 | `official` | `page` 与 `image` 直接读取赛事官网或图片 |
 | `weather_mcp` | `openmeteo_search_locations`、`openmeteo_get_forecast`、`openmeteo_get_air_quality` |
 | `running_mcp` | `getRunningSummary`、`getRecentRuns`、`getPersonalBest` |

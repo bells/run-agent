@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.List;
 
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import org.junit.jupiter.api.Test;
@@ -85,5 +86,20 @@ class MarathonSub3Test {
         assertThat(warehouse.query(2026, null, 10).available()).isFalse();
         Files.writeString(snapshot, SNAPSHOT);
         assertThat(warehouse.query(2025, null, 10).available()).isFalse();
+    }
+
+    @Test
+    void localCountsAndDisclosuresTakePrecedenceOverReports(@TempDir Path dir) throws Exception {
+        var snapshot = Files.writeString(dir.resolve("sub3.json"), SNAPSHOT);
+        var marathon = new MarathonService(new MarathonCalendar(json, null, CLOCK),
+                new MarathonPodiumStore(json, null), null, CLOCK);
+        var chat = new MarathonChat(marathon, CLOCK, new MarathonSub3(json, snapshot, CLOCK), null,
+                new MarathonUpdates(CLOCK, 1, 1, q -> { throw new AssertionError("Unexpected search"); }));
+        assertThat(chat.raceResults("2026年甲城马拉松破三人数是多少？", List.of(), null, false, "test", true, () -> true)
+                .orElseThrow().content()).contains("250 人", "有效净成绩");
+        assertThat(chat.raceResults("乙城马拉松有多少人破三？", List.of(), null, true, "test", true, () -> true)
+                .orElseThrow().content()).contains("500 人", "口径");
+        assertThat(chat.raceResults("昨天甲城马拉松破三人数是多少？", List.of(), null, true, "test", true, () -> true)
+                .orElseThrow().content()).contains("不同").doesNotContain("250 人");
     }
 }

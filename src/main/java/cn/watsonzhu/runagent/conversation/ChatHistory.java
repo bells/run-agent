@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.UserMessage;
@@ -15,7 +16,11 @@ public final class ChatHistory {
 
     private ChatHistory() {}
 
-    public record Entry(String role, String content) {
+    public record Entry(String role, String content, @JsonIgnore Long askedAt) {
+        public Entry(String role, String content) {
+            this(role, content, null);
+        }
+
         Message asMessage() {
             return "user".equals(role) ? new UserMessage(content) : new AssistantMessage(content);
         }

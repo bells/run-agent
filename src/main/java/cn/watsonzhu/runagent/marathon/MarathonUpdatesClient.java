@@ -149,14 +149,14 @@ final class MarathonUpdatesClient {
 
     private List<Source> search(Query query) {
         if (query.kind() == Kind.CALENDAR) return calendarSources(query);
+        if (query.kind() == Kind.RACE_REPORT) return reportSources(query);
         var general = search(query, query.searchText(), false);
-        if (query.kind() == Kind.ATHLETE_RESULT || query.kind() == Kind.RACE_REPORT) {
+        if (query.kind() == Kind.ATHLETE_RESULT) {
             // News and general search index different publishers. Share one extraction and one deadline.
             String scope = query.from() == null ? String.valueOf(query.year())
                     : query.from().equals(query.to()) ? query.from().toString()
                     : query.from() + " 至 " + query.to();
-            String terms = query.kind() == Kind.RACE_REPORT ? query.subject() + " " + scope + " 男子 女子 夺冠 战报"
-                    : query.subject() + " " + scope + " " + (query.race() == null ? "马拉松" : query.race())
+            String terms = query.subject() + " " + scope + " " + (query.race() == null ? "马拉松" : query.race())
                     + (query.project() == null ? "" : " " + query.project()) + " 赛报 完赛 排名 成绩";
             var web = search(query, terms, false, "general");
             return Mono.zip(general.materialize(), web.materialize(), (news, pages) -> {
@@ -195,6 +195,36 @@ final class MarathonUpdatesClient {
         }).block();
     }
 
+    private List<Source> reportSources(Query query) {
+        var news = reportSearch(query, query.searchText(), ToolObservation.REPORT_NEWS);
+        var web = reportSearch(query, query.report().webSearch(query), ToolObservation.REPORT_WEB);
+        var details = reportSearch(query, query.report().detailSearch(query), ToolObservation.REPORT_DETAILS);
+        // Materialize each failure independently. Merge in plan order even when a later search finishes first.
+        var results = Mono.zip(news.materialize(), web.materialize(), details.materialize()).block();
+        var unique = new LinkedHashMap<String, Source>();
+        boolean degraded = false;
+        for (var result : List.of(results.getT1(), results.getT2(), results.getT3())) {
+            if (!result.hasValue()) {
+                degraded = true;
+                continue;
+            }
+            for (var item : result.get()) {
+                unique.merge(RaceReport.sourceKey(item), item, (a, b) -> a.text().length() >= b.text().length() ? a : b);
+            }
+        }
+        if (degraded) {
+            if (unique.isEmpty()) throw new IllegalStateException("Race report search unavailable");
+            metrics.degraded(Stage.RACE_SEARCH);
+        }
+        return List.copyOf(unique.values());
+    }
+
+    private Mono<List<Source>> reportSearch(Query query, String terms, ToolObservation operation) {
+        String topic = operation == ToolObservation.REPORT_NEWS ? "news" : "general";
+        return TavilySearch.request(http, apiKey, terms, topic, MAX_RESULTS, 2, List.of(), SEARCH_TIMEOUT,
+                operation, observations).map(response -> readSources(query, response));
+    }
+
     private List<Source> calendarSources(Query query) {
         // A single wall-clock budget covers the entire fan-out, including queued searches.
         var searches = CalendarDiscovery.searches(query);
@@ -219,14 +249,12 @@ final class MarathonUpdatesClient {
 
     private Mono<List<Source>> search(Query query, String searchText, boolean officialLineup) {
         return search(query, searchText, officialLineup,
-                query.kind() == Kind.ATHLETE_RESULT || query.kind() == Kind.RACE_REPORT || query.kind() == Kind.BRIEFING ? "news" : "general");
+                query.kind() == Kind.ATHLETE_RESULT || query.kind() == Kind.BRIEFING ? "news" : "general");
     }
 
     private Mono<List<Source>> search(Query query, String searchText, boolean officialLineup, String topic) {
         boolean news = topic.equals("news");
-        var operation = query.kind() == Kind.RACE_REPORT
-                ? (news ? ToolObservation.REPORT_NEWS : ToolObservation.REPORT_WEB)
-                : (news ? ToolObservation.UPDATES_NEWS : ToolObservation.UPDATES_WEB);
+        var operation = news ? ToolObservation.UPDATES_NEWS : ToolObservation.UPDATES_WEB;
         return TavilySearch.request(http, apiKey, searchText, topic, officialLineup ? 3 : MAX_RESULTS, officialLineup ? 3 : 2,
                         officialLineup ? List.of(WORLD_ATHLETICS) : List.of(), SEARCH_TIMEOUT, operation, observations)
                 .map(response -> readSources(query, response));

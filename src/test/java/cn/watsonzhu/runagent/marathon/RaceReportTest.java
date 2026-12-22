@@ -2,6 +2,7 @@ package cn.watsonzhu.runagent.marathon;
 
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -10,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import com.sun.net.httpserver.HttpServer;
@@ -19,10 +21,12 @@ import io.micrometer.core.instrument.observation.DefaultMeterObservationHandler;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.MediaType;
 import org.springframework.web.reactive.function.client.ClientRequest;
 import org.springframework.web.reactive.function.client.WebClient;
@@ -31,6 +35,8 @@ import tools.jackson.databind.json.JsonMapper;
 
 import cn.watsonzhu.runagent.agent.RunAgentService;
 import cn.watsonzhu.runagent.conversation.ChatHistory;
+import cn.watsonzhu.runagent.conversation.ConversationStore;
+import cn.watsonzhu.runagent.controller.ConversationController;
 import cn.watsonzhu.runagent.controller.PrivateChatController;
 import cn.watsonzhu.runagent.marathon.MarathonUpdates.*;
 import cn.watsonzhu.runagent.observability.SiteChatMetrics;
@@ -78,13 +84,133 @@ class RaceReportTest {
     }
 
     @Test
+    void changingRaceInheritsTheResultsQuestionButNotTheEventOrDistance() {
+        var chat = client(Clock.offset(CLOCK, java.time.Duration.ofDays(2)));
+        String first = "前天深圳南山半马成绩？";
+        assertThat(ask(chat, first, null)).contains("深圳南山半马", "林晓");
+        String second = ask(chat, "前天广州马拉松呢？", first);
+        assertThat(second).contains("2026-12-20 广州马拉松成绩", "林晓").doesNotContain("深圳", "半马");
+        assertThat(ask(chat, "前天广州马拉松的成绩？", "前天广州马拉松呢")).isEqualTo(second);
+        assertThat(ask(chat, "广州马拉松", first)).isEqualTo(second);
+        assertThat(searches).hasSize(2);
+        assertThat(searches.getLast().subject()).isEqualTo(GUANGZHOU);
+        assertThat(searches.getLast().from()).isEqualTo(DAY);
+        assertThat(searches.getLast().project()).isNotEqualTo("半马");
+        verifyNoInteractions(agent);
+    }
+
+    @Test
+    void bareRaceNameUsesPreviousUserIntentEvenWhenClassifierOmitsTheCandidate(@TempDir Path directory) throws Exception {
+        var resource = new ClassPathResource("prompts/run-agent-system.txt");
+        var prompts = new PromptCatalog(resource, resource);
+        String prior = "前天深圳南山半马成绩？";
+        for (var mode : Mode.values()) {
+            var chat = client(Clock.offset(CLOCK, java.time.Duration.ofDays(2)));
+            var calls = new ArrayList<String>();
+            ChatModel model = prompt -> {
+                String input = prompt.getUserMessage().getText();
+                calls.add(input);
+                assertThat(input).contains(prior, GUANGZHOU).doesNotContain("私密回答");
+                String candidate = input.contains("广州马拉松呢") ? "" : ",\"raceResult\":{\"race\":\"广州马拉松\"}";
+                return new ChatResponse(List.of(new Generation(new AssistantMessage(
+                        "{\"intent\":\"RACE_AND_ATHLETE_INFO\",\"trainingAdvice\":false,\"forecast\":false" + candidate + "}"))));
+            };
+            var metrics = SiteChatMetrics.defaultRegistry();
+            var router = new SiteChatIntentRouter(model, ObservationRegistry.NOOP, prompts, metrics, true, false, mode);
+            var store = new ConversationStore(directory.resolve(mode.name()).toString(), new JsonMapper());
+            for (String message : List.of("广州马拉松", "广州马拉松呢", "前天广州马拉松呢？")) {
+                var controller = new PrivateChatController(agent, "a".repeat(48), null, true, 10, Optional.of(chat),
+                        null, metrics, router);
+                var http = WebTestClient.bindToController(new ConversationController(store, controller, "a".repeat(48))).build();
+                String id = UUID.randomUUID().toString();
+                store.append(id, true, new ConversationStore.Turn(UUID.randomUUID().toString(), prior,
+                        "私密回答", null, null, null));
+                http.post().uri("/api/v1/conversations/" + id + "/turns").headers(h -> h.setBearerAuth("a".repeat(48)))
+                        .bodyValue(Map.of("message", message, "create", false, "clientTurnId", UUID.randomUUID().toString()))
+                        .exchange().expectStatus().isOk().expectBody().jsonPath("$.answer")
+                        .value(String.class, answer -> assertThat(answer).contains("广州马拉松成绩", "第一名：林晓")
+                                .doesNotContain("深圳", "半马", "私密回答"));
+            }
+            assertThat(calls).hasSize(3);
+        }
+        verifyNoInteractions(agent);
+    }
+
+    @Test
+    void noImplicitStandingsWithoutASafeRaceResultQuestion() {
+        var chat = client(CLOCK);
+        for (String prior : List.of("今天深圳南山半马天气？", "朋友的深圳南山半马成绩？", "深圳南山半马报名时间？",
+                "深圳南山半马破三人数？", "深圳南山半马和广州马拉松成绩？", "深圳南山半马男子选手林甲成绩？")) {
+            var history = List.of(new ChatHistory.Entry("user", prior), new ChatHistory.Entry("assistant", "深圳南山半马成绩？"));
+            assertThat(chat.raceResults("今天广州马拉松呢", history, null, false, "test", true, () -> true)).as(prior).isEmpty();
+        }
+        assertThat(searches).isEmpty();
+    }
+
+    @Test
+    void separatesMixedGroupExcerptsAndIgnoresRepeatedHeadlines() {
+        var query = Query.report("青溪南山半马", 2026, DAY, "半马", null, RaceReport.Focus.RESULTS, null);
+        var article = new Source("2026青溪南山半马", URI.create("https://sports.example/news"), DAY,
+                "12月20日鸣枪。经过激烈角逐 本次南山半马冠军出炉 男子组方面 摩洛哥选手 Alan ONE 以1小时03分26秒冲线 夺得第一名 2026青溪南山半马开跑,这些瞬间真暖人。"
+                + "摩洛哥选手 Alan ONE 摩洛哥选手 Ben TWO 以1小时03分35秒获得第二名 女子组方面 埃塞俄比亚选手 Cora THREE 以1小时10分30秒夺得第一名 2026青溪南山半马开跑,这些瞬间真暖人");
+        assertThat(RaceReport.answer(query, List.of(article), DAY).content())
+                .containsSubsequence("**男子半程", "第一名：Alan ONE（摩洛哥）", "1:03:26", "第二名：Ben TWO（摩洛哥）", "1:03:35",
+                        "**女子半程", "第一名：Cora THREE（埃塞俄比亚）", "1:10:30", "sports.example")
+                .doesNotContain("真暖人", "激烈角逐", "第三名：").containsOnlyOnce("Alan ONE");
+    }
+
+    @Test
+    void bindsPairedRunnersAndTimesAndKeepsDomesticRanksIndependent() {
+        var query = Query.report(GUANGZHOU, 2026, DAY, null, null, RaceReport.Focus.TOP_THREE, null);
+        var overall = new Source("2026广州马拉松", URI.create("https://sports.example/news"), DAY,
+                "12月20日鸣枪。经过激烈角逐，来自埃塞俄比亚的林甲(Alan ONE)以2小时10分1秒的成绩夺得男子组冠军，"
+                + "朝鲜选手林乙和来自埃塞俄比亚的林丙(Ben TWO)分别以2小时10分2秒和2小时10分11秒的成绩收获亚军和季军。"
+                + "女子组方面，前三均归属朝鲜运动员，李甲(LI One)以2小时25分22秒的成绩摘得女子组桂冠，李乙(LI Two)以2小时26分30秒夺得亚军，李丙(LI Three)以2小时28分14秒的成绩获得季军。");
+        var local = new Source("2026广州马拉松", URI.create("https://city.example/news"), DAY,
+                "12月20日开跑。国内男子第一名周甲，成绩2小时12分45秒，总排名第4名。国内女子组冠军周乙，成绩2小时28分28秒。");
+        assertThat(RaceReport.answer(query, List.of(local, overall), DAY).content())
+                .containsSubsequence("**男子全程", "第一名：Alan ONE（埃塞俄比亚，林甲）", "2:10:01", "第二名：林乙（朝鲜）", "2:10:02",
+                        "第三名：Ben TWO（埃塞俄比亚，林丙）", "2:10:11", "国内男子第一名：周甲", "2:12:45", "总第 4",
+                        "**女子全程", "第一名：LI One（朝鲜，李甲）", "2:25:22", "第二名：LI Two（朝鲜，李乙）", "2:26:30",
+                        "第三名：LI Three（朝鲜，李丙）", "2:28:14", "国内女子第一名：周乙", "2:28:28")
+                .contains("sports.example", "city.example", "列出 2 个来源").doesNotContain("仍待核实", "激烈角逐");
+    }
+
+    @Test
+    void domesticResultsDoNotFillOverallGapsAndNationalityDoesNotProveDomesticRank() {
+        var q = Query.report(GUANGZHOU, 2026, DAY, "全马", null, RaceReport.Focus.TOP_THREE, "Men");
+        var source = new Source("2026广州马拉松", URI.create("https://sports.example/results"), DAY,
+                "12月20日开跑。男子组方面，中国选手林甲以2小时10分01秒获得第二名。"
+                + "国内男子第一名周甲，成绩2小时11分11秒。女子组冠军周乙，成绩2小时12分12秒。"
+                + "年龄组男子冠军周丙，成绩2小时22分22秒。");
+        assertThat(RaceReport.answer(q, List.of(source), DAY).content())
+                .contains("第二名：林甲（中国），2:10:01", "国内男子第一名：周甲，2:11:11", "男子组冠军、季军")
+                .doesNotContain("周乙", "周丙", "国内男子第二名", "总第");
+        var prediction = new Source(source.title(), source.url(), DAY,
+                "12月20日开跑。预计国内男子第一名周甲，成绩2小时11分11秒。");
+        assertThat(RaceReport.answer(q, List.of(prediction), DAY).content()).doesNotContain("周甲");
+    }
+
+    @Test
+    void labelsInternationalOnlyWhenThePublisherIdentifiesThatRanking() {
+        var q = Query.report(GUANGZHOU, 2026, DAY, "全马", null, RaceReport.Focus.RESULTS, null);
+        var source = new Source("2026广州马拉松", URI.create("https://sports.example/results"), DAY,
+                "12月20日开跑。国际组男子第一名：林甲，2:10:01。周乙以2小时12分45秒获得国内男子组冠军。"
+                + "国内女子第一：李甲，2:28:28（总第4）。");
+        assertThat(RaceReport.answer(q, List.of(source), DAY).content())
+                .contains("国际组男子第一名：林甲，2:10:01", "国内男子第一名：周乙，2:12:45",
+                        "国内女子第一名：李甲，2:28:28（总第 4 名）")
+                .doesNotContain("总榜第一名");
+    }
+
+    @Test
     void raceDayAndMorningAfter() {
         var client = client(CLOCK);
         String first = "今天上午深圳南山半马成绩？";
         String second = "今天上午深圳南山半马男女前几名？";
         String third = "那今天上午广州马拉松的成绩";
         assertThat(ask(client, first, null)).contains("深圳南山", "林晓", "sport.example", "公开报道");
-        assertThat(ask(client, second, first)).contains("深圳南山", "男子组冠军");
+        assertThat(ask(client, second, first)).contains("深圳南山", "**男子半程**", "总榜第一名：林晓");
         assertThat(ask(client, third, second)).contains(GUANGZHOU, "林晓").doesNotContain("已过");
         assertThat(ask(client, "去搜索查下前几名是谁", third)).contains(GUANGZHOU, "林晓").doesNotContain("南山");
         var tomorrow = client(Clock.offset(CLOCK, java.time.Duration.ofHours(17)));
@@ -151,8 +277,8 @@ class RaceReportTest {
                     .exchange().expectStatus().isOk().expectHeader().exists("X-Request-Id").expectBody().returnResult();
             String events = new String(response.getResponseBody(), java.nio.charset.StandardCharsets.UTF_8);
             assertThat(events).contains("event:done", "林甲", "林乙", "李甲", "李乙", "sports.example",
-                            "李丙", "city.example", "筛选 3 篇资料", "列出 2 个来源")
-                    .doesNotContain("event:error", "周甲", "周丙", "old.example", "已过");
+                            "第三名：李丙", "国内男子第一名：周甲", "city.example", "筛选 3 篇资料", "列出 2 个来源")
+                    .doesNotContain("event:error", "周丙", "old.example", "已过");
             assertThat(requests).hasSize(4);
             String id = response.getResponseHeaders().getFirst("X-Request-Id");
             assertThat(logs.getAll()).contains("chat_tools requestId=" + id, "tavilyCalls=4")
@@ -288,7 +414,7 @@ class RaceReportTest {
         var source = new Source("南山半马冠军出炉|半程马拉松|云河马拉松", URI.create("https://sports.example/news"),
                 DAY, "# 南山半马冠军出炉 12月20日，2026青溪南山半程马拉松鸣枪。男子组冠军为林甲，成绩为1小时10分01秒。"
                 + "女子组冠军为李乙，成绩为1小时13分20秒。中国籍选手中，男子组第一名王丙，成绩为1小时11分22秒。");
-        assertThat(RaceReport.answer(q, List.of(source), DAY).content()).contains("林甲", "李乙").doesNotContain("王丙");
+        assertThat(RaceReport.answer(q, List.of(source), DAY).content()).contains("第一名：林甲", "第一名：李乙", "国内男子第一名：王丙");
         var mixed = new Source("2026青溪南山半马", source.url(), DAY,
                 "12月20日，2026青溪南山半马鸣枪。云河半马男子组冠军为赵丁，成绩为1小时10分02秒。");
         assertThat(RaceReport.answer(q, List.of(mixed), DAY).content()).doesNotContain("赵丁");
@@ -372,7 +498,7 @@ class RaceReportTest {
     }
 
     @Test
-    void preservesOverallStandingsAcrossHeadingsAndDropsDomesticSection() {
+    void preservesOverallStandingsAcrossHeadingsAndSeparatesDomesticSection() {
         var q = Query.report("青溪南山半马", 2026, DAY, "半马", null, RaceReport.Focus.TOP_THREE, null);
         var article = new Source("青溪南山半程马拉松", URI.create("https://sports.example/results"), DAY,
                 "12月20日，2026青溪南山半程马拉松开跑。南山半马2015年创办。"
@@ -380,10 +506,10 @@ class RaceReportTest {
                 + " [...] 女子全场李甲以1小时10分30秒摘得桂冠，李乙1小时10分55秒获亚军；季军李丙1小时11分27秒。"
                 + "中国籍选手中，男子冠军周甲成绩1小时12分22秒。女子组冠军周乙成绩1小时13分11秒。");
         assertThat(RaceReport.answer(q, List.of(article), DAY).content())
-                .contains("林甲", "林乙", "林丙", "李甲", "李乙", "李丙").doesNotContain("仍待核实", "周甲", "周乙");
+                .contains("林甲", "林乙", "林丙", "李甲", "李乙", "李丙").contains("国内男子第一名：周甲", "国内女子第一名：周乙").doesNotContain("仍待核实");
         var women = Query.report(q.subject(), q.year(), DAY, "半马", null, RaceReport.Focus.TOP_THREE, "Women");
         assertThat(RaceReport.answer(women, List.of(article), DAY).content())
-                .contains("李丙").doesNotContain("林甲", "周乙", "男子");
+                .contains("李丙", "国内女子第一名：周乙").doesNotContain("林甲", "周甲", "男子");
     }
 
     @Test

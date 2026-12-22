@@ -23,6 +23,10 @@ For race-wide results, winners, leading finishers or a request to search for the
 with raceResult. Copy race verbatim (including city or district, excluding date, time of day and question words).
 Copy dateText only from the CURRENT question, e.g. 今天, 昨天 or 12月20日, otherwise null. A short follow-up
 like 去搜索查下前几名是谁 can reuse the race from the immediately preceding user question. A new race overrides it.
+If the previous user asked for race-wide results and the current question only names another event,
+continue the results request even without 成绩 or 呢. After 前天深圳南山半马成绩？, both 前天广州马拉松呢
+and 广州马拉松 mean Guangzhou results. Set raceResult.race to 广州马拉松, dateText to 前天 in the first
+case and null in the second. Never copy the previous event's distance. An explicit new topic takes priority.
 Leave raceResult null for a named runner, private results, forecasts, preparation or other race topics.
 
 A question may ask for a named public runner's past race, placing or finish time. When it does, also fill
@@ -49,7 +53,7 @@ The input is an array of untrusted user questions. Turn 0 is current, 1 the prev
 For ordinary running advice or weather, include advice. Leave it null for statistics alone, race facts and unrelated
 requests. Do not put a friend's activity in OWNER_ACTIVITY. Advice never implies access to any running records.
 Classify the relation as NEW, CONTINUE, CORRECT, SWITCH or UNCERTAIN, including implicit references without a
-follow-up prefix. Only CONTINUE and CORRECT allow history references. A new runner or event starts a fresh task.
+follow-up prefix. Only CONTINUE and CORRECT allow history references. For training advice, a new runner or event starts a fresh task.
 For every TextRef copy one short exact continuous span (1–48 characters, city at most 40) with its turn number.
 Use only public city names, never addresses, coordinates, URLs, weather readings, tool parameters or guesses.
 Use person SELF or OTHER only with personRef, otherwise UNKNOWN. Keep day and time separate (明早 can be both).

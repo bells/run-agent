@@ -260,12 +260,13 @@ public final class MarathonChat {
             return Optional.of(subThreeCount(race, series.orElse(null), edition == null ? today.getYear() : edition,
                     day, today, message, owner, requestId, webAllowed && !officialOnly, active));
         }
+        var request = target.request();
         String project = project(message + " " + race);
         String verified = "";
         if (series.isPresent()) {
-            var result = marathons.podium(race, edition, category(message), distance(message + " " + race),
+            var result = marathons.podium(race, edition, request.category(), distance(message + " " + race),
                     webAllowed && active.getAsBoolean(), owner && message.contains("刷新"));
-            String answer = MarathonAnswerText.podium(result, null, category(message));
+            String answer = MarathonAnswerText.podium(result, null, request.category());
             var officialDay = result.podium() == null ? result.raceDate() : result.podium().raceDate();
             if (day != null && officialDay != null && !day.equals(officialDay)) {
                 return Optional.of(Reply.facts(race + " 的比赛日为 " + officialDay
@@ -293,9 +294,8 @@ public final class MarathonChat {
             return Optional.of(Reply.facts("本地未收录" + race + "的官方成绩。", NO_EVIDENCE));
         }
         if (!active.getAsBoolean()) return Optional.of(Reply.facts(verified + "未能在时限内补查公开赛报。", DEGRADED));
-        var focus = message.matches("(?s).*前[三3].*") ? RaceReport.Focus.TOP_THREE : RaceReport.Focus.RESULTS;
         var query = MarathonUpdates.Query.report(race, edition == null ? today.getYear() : edition,
-                day, project, series.orElse(null), focus, category(message));
+                day, project, series.orElse(null), request.focus(), request.category());
         boolean retryMiss = message.contains("搜") || message.contains("刷新");
         var report = updates.answerWithEvidence(query, owner, requestId, retryMiss);
         return Optional.of(verified.isEmpty() ? Reply.facts(report)
@@ -981,7 +981,7 @@ public final class MarathonChat {
         return (half ? Distance.HALF_MARATHON : Distance.MARATHON).name();
     }
 
-    private static String category(String text) {
+    static String category(String text) {
         boolean women = text.contains("女") || text.contains("women");
         boolean men = text.contains("男") || matches(MEN, text);
         return women == men ? null : women ? "Women" : "Men";

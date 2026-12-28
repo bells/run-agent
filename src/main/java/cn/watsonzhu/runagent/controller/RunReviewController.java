@@ -1,20 +1,18 @@
 package cn.watsonzhu.runagent.controller;
 
 import java.time.Instant;
-import java.util.Arrays;
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
 import java.util.function.Function;
-import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 import cn.watsonzhu.runagent.evidence.AdviceContext;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Knowledge;
 import cn.watsonzhu.runagent.evidence.RunningEvidenceService.Weather;
+import cn.watsonzhu.runagent.review.PublicRunReviewAccess;
 import cn.watsonzhu.runagent.review.RunReviewCoordinator;
+import cn.watsonzhu.runagent.review.RunReviewException;
 import cn.watsonzhu.runagent.review.RunReviewReport;
 import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonInclude;
@@ -41,12 +39,9 @@ import tools.jackson.databind.JsonNode;
 @RequestMapping("/api/v1/runs/{runId}/review")
 @ConditionalOnProperty(name = "run-agent.run-review.enabled", havingValue = "true")
 public class RunReviewController {
-    private static final Pattern RUN_ID = Pattern.compile("[1-9][0-9]{0,15}");
-    private static final long MAX_SAFE_RUN_ID = 9_007_199_254_740_991L;
-
     private final RunReviewCoordinator reviews;
     private final ObjectProvider<RunReviewCoordinator> publicReviews;
-    private final Set<Long> publicRunIds;
+    private final PublicRunReviewAccess publicAccess;
     private final PrivateApiAccess access;
     private final RunningEvidenceService runningEvidence;
     private final Semaphore publicWeather = new Semaphore(1);
@@ -54,12 +49,12 @@ public class RunReviewController {
     public RunReviewController(@Qualifier("runReviewCoordinator") RunReviewCoordinator reviews,
             @Qualifier("publicRunReviewCoordinator") ObjectProvider<RunReviewCoordinator> publicReviews,
             RunningEvidenceService runningEvidence,
-            @Value("${run-agent.public-api.review-ids:}") String publicRunIds,
+            PublicRunReviewAccess publicAccess,
             @Value("${run-agent.private-chat.token:}") String token) {
         this.reviews = reviews;
         this.publicReviews = publicReviews;
         this.runningEvidence = runningEvidence;
-        this.publicRunIds = parsePublicRunIds(publicRunIds);
+        this.publicAccess = publicAccess;
         this.access = new PrivateApiAccess(token);
     }
 
@@ -125,27 +120,16 @@ public class RunReviewController {
         boolean owner = access.allows(authorization);
         var coordinator = owner ? reviews : authorization == null ? publicReviews.getIfAvailable() : null;
         if (coordinator == null) return Mono.just(PrivateApiAccess.unauthorized(requestId));
-        long id = parseRunId(runId);
+        long id = PublicRunReviewAccess.parseRunId(runId);
         if (id == 0) return Mono.just(invalid(requestId));
-        if (!owner && !publicRunIds.contains(id)) {
-            return Mono.just(PrivateApiAccess.error(404, requestId, "RUN_NOT_FOUND", message("RUN_NOT_FOUND")));
-        }
-        return operation.apply(new ReviewRequest(requestId, id, owner, coordinator));
-    }
-
-    private static long parseRunId(String value) {
-        if (!RUN_ID.matcher(value).matches()) return 0;
-        long id = Long.parseLong(value);
-        return id <= MAX_SAFE_RUN_ID ? id : 0;
-    }
-
-    private static Set<Long> parsePublicRunIds(String value) {
-        if (value.isBlank()) return Set.of();
-        return Arrays.stream(value.split(",", -1)).map(String::strip).map(id -> {
-            long parsed = parseRunId(id);
-            if (parsed == 0) throw new IllegalArgumentException("Public review allowlist contains an invalid run ID");
-            return parsed;
-        }).collect(Collectors.toUnmodifiableSet());
+        var request = new ReviewRequest(requestId, id, owner, coordinator);
+        if (owner) return operation.apply(request);
+        return publicAccess.allows(id)
+                .flatMap(allowed -> allowed ? operation.apply(request)
+                        : Mono.<ResponseEntity<?>>just(PrivateApiAccess.error(
+                                404, requestId, "RUN_NOT_FOUND", message("RUN_NOT_FOUND"))))
+                .onErrorResume(RunReviewException.class, failure -> Mono.just(PrivateApiAccess.error(
+                        503, requestId, "EVIDENCE_UNAVAILABLE", message("EVIDENCE_UNAVAILABLE"))));
     }
 
     private static ResponseEntity<?> response(ReviewRequest request, RunReviewCoordinator.Reply reply, Weather weather) {

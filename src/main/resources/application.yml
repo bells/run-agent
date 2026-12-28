@@ -69,6 +69,7 @@ run-agent:
     enabled: ${RUN_AGENT_PUBLIC_API_ENABLED:false}
     chat-daily-limit: ${RUN_AGENT_PUBLIC_CHAT_DAILY_LIMIT:40}
     training-advice-daily-limit: ${RUN_AGENT_PUBLIC_TRAINING_ADVICE_DAILY_LIMIT:12}
+    review-all-published: ${RUN_AGENT_PUBLIC_REVIEW_ALL_PUBLISHED:false}
     review-ids: ${RUN_AGENT_PUBLIC_REVIEW_IDS:}
     review-daily-limit: ${RUN_AGENT_PUBLIC_REVIEW_DAILY_LIMIT:8}
   legacy-api:

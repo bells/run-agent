@@ -3,6 +3,7 @@ package cn.watsonzhu.runagent.review;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -30,6 +31,7 @@ import tools.jackson.databind.ObjectReader;
 @ConditionalOnProperty(prefix = "run-agent.run-review", name = {"enabled", "generation-enabled"}, havingValue = "true")
 final class HttpRunReviewEvidenceSource implements RunReviewEvidenceSource {
     private static final int MAX_BYTES = 32 * 1024;
+    private static final int MAX_INDEX_BYTES = 256 * 1024;
     private static final Duration FETCH_TIMEOUT = Duration.ofSeconds(3);
     private static final Set<String> EVIDENCE_FIELDS = Set.of(
             "schemaVersion", "runId", "distanceMeters", "movingSeconds", "splits");
@@ -63,7 +65,8 @@ final class HttpRunReviewEvidenceSource implements RunReviewEvidenceSource {
             // The activity ID is the only request input involved in building this URI.
             return client.get().uri(URI.create(evidencePrefix + runId + ".json"))
                     .accept(MediaType.APPLICATION_JSON)
-                    .exchangeToMono(response -> decode(response, runId))
+                    .exchangeToMono(response -> decode(response, MAX_BYTES))
+                    .map(node -> evidence(node, runId))
                     .timeout(FETCH_TIMEOUT)
                     .switchIfEmpty(Mono.error(HttpRunReviewEvidenceSource::unavailable))
                     .block();
@@ -74,20 +77,43 @@ final class HttpRunReviewEvidenceSource implements RunReviewEvidenceSource {
         }
     }
 
-    private Mono<RunReviewEvidence> decode(ClientResponse response, long expectedRunId) {
+    Mono<Set<Long>> publishedIds(Duration ttl) {
+        // Share one in-flight fetch. An unavailable index must never revive an expired grant.
+        return Mono.defer(() -> client.get().uri(URI.create(evidencePrefix + "index.json"))
+                        .accept(MediaType.APPLICATION_JSON)
+                        .exchangeToMono(response -> decode(response, MAX_INDEX_BYTES)))
+                .timeout(FETCH_TIMEOUT)
+                .switchIfEmpty(Mono.error(HttpRunReviewEvidenceSource::unavailable))
+                .map(HttpRunReviewEvidenceSource::parseIndex)
+                .onErrorMap(error -> unavailable())
+                .cache(ids -> ttl, error -> Duration.ofSeconds(2), () -> Duration.ZERO);
+    }
+
+    private static Set<Long> parseIndex(JsonNode node) {
+        checkFields(node, Set.of("schemaVersion", "runIds"));
+        JsonNode values = node.get("runIds");
+        if (positiveInteger(node.get("schemaVersion")) != 1 || !values.isArray()) throw unavailable();
+        Set<Long> ids = new HashSet<>();
+        for (JsonNode value : values) {
+            if (!ids.add(positiveInteger(value))) throw unavailable();
+        }
+        return Set.copyOf(ids);
+    }
+
+    private Mono<JsonNode> decode(ClientResponse response, int maxBytes) {
         if (response.statusCode() == HttpStatus.NOT_FOUND) {
             return Mono.error(new RunReviewException(RunReviewException.Code.RUN_NOT_FOUND));
         }
         if (response.statusCode() != HttpStatus.OK
-                || response.headers().contentLength().orElse(0) > MAX_BYTES
+                || response.headers().contentLength().orElse(0) > maxBytes
                 || response.headers().contentType().filter(MediaType.APPLICATION_JSON::isCompatibleWith).isEmpty()) {
             return Mono.error(unavailable());
         }
-        return DataBufferUtils.join(response.body(BodyExtractors.toDataBuffers()), MAX_BYTES).map(buffer -> {
+        return DataBufferUtils.join(response.body(BodyExtractors.toDataBuffers()), maxBytes).map(buffer -> {
             try {
                 byte[] bytes = new byte[buffer.readableByteCount()];
                 buffer.read(bytes);
-                return evidence(reader.readTree(bytes), expectedRunId);
+                return reader.readTree(bytes);
             } finally {
                 DataBufferUtils.release(buffer);
             }

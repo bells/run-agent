@@ -6,8 +6,11 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
+import cn.watsonzhu.runagent.controller.RunReviewController;
+import cn.watsonzhu.runagent.evidence.RunningEvidenceService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -17,8 +20,11 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.reactive.server.WebTestClient;
 
+import reactor.core.publisher.Mono;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
@@ -98,6 +104,27 @@ class RunReviewHttpIntegrationTest {
         assertThat(Files.isRegularFile(directory.resolve("public/42.json"))).isTrue();
         assertThat(Files.isRegularFile(directory.resolve("42.json"))).isTrue();
         assertThat(Files.readString(directory.resolve("public/42.json"))).doesNotContain("上海", "weather");
+    }
+
+    @Test
+    void missingPublicationIndexBlocksBothVisitorMethodsButNotTheOwner() {
+        var access = mock(PublicRunReviewAccess.class);
+        when(access.allows(41)).thenReturn(Mono.error(new RunReviewException(RunReviewException.Code.EVIDENCE_UNAVAILABLE)));
+        var owner = mock(RunReviewCoordinator.class);
+        when(owner.read(41)).thenReturn(new RunReviewCoordinator.Reply(404, null, null, "REVIEW_NOT_FOUND", false));
+        var visitors = mock(RunReviewCoordinator.class);
+        var beans = new StaticListableBeanFactory();
+        beans.addBean("visitors", visitors);
+        var controller = new RunReviewController(owner, beans.getBeanProvider(RunReviewCoordinator.class),
+                mock(RunningEvidenceService.class), access, TOKEN);
+        var client = WebTestClient.bindToController(controller).build();
+        client.get().uri(REVIEW).exchange().expectStatus().isEqualTo(503)
+                .expectBody().jsonPath("$.code").isEqualTo("EVIDENCE_UNAVAILABLE");
+        client.post().uri(REVIEW).exchange().expectStatus().isEqualTo(503)
+                .expectBody().jsonPath("$.code").isEqualTo("EVIDENCE_UNAVAILABLE");
+        verifyNoInteractions(visitors);
+        client.get().uri(REVIEW).headers(h -> h.setBearerAuth(TOKEN)).exchange().expectStatus().isNotFound()
+                .expectBody().jsonPath("$.code").isEqualTo("REVIEW_NOT_FOUND");
     }
 
     @TestConfiguration

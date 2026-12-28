@@ -30,6 +30,10 @@
 
 站主发送 Bearer 令牌。启用公开访问后，访客省略 `Authorization`。站点透过同源路由访问后端。开发用的未版本化端点保持各自的契约，其中 `GET /api/chat/stream` 使用 `token` 和 `error` 事件。
 
+## 公开跑步复盘
+
+`RUN_AGENT_PUBLIC_REVIEW_ALL_PUBLISHED=true` 时，访客 GET 和 POST 均先校验网站发布的 `run-review-evidence/index.json`，例如 `{"schemaVersion":1,"runIds":[42,43]}`。清单只含与单次复盘证据对应的唯一正安全整数 ID。RunAgent 从固定的 `RUN_AGENT_RUN_REVIEW_EVIDENCE_BASE_URL` 读取，限 256 KiB、3 秒且不跟随重定向。成功缓存 15 秒，刷新失败缓存错误 2 秒并返回 503，过期名单和静态名单都不兜底。未列出的活动返回 404。站主读取独立报告，生成仍需校验单条证据。站点数据发布不会自动消耗模型额度。
+
 ## v1 聊天流式契约
 
 两个聊天 POST 路径沿用 JSON 请求、身份校验和限额。客户端发送 `Accept: text/event-stream, application/json`，按响应 Content-Type 选择解析方式。JSON 客户端可发送 `Accept: application/json`。

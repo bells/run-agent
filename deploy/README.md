@@ -183,7 +183,7 @@ SITE_CHAT_PROBE_BASE_URL=https://run.watsonzhu.cn SITE_CHAT_PROBE_ID_PREFIX=trai
 | --- | --- |
 | `RUN_AGENT_RUN_REVIEW_ENABLED` | 默认 `false`。启用复盘 API 和已有报告读取。 |
 | `RUN_AGENT_RUN_REVIEW_GENERATION_ENABLED` | 默认 `false`。开启后才允许生成新报告。 |
-| `RUN_AGENT_RUN_REVIEW_EVIDENCE_BASE_URL` | 开启生成时配置 Watson Running 的固定 HTTPS 发布地址。 |
+| `RUN_AGENT_RUN_REVIEW_EVIDENCE_BASE_URL` | 开启生成或自动公开复盘时配置 Watson Running 的固定 HTTPS 发布地址。 |
 | `RUN_AGENT_RUN_REVIEW_TIMEOUT` | 生成期限，默认 25 秒。应短于客户端和代理超时。 |
 | `VITE_RUN_AGENT_RUN_REVIEW` | 前端构建开关，默认关闭。 |
 
@@ -202,8 +202,10 @@ SITE_CHAT_PROBE_BASE_URL=https://run.watsonzhu.cn SITE_CHAT_PROBE_ID_PREFIX=trai
 | `runtime.env` | `RUN_AGENT_MCP_PROFILES=mcp,weather-mcp` |
 | `provider.env` | `RAG_ENABLED=true`，配置 `RAG_OLLAMA_BASE_URL` 与 `RAG_EMBEDDING_MODEL`。生成继续使用现有 DeepSeek 配置。 |
 | `knowledge/` | `vector-store.json` 和 `vector-store.json.manifest`。文件包含书籍片段，限制为部署账号和容器 UID 10001 可读。生产 Compose 只读加载并校验一致性。 |
-| `private-chat.env` | `RUN_AGENT_PUBLIC_API_ENABLED=true`、`RUN_AGENT_PUBLIC_REVIEW_IDS`。复盘 ID 来自当前网站发布的真实活动，和前端公开 ID 一致。可覆盖 `RUN_AGENT_PUBLIC_CHAT_DAILY_LIMIT`、`RUN_AGENT_PUBLIC_TRAINING_ADVICE_DAILY_LIMIT` 和 `RUN_AGENT_PUBLIC_REVIEW_DAILY_LIMIT`。 |
-| 前端生产构建 | `VITE_RUN_AGENT_PUBLIC_API=true`、`VITE_RUN_AGENT_RUN_REVIEW=true` 和 `VITE_RUN_AGENT_PUBLIC_REVIEW_IDS`。 |
+| `private-chat.env` | `RUN_AGENT_PUBLIC_API_ENABLED=true`、`RUN_AGENT_PUBLIC_REVIEW_ALL_PUBLISHED=true`。可覆盖 `RUN_AGENT_PUBLIC_CHAT_DAILY_LIMIT`、`RUN_AGENT_PUBLIC_TRAINING_ADVICE_DAILY_LIMIT` 和 `RUN_AGENT_PUBLIC_REVIEW_DAILY_LIMIT`。 |
+| 前端生产构建 | `VITE_RUN_AGENT_PUBLIC_API=true`、`VITE_RUN_AGENT_RUN_REVIEW=true` 和 `VITE_RUN_AGENT_PUBLIC_REVIEW_ALL_PUBLISHED=true`。 |
+
+首次切换先发布含 `run-review-evidence/index.json` 的网站，核对清单后启用服务端自动模式，再启用前端自动模式并重新构建。之后每次发布活动都自动更新复盘权限，无需重启。自动模式下旧名单不参与授权。两个自动开关默认关闭，回退前核对 `RUN_AGENT_PUBLIC_REVIEW_IDS` 与 `VITE_RUN_AGENT_PUBLIC_REVIEW_IDS` 的逗号分隔 ID，先回退前端，再关闭服务端开关并重建容器。详见[集成说明](../docs/watson-running-integration.md)。
 
 预先用与服务器相同的 Embedding 模型、端点身份和分块配置构建索引。启动前确认 Embedding 服务已加载模型，核查主机内存。应用启动后确认 RAG 输出 `LOADED`，MCP 发现日志包含 `running` 与 `weather`，再配合同源前端检查公开入口。用一条包含城市与时段的问答确认预报时段和书籍来源，随后核对公开统计和指定活动的生成及回看。个人令牌继续访问原数据范围。模型额度与报告存储按访问权限独立处理。
 

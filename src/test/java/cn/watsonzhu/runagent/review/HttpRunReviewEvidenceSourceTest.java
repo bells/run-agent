@@ -1,6 +1,8 @@
 package cn.watsonzhu.runagent.review;
 
 import java.net.URI;
+import java.time.Duration;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
@@ -68,6 +70,52 @@ class HttpRunReviewEvidenceSourceTest {
     void rejectsUnsafeProductionBaseUris(String raw) {
         assertThatThrownBy(() -> new HttpRunReviewEvidenceSource(raw, new JsonMapper()))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void refreshesThePublishedIndexWithoutRestartAndSharesItAcrossLookups() {
+        var calls = new AtomicInteger();
+        var client = WebClient.builder().exchangeFunction(request -> {
+            assertThat(request.url().toString()).isEqualTo("https://run.example/base/run-review-evidence/index.json");
+            String ids = calls.incrementAndGet() == 1 ? "[42]" : "[43]";
+            return Mono.just(ClientResponse.create(HttpStatus.OK)
+                    .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                    .body("{\"schemaVersion\":1,\"runIds\":" + ids + "}").build());
+        }).build();
+        var source = new HttpRunReviewEvidenceSource("https://run.example/base/", new JsonMapper(), client);
+        var cached = source.publishedIds(Duration.ofSeconds(15));
+        assertThat(cached.block()).containsExactly(42L);
+        assertThat(cached.block()).containsExactly(42L);
+        assertThat(calls.get()).isOne();
+        var fresh = source.publishedIds(Duration.ZERO);
+        calls.set(0);
+        assertThat(fresh.block()).containsExactly(42L);
+        assertThat(fresh.block()).containsExactly(43L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "{\"schemaVersion\":2,\"runIds\":[42]}",
+            "{\"schemaVersion\":1,\"runIds\":[42,42]}",
+            "{\"schemaVersion\":1,\"runIds\":[0]}",
+            "{\"schemaVersion\":1,\"runIds\":[9007199254740992]}",
+            "{\"schemaVersion\":1,\"runIds\":[\"42\"]}",
+            "{\"schemaVersion\":1,\"runIds\":[42],\"other\":true}",
+            "{\"schemaVersion\":1,\"runIds\":[],\"runIds\":[42]}"
+    })
+    void rejectsInvalidPublishedIndex(String body) {
+        var index = source(HttpStatus.OK, MediaType.APPLICATION_JSON_VALUE, body).publishedIds(Duration.ZERO);
+        assertThatThrownBy(index::block).isInstanceOf(RunReviewException.class);
+    }
+
+    @Test
+    void distinguishesEmptyIndexFromMissingIndex() {
+        var empty = source(HttpStatus.OK, MediaType.APPLICATION_JSON_VALUE, "{\"schemaVersion\":1,\"runIds\":[]}");
+        assertThat(empty.publishedIds(Duration.ZERO).block()).isEmpty();
+        var missing = source(HttpStatus.NOT_FOUND, MediaType.TEXT_HTML_VALUE, "missing");
+        assertThatThrownBy(() -> missing.publishedIds(Duration.ZERO).block())
+                .isInstanceOfSatisfying(RunReviewException.class,
+                        ex -> assertThat(ex.code()).isEqualTo(RunReviewException.Code.EVIDENCE_UNAVAILABLE));
     }
 
     private void assertFailure(HttpStatus status, String contentType, String body, RunReviewException.Code code) {

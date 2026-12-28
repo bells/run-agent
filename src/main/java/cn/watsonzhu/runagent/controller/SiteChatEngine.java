@@ -104,6 +104,7 @@ final class SiteChatEngine {
 
     ResponseEntity<?> execute(String id, PrivateChatRequest request, boolean owner, SiteChatMetrics.Turn metricsTurn,
                               ChatStream stream, long deadline) throws TimeoutException {
+        // Session 只存活一轮。身份来自入口鉴权，后续分类即使识别出“站主”也无权切换执行路径。
         var session = new Session(id, request, owner, metricsTurn, stream, deadline);
         try {
             if (owner) SiteChatWorkflow.owner(session);
@@ -169,6 +170,7 @@ final class SiteChatEngine {
         }
 
         private Action finish(ResponseEntity<?> result) {
+            // 私有基线在生成结束后由 Java 追加。标记整条回答为私有，保证续聊时只读到占位符。
             if (baseline.isPresent() && result.getBody() instanceof PrivateChatResponse reply) {
                 result = success(new PrivateChatResponse(requestId, reply.content() + "\n\n" + baseline.get(), reply.evidence(), true));
             }
@@ -327,10 +329,12 @@ final class SiteChatEngine {
 
         private void classifyOnce() {
             if (!useIntentModel || classificationAttempted) return;
+            // 先记下尝试，再调用分类器。空结果也消耗本轮机会，避免其他动作重复请求模型。
             classificationAttempted = true;
             semantic = intentRouter.resolve(request.message(), request.history()).orElse(null);
         }
 
+        // RACE 同时负责收敛统计和赛事分支。经过该节点并不代表一定会查赛历或联网。
         public Action race() {
             var preparation = !ruleOwner && !rules.urgentInjury() && marathons != null && !request.history().isEmpty()
                     ? marathons.preparationFollowUp(request.message(), request.history()) : Optional.<MarathonChat.Reply>empty();
@@ -339,6 +343,7 @@ final class SiteChatEngine {
                 turn.race(race.evidenceOutcome());
                 return finish(answerMarathon(requestId, request, race, turn, ownerAuthorized, control, advicePlan));
             }
+            // 未分类问题允许让检索与分类并行。预取只节省等待时间，最终能否采用由 local 的匹配条件决定。
             boolean prefetching = mode == Mode.OFF && useIntentModel && !ruleOwner
                     && rules.intent() == Intent.UNDETERMINED && evidence != null
                     && (publicEnabled || evidence.citationsEnabled() || !request.context().equals(AdviceContext.NONE));
@@ -842,6 +847,7 @@ final class SiteChatEngine {
         if (stream == null && generation.answer() != null) {
             for (var paragraph : generation.answer().paragraphs()) renderer.accept(paragraph);
         }
+        // 显式空数组表达模型主动放弃引用。解析失败或所有段落被过滤时，不能据此断言知识库没有证据。
         boolean declined = generation.answer() != null && generation.answer().paragraphs().isEmpty();
         var answer = renderer.finish(declined);
         if (renderer.blocked()) return resolved(answer, CitedOutcome.EXCERPT_BLOCKED);

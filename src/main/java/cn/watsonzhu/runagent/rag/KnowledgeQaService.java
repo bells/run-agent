@@ -34,6 +34,7 @@ public class KnowledgeQaService {
         long started = System.nanoTime();
         log.info("rag queryId={} phase=STARTED", queryId);
         try {
+            // 这个 Advisor 只服务独立知识问答。站点需要自己保留候选来源，才能逐段校验引用。
             var advisor = QuestionAnswerAdvisor.builder(search.advisorStore(queryId)).searchRequest(search.request()).build();
             String content = client.prompt().system(prompt).user(question).advisors(advisor).call().content();
             if (content == null || content.isBlank()) throw new AiRequestException("Knowledge answer was empty", null);

@@ -89,6 +89,7 @@ public final class SpecialistTracingToolCallback implements ToolCallback {
     }
 
     private String enforceHints(String input, MultiAgentExecutionTrace trace) {
+        // 模型给出的工具参数仍需受原问题约束。把校验放在回调边界，覆盖专家内部的每次工具调用。
         String name = getToolDefinition().name();
         boolean dates = trace.startDate() != null && (name.endsWith("getRunningSummary") || name.endsWith("getRecentRuns"));
         boolean location = trace.location() != null && !trace.location().isBlank() && name.endsWith("openmeteo_search_locations");

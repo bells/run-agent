@@ -84,6 +84,7 @@ public final class ReliabilityExecutor {
         while(true) {
             deadline.checkActive();preflight.run();
             try {
+                // 单次尝试独占并发许可。退出 protectedAttempt 后才退避，使其他请求能利用等待时间。
                 T result=protectedAttempt(dependency,deadline,preflight,operation);
                 retry.onComplete();return result;
             } catch(RuntimeException error) {
@@ -111,6 +112,7 @@ public final class ReliabilityExecutor {
         }
         var bulkhead=bulkheads.get(dependency);
         if(!bulkhead.tryAcquirePermission()) {
+            // 尚未访问依赖，不能把本地并发拒绝记作远端故障。归还许可也避免占住半开探测名额。
             circuit.releasePermission();
             increment("runagent.reliability.bulkhead.rejected",dependency,FailureCategory.BULKHEAD_REJECTED);
             throw new ReliabilityFailure(FailureCategory.BULKHEAD_REJECTED);

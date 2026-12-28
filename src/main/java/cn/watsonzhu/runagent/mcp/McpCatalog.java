@@ -24,6 +24,7 @@ public final class McpCatalog implements ToolCallbackProvider {
     public McpCatalog(List<McpSyncClient> clients, McpToolFilter filter, ToolContextToMcpMetaConverter converter) {
         List<ToolCallback> exposed = new ArrayList<>();
         Map<String, Map<String, ToolCallback>> accepted = new HashMap<>();
+        // 按连接隔离发现失败。请求阶段复用通过过滤的回调，避免每次对话都依赖远端重新发现。
         for (var client : clients) {
             String title = client.getClientInfo().title();
             String connection = ("running".equals(title) || "weather".equals(title)) ? title : "unknown";

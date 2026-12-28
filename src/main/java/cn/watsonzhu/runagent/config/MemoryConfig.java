@@ -16,6 +16,7 @@ public class MemoryConfig {
 
     @Bean
     ChatMemory chatMemory(ChatMemoryRepository repository, MemoryProperties properties) {
+        // 开发接口的窗口按消息条数计数。站点按完整问答对裁剪，且站主历史另存于 SQLite。
         return MessageWindowChatMemory.builder()
                 .chatMemoryRepository(repository)
                 .maxMessages(properties.maxMessages())

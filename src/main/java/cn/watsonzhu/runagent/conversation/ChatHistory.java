@@ -28,6 +28,7 @@ public final class ChatHistory {
 
     public static List<Entry> parse(JsonNode value) {
         if (value.isMissingNode()) return List.of();
+        // 历史由浏览器提供，只允许成对的用户和助手消息，防止调用方插入系统或工具角色。
         if (!value.isArray() || value.size() > 2 * MAX_TURNS || value.size() % 2 != 0) {
             throw new IllegalArgumentException("Invalid chat history");
         }

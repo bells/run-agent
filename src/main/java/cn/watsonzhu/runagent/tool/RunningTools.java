@@ -60,6 +60,7 @@ public class RunningTools {
             ToolContext context) {
         return execute("getRecentRuns", context, () -> {
             RunningDateRange range = parseRange(startDate, endDate);
+            // 工具描述只引导模型填写参数。执行前再次限制明细条数，避免把过多个人记录送回模型。
             if (limit < 1 || limit > 20) {
                 throw new InvalidRunningQueryException("limit must be between 1 and 20");
             }

@@ -237,6 +237,7 @@ public class SiteTrainingChat {
 
     private String renderSummary(RunningDateRange range, boolean placeRequested, boolean trend, boolean detail,
                                  boolean ownerAuthorized) {
+        // 地点只来自公开的省市聚合。身份决定可访问的上限，查询内容还会进一步收窄范围。
         boolean privateScope = ownerAuthorized && !placeRequested;
         Snapshot<RunningSummary> current;
         try {

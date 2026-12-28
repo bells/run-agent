@@ -11,6 +11,7 @@ public record RunningSummary(
         long totalDurationSeconds
 ) implements java.io.Serializable {
     public Long averagePaceSecondsPerKm() {
+        // 总秒数除以总公里数相当于按距离加权。空区间没有可定义的配速，不能返回零秒。
         return totalDistanceKm > 0 ? Math.round(totalDurationSeconds / totalDistanceKm) : null;
     }
 }

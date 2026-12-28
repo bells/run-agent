@@ -60,6 +60,7 @@ final class CitedAnswerParser {
                 if (parser.nextToken() != JsonToken.START_ARRAY) return CitedGeneration.EMPTY;
                 JsonToken token = parser.nextToken();
                 while (token == JsonToken.START_OBJECT) {
+                    // 以完整 JSON 段落为交付单位。即使后续流被截断，已解析的段落仍可单独接受引用校验。
                     var paragraph = STREAM.readValue(parser, CitedBookAnswer.Paragraph.class);
                     paragraphs.add(paragraph);
                     listener.accept(paragraph);

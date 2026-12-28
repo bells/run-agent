@@ -342,6 +342,7 @@ public class RunAgentService {
         var request = chatClient.prompt()
                 .system(prompts.siteChatSystemPrompt(resolved, forecast)
                         + "\nInitial intent: " + SiteChatRoute.promptKey(resolved) + responseFormat);
+        // 历史帮助解释追问，本轮证据单独追加。旧回答中的数字不能替代当前工具结果。
         var messages = new ArrayList<>(ChatHistory.messages(history));
         if (!evidence.isBlank()) {
             messages.add(new UserMessage("Reference evidence for this request:\n" + evidence));
@@ -364,6 +365,7 @@ public class RunAgentService {
             int memoryMessagesBefore = chatMemory.get(conversationId).size();
             log.info("conversationId={} agentExecutionId={} phase=STARTED memoryMessagesBefore={}",
                     conversationId, trace.executionId(), memoryMessagesBefore);
+            // 开发接口把工具选择交给模型。站点助手由 Java 先取证，不能把这些回调注册到共享客户端。
             ToolCallback[] agentTools = Stream.concat(Arrays.stream(tools.getToolCallbacks()), Arrays.stream(marathonTools))
                     .toArray(ToolCallback[]::new);
             // Agent 需要完整响应的 finishReason，以识别框架转换后的 Tool 超限结果；content() 会丢掉该元数据。

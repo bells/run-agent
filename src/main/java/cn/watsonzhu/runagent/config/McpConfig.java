@@ -56,6 +56,7 @@ public class McpConfig {
     ToolCallbackProvider runningSpecialistTools(RunningToolProperties properties, ObjectProvider<RunningTools> local,
                                                 ObjectProvider<McpCatalog> remote) {
         McpCatalog catalog = remote.getIfAvailable();
+        // 专家只能看到本职责的回调。远端缺失时保持能力不可用，不能改读 Host 本地文件。
         ToolCallback[] snapshot = "local".equals(properties.provider())
                 ? ToolCallbacks.from(local.getObject())
                 : catalog == null ? new ToolCallback[0] : catalog.getToolCallbacks("running");

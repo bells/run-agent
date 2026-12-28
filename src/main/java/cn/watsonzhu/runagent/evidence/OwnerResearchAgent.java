@@ -32,6 +32,7 @@ final class OwnerResearchAgent {
     }
 
     Report review(String topic, List<Page> pages, Supplement supplement) {
+        // 审核模型只看到公开主题和编号摘录。来源链接由主机保管，按通过逐字核对的编号恢复。
         String input = topic + "\n" + IntStream.range(0, pages.size())
                 .mapToObj(i -> i + " | " + pages.get(i).text()).collect(Collectors.joining("\n\n"));
         var result = Mono.fromCallable(() -> client.prompt().messages(new SystemMessage(prompt), new UserMessage(input))

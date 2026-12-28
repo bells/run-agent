@@ -63,6 +63,7 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
     public static SiteChatRoute detect(String message) {
         String text = Normalizer.normalize(message, Normalizer.Form.NFKC).strip();
         boolean advice = ADVICE.matcher(text).find();
+        // 训练原则中的天气词可能只描述场景。先区分一般性建议和具体预报，减少无关的定位请求。
         boolean forecast = WEATHER.matcher(text).find()
                 && (!advice || FORECAST_TIME.matcher(text).find());
         boolean science = SCIENCE.matcher(text).find();

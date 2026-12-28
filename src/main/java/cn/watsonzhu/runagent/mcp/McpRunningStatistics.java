@@ -54,6 +54,7 @@ public class McpRunningStatistics {
         try {
             JsonNode result = call("getRunningSummary",
                     Map.of("startDate", start.toString(), "endDate", end.toString()), publicScope);
+            // 回调成功仅说明收到响应。先核对日期和字段类型，避免把其他区间或缺失值渲染成有效统计。
             if (!start.toString().equals(result.path("startDate").asString())
                     || !end.toString().equals(result.path("endDate").asString())
                     || !result.path("runCount").isIntegralNumber()

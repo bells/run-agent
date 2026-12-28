@@ -123,6 +123,7 @@ public class PrivateChatController {
             @RequestBody(required = false) Mono<JsonNode> body) {
         String requestId = UUID.randomUUID().toString();
         String authorization = headers.getFirst(HttpHeaders.AUTHORIZATION);
+        // 仅缺少凭据时允许匿名访问。携带错误令牌必须返回 401，避免站主在不知情时读到公开数据。
         boolean anonymous = publicEnabled && authorization == null;
         if (!anonymous && !access.allows(authorization)) {
             return trackRequest("chat", requestId, Mono.just(PrivateApiAccess.unauthorized(requestId)));
@@ -160,6 +161,7 @@ public class PrivateChatController {
 
     private ResponseEntity<?> answer(String requestId, PrivateChatRequest request, boolean ownerAuthorized,
                                     SiteChatMetrics.Turn turn, ChatStream stream) throws TimeoutException {
+        // 在外层请求超时前留出收尾时间。各阶段都从这个绝对截止时间计算余量，不能每次重新计时。
         long answerDeadline = System.nanoTime() + TIMEOUT.minusSeconds(1).toNanos();
         Admission admission = ownerAuthorized ? owner : visitor;
         if (!admission.tryStart()) {
@@ -189,6 +191,7 @@ public class PrivateChatController {
     }
 
     static Mono<ResponseEntity<?>> execute(String requestId, Callable<ResponseEntity<?>> operation) {
+        // 会话读写和同步模型调用都可能阻塞。延迟到订阅后再执行，避免占用 Netty 事件循环。
         return Mono.fromCallable(operation)
                 .subscribeOn(Schedulers.boundedElastic())
                 .timeout(TIMEOUT)

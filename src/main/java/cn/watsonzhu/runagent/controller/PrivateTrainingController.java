@@ -116,6 +116,7 @@ public class PrivateTrainingController {
 
     private Mono<TrainingResult> attachEvidence(TrainingResult result, AdviceContext advice,
             boolean publicRequest, long deadline) {
+        // 统计结果已经可用。附加建议的并发额度或证据超时只影响增强内容，不能抹掉已算出的数字。
         if (AdviceContext.NONE.equals(advice)) return Mono.just(result);
         var permits = publicRequest ? publicAdviceQueries : adviceQueries;
         String topic = advice.goal() == null ? "跑步训练的跑量、配速和恢复原则" : advice.goal();

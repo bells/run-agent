@@ -192,6 +192,7 @@ class WeatherEvidenceService {
         var missing = WeatherFailure.HOUR_MISSING;
         boolean first = true;
         String observedAt = clock.instant().toString();
+        // 按目标时刻逐个查找，不能用数组相邻项补齐缺测小时，否则可能把另一时段的预报当作开跑天气。
         for (var target : targets) {
             var values = valuesAt(hourly.data().path("hourly"), target);
             Weather reading = null;

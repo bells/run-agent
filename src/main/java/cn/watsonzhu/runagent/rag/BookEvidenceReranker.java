@@ -40,6 +40,7 @@ final class BookEvidenceReranker {
     }
 
     private static double fusedScore(int vectorIndex, Integer lexicalRank) {
+        // 用排名融合避免直接相加不同量纲的分数。向量排名权重更大，缺少词面命中仍保留向量贡献。
         double vector = 2.0 / (RRF_CONSTANT + vectorIndex + 1);
         return lexicalRank == null ? vector : vector + 1.0 / (RRF_CONSTANT + lexicalRank);
     }

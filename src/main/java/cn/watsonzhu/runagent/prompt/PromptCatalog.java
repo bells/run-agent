@@ -100,6 +100,7 @@ public class PromptCatalog {
      * already validated. The other intents' rules are left out: they do not apply and compete with the ones that do.
      */
     public String siteChatSystemPrompt(Intent intent, boolean forecast) {
+        // 只拼入当前意图及必要的天气规则，防止无关任务的输出约束干扰本轮生成。
         String prompt = siteChatSystemPrompt + (forecast ? "\n\n" + siteChatWeather : "") + "\n\n" + siteChatIntents.get(intent);
         return prompt.replace(CURRENT_DATE_TOKEN,
                 LocalDate.now(clock.withZone(ZoneId.of("Asia/Shanghai"))).toString());

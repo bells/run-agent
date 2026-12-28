@@ -66,6 +66,7 @@ public class KnowledgeSearchService {
     }
 
     public BookMatches retrieveBookEvidence(String queryId, String query, double threshold) {
+        // 候选池可以为重排扩大，但交给回答模型的片段仍受独立上限约束。
         int finalK = Math.min(BOOK_EVIDENCE_K, properties.topK());
         int queryLength = Math.min(BOOK_QUERY_LIMIT, query.codePointCount(0, query.length()));
         String boundedQuery = query.substring(0, query.offsetByCodePoints(0, queryLength));

@@ -87,6 +87,7 @@ public class RunningEvidenceService {
             return new TopicEvidence(bundle(Books.withStatus(EvidenceStatus.NOT_REQUESTED), weather.block()), Map.of());
         }
         var selection = Mono.defer(() -> {
+            // 同一问题的多个主题共享检索时限。按原主题顺序汇总，让较快返回的主题不会抢占全部引用位置。
             long deadline = System.nanoTime() + BOOK_TIMEOUT.toNanos();
             return Flux.fromIterable(topics).take(MAX_BOOK_QUERIES)
                     .flatMapSequential(topic -> lookup(topic, plan, deadline), MAX_BOOK_QUERIES)

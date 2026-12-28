@@ -41,6 +41,7 @@ public class KnowledgeIndexService {
     }
 
     public void initialize() {
+        // 初始化完成前保持不可用。先在候选库上检查配置、文件完整性和片段数，再向检索线程发布。
         readyStore = null;
         long started = System.nanoTime();
         try {

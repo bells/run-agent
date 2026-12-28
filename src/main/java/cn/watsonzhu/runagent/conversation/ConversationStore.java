@@ -104,6 +104,7 @@ public class ConversationStore {
 
     public List<ChatHistory.Entry> recent(String id) {
         return withConnection(connection -> {
+            // 续聊只选取模型可见的 answer 列。授权回看走 transcript，不能把回看查询直接复用于提示词。
             try (var statement = connection.prepareStatement("""
                     SELECT question, answer, asked_at FROM conversation_turns WHERE conversation_id = ?
                     ORDER BY sequence DESC LIMIT ?

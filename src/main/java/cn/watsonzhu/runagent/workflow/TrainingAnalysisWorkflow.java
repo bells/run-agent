@@ -41,6 +41,7 @@ public class TrainingAnalysisWorkflow {
         this.properties = properties;
         this.recovery = recovery;
         try {
+            // 训练分析按请求指定的 mode 走固定条件边。编译一次复用拓扑，每次执行单独创建状态。
             this.graph = new StateGraph<>(TrainingAnalysisState.SCHEMA, TrainingAnalysisState::new)
                     .addNode("validateInput", traced("validateInput", validate))
                     .addNode("fetchRunningData", traced("fetchRunningData", running))
@@ -107,6 +108,7 @@ public class TrainingAnalysisWorkflow {
         return AsyncNodeActionWithConfig.node_async((state, config) -> WorkflowExecutionTrace.run(state,
                 (WorkflowExecutionControl) config.metadata(WorkflowExecutionControl.CONFIG_KEY).orElseThrow(), name, observations, () -> {
             try {
+                // 恢复时只在节点执行期间补齐敏感上下文。回写图之前再次筛选，防止原始证据进入检查点。
                 var update = action.apply(recovery.enabled() ? recovery.hydrate(state) : state);
                 return recovery.enabled() ? recovery.safeUpdate(state.executionId(), update) : update;
             } catch (RuntimeException exception) {

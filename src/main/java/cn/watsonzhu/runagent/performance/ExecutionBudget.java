@@ -32,6 +32,7 @@ public final class ExecutionBudget {
     public synchronized void checkCanCall(ModelStage stage) {
         checkActive();
         if (stage != ModelStage.SUPERVISOR_SYNTHESIS && softBudgetExceeded) fail(BudgetReason.SOFT_TOKENS);
+        // 为最终综合预留一次模型调用。专家交接和工具返回后的续问共用同一份余额。
         int available = properties.maxModelCalls() - modelCalls;
         if (available < 1 || stage != ModelStage.SUPERVISOR_SYNTHESIS && available <= 1) fail(BudgetReason.MODEL_CALLS);
     }

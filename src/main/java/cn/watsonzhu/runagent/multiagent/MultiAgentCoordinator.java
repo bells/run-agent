@@ -126,6 +126,7 @@ public class MultiAgentCoordinator {
     }
 
     private Map<String, Object> route(MultiAgentState state, MultiAgentExecutionControl control) {
+        // 路由本身也会消耗模型预算。只剩综合机会时，已有成功报告才能结束委派并生成答案。
         if (ExecutionScope.require().stopOptional()) {
             if (!state.hasEvidence()) throw new MultiAgentException(MultiAgentException.Kind.BUDGET_EXCEEDED);
             return Map.of("nextAgent", Specialist.FINISH, "delegatedTask", "", "delegationPath", List.of("supervisor"));
@@ -141,6 +142,7 @@ public class MultiAgentCoordinator {
             validateDecision(state, result);
             return result;
         });
+        // 路由调用也可能刚好耗尽可选预算，需要在真正启动专家前再次判断。
         if (ExecutionScope.require().stopOptional()) {
             if (!state.hasEvidence()) throw new MultiAgentException(MultiAgentException.Kind.BUDGET_EXCEEDED);
             return Map.of("nextAgent", Specialist.FINISH, "delegatedTask", "", "delegationPath", List.of("supervisor"));

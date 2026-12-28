@@ -73,6 +73,7 @@ public class SiteChatIntentRouter {
     private static final Pattern TEMPORAL_TEXT = Pattern.compile("年|月|周|星期|天|日|近期|最近|过去|这段时间|这阵子|[0-9]{4}-");
     private static final Pattern DATE = Pattern.compile(
             "(?<![0-9])([0-9]{4})(?:-([0-9]{1,2})-([0-9]{1,2})|\\s*年\\s*([0-9]{1,2})\\s*月\\s*([0-9]{1,2})\\s*日)(?![0-9])");
+    // 拒绝重复键、尾随内容和未知字段，避免同一份模型响应在不同解析阶段产生两种含义。
     private static final JsonMapper JSON = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
             .build();

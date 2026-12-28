@@ -63,6 +63,7 @@ public final class SiteChatWorkflow {
     public static void visitor(Turn turn) throws TimeoutException {
         var loop = new Loop(turn);
         try {
+            // 图可跨请求复用。每次调用单独传入执行对象，避免把流、凭据和证据写进可遍历的图状态。
             VISITOR.invoke(Map.of(NEXT, Action.ROUTE.name()), RunnableConfig.builder().addMetadata(SESSION, loop).build())
                     .orElseThrow();
         } catch (RuntimeException wrapper) {
@@ -77,6 +78,7 @@ public final class SiteChatWorkflow {
         var loop = new Loop(turn);
         var next = Action.ROUTE;
         while (next != Action.DONE) {
+            // 只有进入本地取证的站主请求才检查是否需要训练基线。已经结束的纯统计分支不会再查一次。
             if (next == Action.LOCAL) {
                 turn.checkActive();
                 turn.assessTraining();
@@ -95,6 +97,7 @@ public final class SiteChatWorkflow {
         Action advance(Action action) throws TimeoutException {
             try {
                 turn.checkActive();
+                // plan 可以反复调度，业务动作每种只允许一次。两个分支相互回跳时，在重复调用工具前终止。
                 if (!attempted.add(action)) throw new IllegalStateException("Repeated site action");
                 return switch (action) {
                     case ROUTE -> turn.route();

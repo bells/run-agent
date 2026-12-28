@@ -136,6 +136,7 @@ final class MarathonUpdates {
 
     Answer answerWithEvidence(Query query, boolean owner, String requestId, boolean retryMiss) {
         LocalDate today = LocalDate.now(clock.withZone(CHINA));
+        // 持久化的是候选事实。读取后仍按当前查询重新核验来源和届次，只有缺少的事实才需要补查。
         List<Supported> local = store == null || !query.persistFacts() ? List.of() : select(query, store.read(query), today);
         Set<Fact> missing = query.missing(local);
         if (!local.isEmpty() && missing.isEmpty()) {

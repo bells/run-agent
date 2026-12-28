@@ -86,6 +86,7 @@ public final class RunReviewCoordinator {
             return CompletableFuture.completedFuture(reply(503, STORAGE_UNAVAILABLE));
         }
         if (!generationEnabled) return CompletableFuture.completedFuture(reply(503, "REVIEW_GENERATION_DISABLED"));
+        // 一个实例只运行一个生成任务。同一活动可轮询已有进度，其他活动需稍后重试。
         if (active != null) {
             var response = active.runId() == runId && !active.result().isDone()
                     ? reply(202, "GENERATING")
@@ -126,6 +127,7 @@ public final class RunReviewCoordinator {
         try {
             var report = generator.getObject().generate(job.runId());
             synchronized (this) {
+                // 超时任务与模型完成可能同时到达。在同一把锁内确认任务仍有效再写入，防止迟到结果覆盖终态。
                 if (job.result().isDone()) return;
                 if (System.nanoTime() - job.deadline() >= 0 || report.runId() != job.runId()) {
                     fail(job, 503, GENERATION_FAILED);

@@ -81,6 +81,7 @@ public class RunReviewGenerator {
         if (evidence == null || !evidence.matches(runId)) {
             throw new RunReviewException(RunReviewException.Code.EVIDENCE_UNAVAILABLE);
         }
+        // 先由 Java 计算可核对的配速事实，再让模型选择证据与建议，避免让模型从轨迹推算分段。
         var analysis = RunReviewPaceAnalysis.calculate(evidence);
         var pacing = analysis.pacing();
         boolean unreliable = pacing != null && pacing.suspectKm() != null;

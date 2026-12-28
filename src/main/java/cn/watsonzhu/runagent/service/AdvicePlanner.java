@@ -107,6 +107,7 @@ public final class AdvicePlanner {
     }
 
     private String quote(TextRef ref) {
+        // 引用必须能回到对应轮次的用户原话。只有延续或更正问题才允许从旧轮次继承条件。
         if (ref == null || ref.turn() < 0 || ref.turn() >= questions.size() || ref.text() == null
                 || ref.turn() > 0 && !continues()) return null;
         String text = ref.text().strip();

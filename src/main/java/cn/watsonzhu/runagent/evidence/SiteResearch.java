@@ -162,6 +162,7 @@ public final class SiteResearch {
             }).filter(java.util.Objects::nonNull).distinct().limit(3).toList();
             if (owner && !pages.isEmpty()) {
                 if (Thread.currentThread().isInterrupted()) return Report.unavailable();
+                // 仅在站主路径且已有候选页时追加审核。搜索未命中时无需再次调用模型。
                 return reviewer.review(plan.terms, pages, plan.supplement);
             }
             return new Report(pages.isEmpty() ? EvidenceStatus.NO_MATCH : EvidenceStatus.READY, pages);

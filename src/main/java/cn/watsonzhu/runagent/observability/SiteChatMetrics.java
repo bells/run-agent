@@ -142,6 +142,7 @@ public final class SiteChatMetrics {
             scope = observation.isNoop() ? Observation.Scope.NOOP : observation.start().openScope();
         }
 
+        // 记录实际执行路径。身份相同的请求仍可读取不同范围的快照，不能用此标签推断数据范围。
         public void orchestration(boolean owner) { path = owner ? "owner_supervisor" : "visitor_workflow"; }
 
         public void web(EvidenceStatus status) { recordEvidence(Stage.WEB_SEARCH, status); }

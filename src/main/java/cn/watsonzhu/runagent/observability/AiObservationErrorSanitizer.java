@@ -21,6 +21,7 @@ public final class AiObservationErrorSanitizer implements ObservationHandler<Obs
     @Override public void onError(Observation.Context context) { sanitize(context); }
     @Override public void onStop(Observation.Context context) { sanitize(context); }
     private void sanitize(Observation.Context context) {
+        // 供应商异常可能携带请求正文。追踪导出前替换整个异常，避免通过 cause 链再次暴露内容。
         if (context.getError() != null) context.setError(new AiOperationFailed());
     }
     private static final class AiOperationFailed extends RuntimeException {

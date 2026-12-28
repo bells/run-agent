@@ -28,6 +28,7 @@ public final class BudgetedChatModel implements ChatModel {
     @Override public ChatResponse call(Prompt prompt) {
         var budget = ExecutionScope.require();
         var route = new ModelRoutePolicy(budget.properties()).resolve(stage);
+        // 在模型调用层扣减，才能覆盖工具循环中的后续轮次和通过准入的实际重试。
         budget.reserve(stage);
         long started = System.nanoTime();
         ChatResponse response = null;

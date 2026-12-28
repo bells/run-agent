@@ -56,6 +56,7 @@ public final class BookCitationRenderer {
 
         public Stream(List<CitationCandidate> candidates, Predicate<String> allowsAnswer, Predicate<String> allowsAdvice) {
             this.allowsAdvice = allowsAdvice;
+            // 引用编号只在本轮候选列表内有效。模型返回编号，展示的书名和章节由服务端回填。
             for (int i = 0; i < candidates.size(); i++) allowed.put("E" + (i + 1), candidates.get(i));
             this.allowsAnswer = allowsAnswer;
         }

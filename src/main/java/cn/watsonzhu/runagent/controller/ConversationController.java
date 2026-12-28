@@ -41,6 +41,7 @@ public class ConversationController {
     private final ConversationStore store;
     private final PrivateApiAccess access;
     private final PrivateChatController chat;
+    // 单实例内所有站主会话共用一个写名额，保护从读取上下文到追加完整轮次的整个过程。
     private final Semaphore writing = new Semaphore(1);
 
     public ConversationController(ConversationStore store, PrivateChatController chat,
@@ -111,6 +112,7 @@ public class ConversationController {
         if (replay != null) return replay(requestId, replay, request);
         if (!writing.tryAcquire()) return error(409, requestId, "CHAT_BUSY", "A conversation is already being answered.");
         try {
+            // 初次查重后，另一请求可能刚写完并释放许可。持有许可后再查一次，避免重复生成。
             replay = store.findTurn(id, request.turnId());
             if (replay != null) return replay(requestId, replay, request);
             State state = store.state(id);
@@ -122,6 +124,7 @@ public class ConversationController {
                     store.recent(id), request.chat().countryHint());
             var reply = chat.answer(requestId, chatRequest, true, stream);
             if (!(reply.getBody() instanceof PrivateChatResponse answer)) return reply;
+            // 已推送的草稿不能作为成功依据。写入完整轮次后返回的对象才会成为流的 done 事件。
             if (stream != null) stream.checkBeforeSave();
             var saved = new Turn(request.turnId(), chatRequest.message(), answer.content(),
                     answer.evidence(), answer.requestId(), request.askedAt());

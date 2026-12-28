@@ -35,6 +35,7 @@ public class AnalysisNode implements NodeAction<TrainingAnalysisState> {
                     .call().chatResponse();
             if (response == null || response.getResult() == null) return Map.of("analysis", "");
             var output = response.getResult().getOutput();
+            // 分析节点只消费前序节点的证据。即使供应商意外返回工具请求也不能扩展已选定的路径。
             if (!output.getToolCalls().isEmpty()) throw new WorkflowException(WorkflowException.Kind.EXECUTION_FAILED);
             return Map.of("analysis", output.getText() == null ? "" : output.getText());
         } catch (RuntimeException exception) {

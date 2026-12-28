@@ -66,6 +66,7 @@ public final class PerformanceAssessment {
         boolean notice = text.startsWith("完赛通知");
         boolean semantic = decision != null && decision.intent() == Intent.PERFORMANCE_ASSESSMENT;
         var candidate = semantic ? decision.performance() : null;
+        // 先验证候选引用，再从原文计算成绩。用户自述只能支持本次评价，不能证明官方名次。
         var questions = AdviceCandidate.safeQuestions(message, history);
         if (candidate != null && !candidate.grounded(questions)) candidate = null;
         var facts = parse(text);

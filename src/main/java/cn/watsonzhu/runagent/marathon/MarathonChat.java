@@ -261,6 +261,7 @@ public final class MarathonChat {
         if ((!count && updates == null) || matches(WEATHER, message) || matches(ADVICE, message)
                 || RaceCountry.explicit(message) != null || RaceCountry.domestic(message)) return Optional.empty();
         var today = LocalDate.now(clock.withZone(CHINA));
+        // 追问可以延续“查前三”的需求，但换了一场比赛就要重新绑定赛事与日期，再决定查哪一届。
         var target = RaceReport.target(message, history, candidate, today, this::mentionedRaces,
                 literal -> marathons.series().stream().flatMap(item -> Stream.concat(Stream.of(item.name()), item.aliases().stream()))
                         .anyMatch(name -> name.equalsIgnoreCase(literal)));

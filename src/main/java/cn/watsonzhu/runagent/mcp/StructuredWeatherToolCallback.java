@@ -40,6 +40,7 @@ public final class StructuredWeatherToolCallback implements ToolCallback {
             var parsed = JSON.readTree(input);
             if (parsed == null || !parsed.isObject()) throw new IllegalArgumentException();
             Map<String, Object> arguments = JSON.convertValue(parsed, new TypeReference<>() { });
+            // 坐标可能只存在于 structuredContent。一次调用同时兼容两种返回格式，Host 上下文留在本地。
             var result = client.callTool(McpSchema.CallToolRequest.builder(originalToolName())
                     .arguments(arguments).meta(Map.of()).build());
             if (result == null || Boolean.TRUE.equals(result.isError())) throw new IllegalStateException();

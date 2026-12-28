@@ -40,6 +40,7 @@ final class ChatStream {
     static ResponseEntity<?> response(String requestId, Function<ChatStream, Mono<ResponseEntity<?>>> operation) {
         var events = Flux.<ServerSentEvent<Object>>create(sink -> {
             var stream = new ChatStream(sink);
+            // 连接可能在订阅建立前就关闭。先注册可替换的句柄，让迟到的订阅也能立即被释放。
             var subscription = Disposables.swap();
             sink.onDispose(() -> {
                 stream.stopped.tryEmitEmpty();
@@ -49,6 +50,7 @@ final class ChatStream {
             if (sink.isCancelled()) return;
             subscription.update(Mono.defer(() -> operation.apply(stream))
                     .subscribe(result -> {
+                        // 响应头此时已经送出，业务失败通过终态事件传递，客户端不能只检查 HTTP 200。
                         if (result.getBody() instanceof PrivateApiAccess.ApiError failure) {
                             emit(sink, "error", new Failure(result.getStatusCode().value(),
                                     failure.requestId(), failure.code(), failure.message()));

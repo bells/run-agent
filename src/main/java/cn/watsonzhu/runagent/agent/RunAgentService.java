@@ -292,8 +292,14 @@ public class RunAgentService {
             logAnswer(cited, response == null || response.getResult() == null || response.getResult().getMetadata() == null
                     ? null : response.getResult().getMetadata().getFinishReason(),
                     response == null || response.getMetadata() == null ? null : response.getMetadata().getUsage(), startedAt);
-            return response == null || response.getResult() == null || response.getResult().getOutput() == null
-                    ? "" : response.getResult().getOutput().getText();
+            if (response == null || response.getResult() == null || response.getResult().getOutput() == null) return "";
+            if (intent == Intent.PERFORMANCE_ASSESSMENT) {
+                var result = response.getResult();
+                var reason = result.getMetadata() == null ? null : result.getMetadata().getFinishReason();
+                if (result.getOutput().hasToolCalls() || reason != null && !reason.isBlank()
+                        && !"stop".equalsIgnoreCase(reason)) return "";
+            }
+            return response.getResult().getOutput().getText();
         } catch (RuntimeException exception) {
             throw new AiRequestException("Private chat model invocation failed", exception);
         }

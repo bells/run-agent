@@ -712,6 +712,22 @@ class SiteChatHybridRouteTest {
     }
 
     @Test
+    void rejectsUngroundedPerformanceFieldsAcrossSchemas() {
+        for (var router : List.of(context.getBean(SiteChatIntentRouter.class), fullRouter(new SimpleMeterRegistry(), true))) {
+            for (String field : List.of(
+                    "\"net\":{\"turn\":0,\"text\":\"净成绩01:01:00\"}",
+                    "\"gun\":{\"turn\":0,\"text\":\"净成绩01:54:00\"}",
+                    "\"distance\":{\"turn\":1,\"text\":\"半马\"}",
+                    "\"standingsRequest\":{\"turn\":0,\"text\":\"女子前三\"}")) {
+                String output = "{\"intent\":\"PERFORMANCE_ASSESSMENT\",\"trainingAdvice\":false,\"forecast\":false,"
+                        + "\"performance\":{\"relation\":\"NEW\"," + field + "}}";
+                when(model.call(any(Prompt.class))).thenReturn(reply(output));
+                assertThat(router.resolve("半马净成绩01:54:00，什么水平", List.of())).isEmpty();
+            }
+        }
+    }
+
+    @Test
     void offKeepsLegacyInputAndSchema() {
         var router = context.getBean(SiteChatIntentRouter.class);
         assertThat(router.mode()).isEqualTo(Mode.OFF);

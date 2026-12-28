@@ -84,6 +84,17 @@ public final class EvaluationFixtures implements AutoCloseable {
         return cases(name, LiveSiteDialogueEvaluation.Group.class);
     }
 
+    static final String FINISH_HOLDOUT = "site-finish-holdout.json";
+    record FinishCase(String id, cn.watsonzhu.runagent.service.SiteChatRoute.Intent intent, String message) {}
+
+    List<FinishCase> finishHoldout() throws java.io.IOException {
+        load(FINISH_HOLDOUT);
+        if (!identities.get(FINISH_HOLDOUT).sha256().equals("f5e79a0340c91f5b1e34bd08f04e97a8d3a0fd592436cae8d93dcd7d8ce0f542")) {
+            throw new IllegalArgumentException("Frozen finish set changed");
+        }
+        return cases(FINISH_HOLDOUT, FinishCase.class);
+    }
+
     private void load(String name) throws java.io.IOException {
         byte[] bytes;
         try (var input = new ClassPathResource("evaluation/" + name).getInputStream()) { bytes = input.readAllBytes(); }

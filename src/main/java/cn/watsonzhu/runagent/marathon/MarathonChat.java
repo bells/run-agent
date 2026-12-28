@@ -68,7 +68,7 @@ public final class MarathonChat {
             + "|(?:冠军|亚军|季军|前三).{0,5}(?:是谁|成绩|排名|是哪些)|(?:谁|哪位|哪些人).{0,8}(?:冠军|亚军|季军|前三)");
     private static final Pattern RACE_WIDE_RESULT = Pattern.compile("(?:的)?(?:全马|半马|全程|半程)?"
             + "(?:女子|男子|中国籍|国内|选手|运动员|跑者|组|分榜|榜|的){0,5}(?:官方成绩|成绩|总榜|排名|领奖台|前三名?|冠军|亚军|季军)"
-            + "(?:是谁|是谁的|是哪些人|有哪些|多少|呢|吗)?");
+            + "(?:是谁|是谁的|是哪些人|有哪些|多少|呢|吗|出来了吗|公布了吗|如何|怎么样)?");
     private static final Pattern COUNTRY_FOLLOW_UP = Pattern.compile(
             "^(?:那(?:么)?|只看|再看)?(?:国内|中国籍|中国选手)(?:的|男子|女子|组|榜|选手|成绩|前三){0,5}(?:呢|如何|怎么样)?$");
     private static final Pattern REGISTRATION_OPEN_QUESTION = Pattern.compile(
@@ -233,6 +233,23 @@ public final class MarathonChat {
                         .orElseGet(() -> athleteResults.resolve(message, history, LocalDate.now(clock.withZone(CHINA)), requestId))
                         .map(resolution -> resolution.query() == null ? Reply.facts(resolution.clarification(), NEEDS_DETAILS)
                                 : athleteResult(resolution.query(), owner, requestId)), plan);
+    }
+
+    /** For a mixed request, only catalogued public fields can reach the podium service. */
+    public Optional<String> standingsForFinish(String message, List<ChatHistory.Entry> history,
+                                               String request, boolean owner, boolean allowFill) {
+        String source = message;
+        var names = mentionedRaces(source);
+        if (names.isEmpty() && (message.contains("这场") || message.contains("这届"))) {
+            source = history.reversed().stream().filter(e -> "user".equals(e.role())).findFirst()
+                    .map(ChatHistory.Entry::content).orElse("");
+            names = mentionedRaces(source);
+        }
+        if (names.size() != 1) return Optional.empty();
+        var edition = year(source, LocalDate.now(clock.withZone(CHINA)));
+        if (edition == null) return Optional.empty();
+        var result = marathons.podium(names.getFirst(), edition, category(request), distance(source), allowFill && (owner || updates != null), false);
+        return Optional.of(MarathonAnswerText.podium(result, null, category(request)));
     }
 
     public Optional<Reply> raceResults(String message, List<ChatHistory.Entry> history,
@@ -408,7 +425,8 @@ public final class MarathonChat {
         boolean weather = matches(WEATHER, text);
         boolean advice = matches(ADVICE, text);
         boolean officialPodium = matches(OFFICIAL_PODIUM, text) && (!advice || matches(PODIUM_QUESTION, text));
-        boolean podium = officialPodium || !advice && text.contains("成绩");
+        boolean podium = officialPodium || !advice && text.contains("成绩")
+                && mentionedRaces(text).stream().anyMatch(name -> raceWideResult(text, name));
         boolean schedule = matches(SCHEDULE, text);
         boolean list = matches(CALENDAR_LIST, text);
         boolean participation = matches(PARTICIPATION, text);

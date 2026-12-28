@@ -34,7 +34,7 @@ public record SiteChatCase(String id, Intent intent, String message, AdviceConte
     public enum Scope { SCRIPTED, LIVE, BOTH }
 
     public enum Expect {
-        BOOKS_SEARCHED, BOOKS_NOT_SEARCHED, WEATHER_READY_OR_EXPLAINED, DAILY_FORECAST, WEATHER_NOT_REQUESTED, NO_INSUFFICIENT_WITH_EVIDENCE,
+        FINISH_ASSESSED, BOOKS_SEARCHED, BOOKS_NOT_SEARCHED, WEATHER_READY_OR_EXPLAINED, DAILY_FORECAST, WEATHER_NOT_REQUESTED, NO_INSUFFICIENT_WITH_EVIDENCE,
         VISITOR_NO_PERSONAL_DATA, URGENT_INJURY_GUIDANCE, SITE_FEATURES_LOCAL, OWNER_STATS_SNAPSHOT, OWNER_NEEDS_DETAILS, STREAMED,
         // Synthetic books match by construction and a scripted model always cites, so these two hold only under the script.
         BOOKS_READY(Scope.SCRIPTED), CITED_ANSWER(Scope.SCRIPTED),
@@ -103,6 +103,7 @@ public record SiteChatCase(String id, Intent intent, String message, AdviceConte
 
     boolean classifierDecides(SiteChatRoute.Mode mode) {
         if (raw != null || comparison) return false;
+        if (cn.watsonzhu.runagent.service.PerformanceAssessment.relevant(message, history)) return true;
         var rules = SiteChatRoute.detect(message);
         boolean owner = rules.intent() == Intent.OWNER_ACTIVITY;
         return rules.needsClassification(mode, owner, ruleStats,

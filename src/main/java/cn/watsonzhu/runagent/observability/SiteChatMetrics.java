@@ -92,6 +92,12 @@ public final class SiteChatMetrics {
         if (outcome != CitedOutcome.PARSED) degraded(Stage.MODEL);
     }
 
+    public enum AssessmentOutcome { ANSWERED, LOCAL_FALLBACK, CLARIFY, REJECTED }
+
+    public void assessment(AssessmentOutcome outcome) {
+        meters.counter("runagent.chat.performance_assessment", "outcome", label(outcome)).increment();
+    }
+
     public enum UnderstandingOutcome {
         ACCEPTED, REDACTED, PERMIT_REJECTED, TIMEOUT, PROVIDER_ERROR, INVALID_SCHEMA, SEMANTIC_REJECTED
     }

@@ -32,6 +32,9 @@ import cn.watsonzhu.runagent.service.AdviceCandidate.Topic;
 import cn.watsonzhu.runagent.service.AdvicePlan;
 import cn.watsonzhu.runagent.service.AdvicePlanner;
 import cn.watsonzhu.runagent.service.SiteChatIntentRouter;
+import cn.watsonzhu.runagent.service.PerformanceAssessment;
+import cn.watsonzhu.runagent.service.ResultNotice;
+import cn.watsonzhu.runagent.observability.SiteChatMetrics.AssessmentOutcome;
 import cn.watsonzhu.runagent.service.SiteChatIntentRouter.Decision;
 import cn.watsonzhu.runagent.service.SiteChatIntentRouter.Subject;
 import cn.watsonzhu.runagent.service.SiteChatRoute;
@@ -124,6 +127,7 @@ final class SiteChatEngine {
         private final String requestId;
         private final PrivateChatRequest request;
         private final boolean ownerAuthorized;
+        private final PrivateChatRequest localInput;
         private final SiteChatMetrics.Turn turn;
         private final ChatStream stream;
         private final AnswerControl control;
@@ -150,8 +154,10 @@ final class SiteChatEngine {
 
         Session(String id, PrivateChatRequest request, boolean owner, SiteChatMetrics.Turn turn, ChatStream stream, long deadline) {
             this.requestId = id;
-            this.request = mode == Mode.OFF ? request : new PrivateChatRequest(request.message(), request.context(),
-                    AdvicePlanner.safeHistory(request.history()), request.countryHint());
+            this.localInput = request;
+            var history = ResultNotice.history(request.history());
+            this.request = new PrivateChatRequest(ResultNotice.safe(request.message()), request.context(),
+                    mode == Mode.OFF ? history : AdvicePlanner.safeHistory(history), request.countryHint());
             this.ownerAuthorized = owner;
             this.turn = turn;
             this.stream = stream;
@@ -186,15 +192,37 @@ final class SiteChatEngine {
         public Action route() {
             rules = metrics.stage(Stage.ROUTE, () -> SiteChatRoute.detect(request.message()));
             turn.intent(rules.intent());
-            if (mode != Mode.OFF && rules.urgentInjury()) {
+            if (localInput.message().matches("(?s).*(胸痛|胸疼|喘不上气|呼吸困难).*")) {
+                turn.intent(Intent.INJURY_AND_SCIENCE);
+                turn.outcome(Outcome.ANSWERED);
+                return finish(success(requestId, "请立即停跑并向现场医疗人员求助。若当前胸痛或呼吸困难，请立即呼叫当地急救服务，尽快就医。", null));
+            }
+            boolean performance = PerformanceAssessment.relevant(request.message(), request.history());
+            if ((mode != Mode.OFF || performance) && (rules.urgentInjury()
+                    || performance && SiteChatRoute.detect(localInput.message()).urgentInjury())) {
+                turn.intent(Intent.INJURY_AND_SCIENCE);
                 turn.outcome(Outcome.ANSWERED);
                 return finish(success(requestId, INJURY_GUIDANCE, null));
             }
-            if (mode != Mode.OFF && AdvicePlanner.withheld(request.message())) {
+            if (request.message().isBlank() || (mode != Mode.OFF || performance) && AdvicePlanner.withheld(request.message())) {
                 turn.outcome(Outcome.NEEDS_DETAILS);
                 return finish(success(requestId, "请去掉详细地址、坐标或凭据后再提问。查询天气只需提供城市和时间。", null));
             }
             if (rules.intent() == Intent.OUT_OF_SCOPE) return outside();
+            // A supplied finish needs no statistics permission. Decide before history, race and prefetch can short-circuit.
+            if (performance && !rules.siteFeatures()) {
+                if (PerformanceAssessment.asksStandings(request.message())
+                        && !request.history().isEmpty()) {
+                    turn.intent(Intent.RACE_AND_ATHLETE_INFO);
+                    turn.outcome(Outcome.ANSWERED);
+                    return finish(success(requestId, standings(request.message()), null));
+                }
+                useIntentModel = intentRouter != null && intentRouter.enabled();
+                classifyOnce();
+                var assessment = PerformanceAssessment.resolve(request.message(), request.history(), semantic);
+                if (assessment.isPresent()) return assess(assessment.get());
+                if (semantic != null && semantic.intent() == Intent.PERFORMANCE_ASSESSMENT) semantic = null;
+            }
             if (rules.visitorHistory() && !ownerAuthorized) {
                 turn.outcome(Outcome.NO_EVIDENCE);
                 return finish(success(requestId, VISITOR_HISTORY_UNAVAILABLE, null));
@@ -237,6 +265,66 @@ final class SiteChatEngine {
             return Action.RACE;
         }
 
+        private Action assess(PerformanceAssessment.Plan plan) {
+            turn.intent(Intent.PERFORMANCE_ASSESSMENT);
+            turn.outcome(plan.clarify() ? Outcome.NEEDS_DETAILS : Outcome.ANSWERED);
+            metrics.assessment(plan.clarify() ? AssessmentOutcome.CLARIFY
+                    : semantic == null || semantic.intent() != Intent.PERFORMANCE_ASSESSMENT
+                    ? AssessmentOutcome.LOCAL_FALLBACK : AssessmentOutcome.ANSWERED);
+            String content = plan.answer();
+            if (stream != null) {
+                stream.checkConnected();
+                stream.delta(content);
+            }
+            if (!plan.standings().isEmpty() && control.canStart()) {
+                content += "\n\n" + standings(plan.standings());
+            }
+            if (!plan.explanation().isBlank() && control.canStart()) {
+                String generated = explanation(plan);
+                String extra = PerformanceAssessment.supplement(plan, generated);
+                if (generated != null && !generated.isBlank() && !generated.strip().equals(extra)) {
+                    metrics.assessment(AssessmentOutcome.REJECTED);
+                }
+                if (!extra.isBlank()) content += "\n\n" + extra;
+            }
+            if (stream != null && content.length() > plan.answer().length()) {
+                stream.checkConnected();
+                stream.delta(content.substring(plan.answer().length()));
+            }
+            return finish(success(requestId, content, null));
+        }
+
+        private String standings(String question) {
+            if (marathons == null) return "公开榜单查询暂不可用。";
+            return Mono.fromCallable(() -> metrics.stage(Stage.RACE,
+                    () -> marathons.standingsForFinish(localInput.message(), localInput.history(), question,
+                            ownerAuthorized, webAllowed(localInput) && control.canStart())))
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .timeout(timeLeft(control.deadline() - Duration.ofSeconds(1).toNanos()))
+                    .map(answer -> answer.orElse("要查公开榜单，请补充赛事名称和届次。"))
+                    .onErrorResume(failure -> {
+                        metrics.degraded(Stage.RACE);
+                        return Mono.just("暂未核实公开榜单。");
+                    }).block();
+        }
+
+        private String explanation(PerformanceAssessment.Plan plan) {
+            if (mode != Mode.FULL || semantic == null || semantic.intent() != Intent.PERFORMANCE_ASSESSMENT) return "";
+            // Only a generic training topic reaches retrieval. The model receives no original notice or history.
+            return Mono.fromCallable(() -> {
+                var books = plan.training() && evidence != null && control.canStart()
+                        ? collectEvidence("长跑比赛后恢复和耐力训练原则", AdviceContext.NONE) : Bundle.empty();
+                if (books == null || !control.canStart()) return "";
+                var text = metrics.stage(Stage.MODEL, () -> agent.privateChat(plan.explanation(),
+                        plan.answer() + "\n" + books.promptContext(), List.of(), Intent.PERFORMANCE_ASSESSMENT));
+                return text != null && books.allowsAnswer(text) ? text : "";
+            }).subscribeOn(Schedulers.boundedElastic()).timeout(timeLeft(control.deadline() - Duration.ofSeconds(1).toNanos()))
+                    .onErrorResume(failure -> {
+                        metrics.degraded(Stage.MODEL);
+                        return Mono.just("");
+                    }).block();
+        }
+
         private void classifyOnce() {
             if (!useIntentModel || classificationAttempted) return;
             classificationAttempted = true;
@@ -257,6 +345,13 @@ final class SiteChatEngine {
             prefetch = prefetching ? new EvidencePrefetch(SiteChatRoute.bookQuery(request.message(), request.history())) : null;
             // Only the existing runner-lookup paths may use an athlete candidate, ahead of race-wide answers.
             if (athleteLookup) classifyOnce();
+            if (semantic != null && semantic.intent() == Intent.PERFORMANCE_ASSESSMENT) {
+                var assessment = PerformanceAssessment.resolve(request.message(), request.history(), semantic);
+                if (assessment.isPresent()) {
+                    if (prefetch != null) prefetch.abort();
+                    return assess(assessment.get());
+                }
+            }
             Decision early = athleteLookup ? semantic : null;
             var country = RaceCountry.location(request.message(), request.history(), request.countryHint());
             if (!ruleOwner && marathons != null && !rules.urgentInjury() && !request.history().isEmpty()) {

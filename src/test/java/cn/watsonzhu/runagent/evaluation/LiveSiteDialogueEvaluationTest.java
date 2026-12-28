@@ -27,6 +27,17 @@ class LiveSiteDialogueEvaluationTest {
                 "AI_GATEWAY_BASE_URL", "https://example.invalid"))).isFalse();
     }
 
+    @Test void separateFinishHoldoutIsFrozenAndBalanced() throws Exception {
+        try (var fixture = new EvaluationFixtures()) {
+            assertThat(fixture.identities()).doesNotContainKey(EvaluationFixtures.FINISH_HOLDOUT);
+            var cases = fixture.finishHoldout();
+            assertThat(cases).hasSize(40).extracting(EvaluationFixtures.FinishCase::id).doesNotHaveDuplicates();
+            assertThat(finishes(cases)).hasSize(20);
+            assertThat(finishes(cases).stream().filter(Group::owner)).hasSize(10);
+            assertThat(fixture.identities()).doesNotContainKey(HOLDOUT);
+        }
+    }
+
     @Test void frozenHoldoutNeverEntersDevelopment() throws Exception {
         try (var fixture = new EvaluationFixtures()) {
             var development = development(fixture.dialogues());

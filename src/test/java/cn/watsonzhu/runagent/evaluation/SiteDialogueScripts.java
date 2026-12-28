@@ -29,6 +29,18 @@ class SiteDialogueScripts extends SiteChatEvaluation.ScriptedSiteChatModel {
     }
 
     private static tools.jackson.databind.JsonNode candidate(String id, SiteChatRoute.Mode mode) {
+        if (id.startsWith("dev-14-")) {
+            var node = JSON.createObjectNode().put("intent", "PERFORMANCE_ASSESSMENT")
+                    .put("trainingAdvice", false).put("forecast", false);
+            var result = node.putObject("performance");
+            result.put("relation", switch (id) {
+                case "dev-14-1" -> "NEW";
+                case "dev-14-2" -> "CORRECT";
+                case "dev-14-3" -> "CONTINUE";
+                default -> throw new IllegalArgumentException("Unknown assessment script");
+            });
+            return node;
+        }
         var advice = switch (id) {
             case "dev-01-1" -> new AdviceCandidate(NEW, OTHER, ref("队友"), ref("海湾半马"), null, ref("明早"),
                     ref("明早"), List.of(FUELING, RACE_PREP), AMBIGUOUS, ref("补剂"), null, null, null, null);

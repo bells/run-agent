@@ -203,7 +203,7 @@ public final class MarathonService {
         if (confirmedYear == null) {
             if (newestUnverified.isPresent()) {
                 var event = newestUnverified.get();
-                return status(Status.PENDING, event.year(), series.name(), event.raceDate());
+                return missingResult(Status.PENDING, event.year(), series.name(), event);
             }
             // Nothing has been held yet: the nearest edition that has not started deserves "not started",
             // not a bare no-match that reads like missing data.
@@ -217,7 +217,7 @@ public final class MarathonService {
         var result = readEdition(series, edition(events, confirmedYear), confirmedYear, distance, selection,
                 allowFill && newestUnverified.isEmpty(), refresh);
         return new PodiumResult(result.status(), result.podium(), result.selectedYear(), result.candidates(),
-                result.eventName(), newestUnverified.map(Event::year).orElse(null), result.raceDate());
+                result.eventName(), newestUnverified.map(Event::year).orElse(null), result.raceDate(), result.raceDayToday());
     }
 
     private Optional<Event> newerUnverified(List<Event> events, Distance distance, LocalDate confirmedDate) {
@@ -236,18 +236,23 @@ public final class MarathonService {
         }
         if (event == null && year > today().getYear()) return status(Status.NOT_STARTED, year, series.name());
         var key = new MarathonPodiumStore.Key(series.seriesId() + "_" + year, distance);
-        var cached = readCache(key, event, allowFill).orElse(null);
+        Podium cached;
+        try {
+            cached = readCache(key, event, allowFill).orElse(null);
+        } catch (MarathonPodiumStore.Unavailable unavailable) {
+            return missingResult(Status.UNAVAILABLE, year, series.name(), event);
+        }
         if (!selection.groups(cached).isEmpty() && (!allowFill || !refresh)) {
             log.debug("marathon_podium_lookup status=CACHE_HIT");
             return project(cached, selection, series.name());
         }
-        if (!allowFill) return status(cached == null && event != null && event.status() == EventStatus.COMPLETED
-                ? Status.PENDING : Status.NOT_CACHED, year, series.name(), passedRaceDay(event, distance));
+        if (!allowFill) return missingResult(cached == null && event != null && event.status() == EventStatus.COMPLETED
+                ? Status.PENDING : Status.NOT_CACHED, year, series.name(), event);
 
         var loaded = fill(series, event, year, key, selection, refresh ? FillMode.REFRESH : FillMode.ON_MISS, () -> {})
                 .orElse(cached);
         return !selection.groups(loaded).isEmpty() ? project(loaded, selection, series.name())
-                : status(Status.UNAVAILABLE, year, series.name(), passedRaceDay(event, distance));
+                : missingResult(Status.UNAVAILABLE, year, series.name(), event);
     }
 
     private Optional<Podium> fill(Series series, Event event, int year, MarathonPodiumStore.Key key, PodiumSelection selection,
@@ -402,9 +407,12 @@ public final class MarathonService {
         return compared < 0 || compared == 0 && (start == null || !local.toLocalTime().isBefore(start));
     }
 
-    /** The race day of an edition that has started, so an answer without results can say when it was due. */
-    private LocalDate passedRaceDay(Event event, Distance distance) {
-        return event != null && canQuery(event, distance) ? event.raceDate() : null;
+    // Being eligible for a lookup doesn't imply the local race day has ended.
+    private PodiumResult missingResult(Status status, int year, String name, Event event) {
+        if (event == null) return status(status, year, name);
+        var localDay = LocalDate.now(clock.withZone(ZoneId.of(event.timezone())));
+        return new PodiumResult(status, null, year, List.of(), name, null, event.raceDate(),
+                event.raceDate().equals(localDay));
     }
 
     private LocalDate today() {
@@ -470,12 +478,15 @@ public final class MarathonService {
 
     private record BackfillTarget(Event event, MarathonPodiumStore.Key key) {}
 
-    /**
-     * {@code raceDate} is the race day of the edition asked about. It is set only once that day has passed, for a
-     * result that is missing; a postponed or cancelled edition has not been held and leaves it empty.
-     */
+    /** Local race day, omitted for postponed or cancelled editions. */
     public record PodiumResult(Status status, Podium podium, Integer selectedYear, List<String> candidates,
-                               String eventName, Integer unverifiedLaterYear, LocalDate raceDate) {
+                               String eventName, Integer unverifiedLaterYear, LocalDate raceDate,
+                               @com.fasterxml.jackson.annotation.JsonIgnore boolean raceDayToday) {
+        public PodiumResult(Status status, Podium podium, Integer selectedYear, List<String> candidates,
+                            String eventName, Integer unverifiedLaterYear, LocalDate raceDate) {
+            this(status, podium, selectedYear, candidates, eventName, unverifiedLaterYear, raceDate, false);
+        }
+
         public PodiumResult(Status status, Podium podium, Integer selectedYear, List<String> candidates, String eventName) {
             this(status, podium, selectedYear, candidates, eventName, null, null);
         }

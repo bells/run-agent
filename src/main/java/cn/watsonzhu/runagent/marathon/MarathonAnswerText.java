@@ -161,7 +161,7 @@ final class MarathonAnswerText {
             // A result missing after the race day reads differently from one for a race not held yet, and a race
             // still ahead is best answered with its date, because the question may assume it already happened.
             String day = result.raceDate() == null ? "" : "比赛日（" + monthDay(result.raceDate()) + "）";
-            String passed = day.isEmpty() ? "" : day + "已过，";
+            String passed = day.isEmpty() ? "" : result.raceDayToday() ? "今天是" + day + "，" : day + "已过，";
             answer.append(switch (result.status()) {
                 case AMBIGUOUS -> "请确认要查的赛事。候选赛事有：" + String.join("、", result.candidates()) + "。";
                 case INVALID -> "成绩查询条件有误。请核对赛事、届次及项目。";

@@ -20,7 +20,7 @@ class EvaluationRunnerTest {
         // Every site chat case yields one rule result and one scripted result, whatever the set's size.
         try (var fixture = new EvaluationFixtures()) {
             assertThat(report.caseCounts()).containsEntry("SITE_CHAT", 2 * SiteChatEvaluation.cases(fixture).size())
-                    .containsEntry("SITE_DIALOGUE", 104);
+                    .containsEntry("SITE_DIALOGUE", 4 * fixture.dialogues().stream().mapToInt(d -> d.turns().size()).sum());
             assertThat(report.cases().stream().filter(item -> item.category() == EvaluationModels.Category.SITE_DIALOGUE))
                     .extracting(EvaluationModels.CaseResult::caseId).doesNotHaveDuplicates();
         }

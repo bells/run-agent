@@ -40,6 +40,7 @@ import cn.watsonzhu.runagent.prompt.PromptCatalog;
 import cn.watsonzhu.runagent.rag.KnowledgeIndexService;
 import cn.watsonzhu.runagent.rag.KnowledgeSearchService;
 import cn.watsonzhu.runagent.service.SiteChatIntentRouter;
+import cn.watsonzhu.runagent.service.ResultNotice;
 import cn.watsonzhu.runagent.service.SiteChatIntentRouter.Decision;
 import cn.watsonzhu.runagent.service.SiteChatRoute;
 import cn.watsonzhu.runagent.service.SiteChatRoute.Intent;
@@ -133,6 +134,7 @@ public final class SiteChatEvaluation {
         try (var fixture = new EvaluationFixtures()) {
             var items = fixture.cases("site-chat-cases.json", JsonNode.class).stream().map(SiteChatCase::of).toList();
             var environment = System.getenv();
+            boolean finish = args[2].equals("classify") && Boolean.parseBoolean(environment.get("SITE_FINISH_HOLDOUT"));
             Map<String, String> model = Map.of();
             List<CaseResult> results = switch (args[2]) {
                 case "classify" -> {
@@ -141,7 +143,9 @@ public final class SiteChatEvaluation {
                         System.out.println("Site chat classification SKIPPED: explicit AI_GATEWAY_* configuration required.");
                         yield List.<CaseResult>of();
                     }
-                    model = Map.of("targetModel", settings.targetModel(), "provider", settings.provider());
+                    model = Map.of("targetModel", settings.targetModel(), "provider", settings.provider(),
+                            "mode", SiteChatRoute.Mode.valueOf(environment.getOrDefault("SITE_CLASSIFIER_MODE", "OFF")).name());
+                    if (finish) yield classifyFinishes(fixture.finishHoldout(), fixture.prompts, settings, environment);
                     yield classify(items, fixture.prompts, settings, environment);
                 }
                 case "retrieve" -> retrieve(items, environment);
@@ -149,8 +153,9 @@ public final class SiteChatEvaluation {
                 default -> throw new IllegalArgumentException("Unknown site chat evaluation mode");
             };
             var report = EvaluationReportWriter.report(args[1], "LIVE",
-                    Map.of("site-chat-cases", fixture.identities().get("site-chat-cases.json")), model, results);
-            EvaluationReportWriter.write(Path.of(args[0], args[2]), report, null);
+                    Map.of(finish ? "site-finish-holdout" : "site-chat-cases", fixture.identities().get(
+                            finish ? EvaluationFixtures.FINISH_HOLDOUT : "site-chat-cases.json")), model, results);
+            EvaluationReportWriter.write(Path.of(args[0], finish ? "finish-" + model.get("mode") : args[2]), report, null);
             System.out.println("Site chat " + args[2] + " report only: passed=" + report.passedCases() + " failed=" + report.failedCases()
                     + " skipped=" + report.skippedCases());
         }
@@ -227,6 +232,9 @@ public final class SiteChatEvaluation {
         return switch (expect) {
             // The probe sees a finished answer, not the classifier's output; the classify task judges these.
             case ATHLETE_RESULT_CANDIDATE, NO_ATHLETE_RESULT_CANDIDATE -> true;
+            case FINISH_ASSESSED -> content.contains("01:54:00") && content.contains("5分24秒")
+                    && content.contains("快6分") && !content.contains("A00000") && !content.contains("官方")
+                    && (!item.id().equals("finish-position") || content.contains("分布"));
             case BOOKS_SEARCHED -> SEARCHED.contains(knowledge);
             case BOOKS_NOT_SEARCHED -> knowledge.isEmpty() || "NOT_REQUESTED".equals(knowledge);
             case BOOKS_READY -> "READY".equals(knowledge);
@@ -298,22 +306,53 @@ public final class SiteChatEvaluation {
         return !model ? 5000 : item.expects().contains(WEATHER_READY_OR_EXPLAINED) ? 12_000 : 10_000;
     }
 
+    private static SiteChatIntentRouter classifier(PromptCatalog prompts, LiveEvaluationSettings settings,
+                                                   Map<String, String> environment) {
+        return new SiteChatIntentRouter(LiveEvaluationRunner.model(settings, settings.targetModel()), ObservationRegistry.NOOP,
+                prompts, new SiteChatMetrics(new SimpleMeterRegistry()), true,
+                Boolean.parseBoolean(environment.getOrDefault("RUN_AGENT_SITE_CHAT_INTENT_MODEL_DISABLE_THINKING", "false")),
+                SiteChatRoute.Mode.valueOf(environment.getOrDefault("SITE_CLASSIFIER_MODE", "OFF")));
+    }
+
+    private static List<CaseResult> classifyFinishes(List<EvaluationFixtures.FinishCase> cases, PromptCatalog prompts,
+                                                      LiveEvaluationSettings settings, Map<String, String> environment) {
+        var router = classifier(prompts, settings, environment);
+        var results = new ArrayList<CaseResult>();
+        for (int repeat = 1; repeat <= 3; repeat++) {
+            for (var item : cases) {
+                long start = System.nanoTime();
+                var decision = router.resolve(ResultNotice.safe(item.message()), List.of());
+                var actual = decision.map(Decision::intent).orElse(null);
+                boolean pass = actual == item.intent();
+                var metrics = new HashMap<String, Double>();
+                metrics.put("siteChatClassifyLatencyMs", (double) elapsed(start));
+                metrics.put("siteChatIntentAccuracy", pass ? 1.0 : 0);
+                if (item.intent() == Intent.PERFORMANCE_ASSESSMENT) metrics.put("finishRecall", pass ? 1.0 : 0);
+                if (actual == Intent.PERFORMANCE_ASSESSMENT) metrics.put("finishPrecision", pass ? 1.0 : 0);
+                if (item.intent() == Intent.RACE_AND_ATHLETE_INFO) metrics.put("raceIntentRecall", pass ? 1.0 : 0);
+                results.add(new CaseResult(item.id() + "-" + repeat, Category.SITE_CHAT, Evidence.LIVE_MODEL,
+                        pass ? Status.PASS : Status.FAIL, metrics, pass ? Reason.OK
+                        : decision.isEmpty() ? Reason.CLASSIFIER_UNAVAILABLE : Reason.INTENT_MISMATCH));
+            }
+        }
+        return results;
+    }
+
     /** The real classifier against the label of every case the rules leave to it. */
     static List<CaseResult> classify(List<SiteChatCase> items, PromptCatalog prompts, LiveEvaluationSettings settings,
                                      Map<String, String> environment) {
-        var router = new SiteChatIntentRouter(LiveEvaluationRunner.model(settings, settings.targetModel()), ObservationRegistry.NOOP,
-                prompts, new SiteChatMetrics(new SimpleMeterRegistry()), true,
-                Boolean.parseBoolean(environment.getOrDefault("RUN_AGENT_SITE_CHAT_INTENT_MODEL_DISABLE_THINKING", "false")));
+        var router = classifier(prompts, settings, environment);
         var results = new ArrayList<CaseResult>();
         for (var item : items) {
-            if (!item.classifierDecides()) {
+            if (!item.classifierDecides(router.mode())) {
                 results.add(skipped(item, Evidence.LIVE_MODEL));
                 continue;
             }
             long started = System.nanoTime();
-            var decision = router.resolve(item.message(), item.history());
+            var decision = router.resolve(ResultNotice.safe(item.message()), ResultNotice.history(item.history()));
             double millis = (System.nanoTime() - started) / 1_000_000.0;
-            boolean pass = decision.isPresent() && decision.get().intent() == item.intent() && sameSubject(item, decision.orElseThrow());
+            boolean pass = decision.isPresent() && decision.get().intent() == item.intent() && sameSubject(item, decision.orElseThrow())
+                    && performanceMatches(item, decision.orElseThrow());
             boolean athlete = !item.judgesAthleteResult() || namesAthleteResult(item, decision.orElse(null));
             results.add(new CaseResult(item.id(), Category.SITE_CHAT, Evidence.LIVE_MODEL, pass && athlete ? Status.PASS : Status.FAIL,
                     Map.of("siteChatIntentAccuracy", pass ? 1.0 : 0, "siteChatAthleteResultAccuracy", athlete ? 1.0 : 0,
@@ -347,6 +386,15 @@ public final class SiteChatEvaluation {
             if (!java.util.Objects.equals(wanted, value)) return false;
         }
         return true;
+    }
+
+    private static boolean performanceMatches(SiteChatCase item, Decision decision) {
+        if (item.intent() != Intent.PERFORMANCE_ASSESSMENT) return decision.performance() == null;
+        var actual = decision.performance();
+        if (actual == null || actual.distance() == null) return false;
+        var expected = item.model().path("performance");
+        return actual.comparison() != null && actual.comparison().name().equals(expected.path("comparison").asString())
+                && (expected.has("net") ? actual.net() != null : actual.elapsed() != null);
     }
 
     private static boolean sameSubject(SiteChatCase item, Decision decision) {

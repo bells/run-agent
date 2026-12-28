@@ -20,7 +20,7 @@ import static cn.watsonzhu.runagent.evaluation.SiteDialogueReport.*;
 
 public final class LiveSiteDialogueEvaluation {
     static final String HOLDOUT = "site-chat-dialogues-holdout.json";
-    enum Scenario { LANGUAGE, NUTRITION, WINDOW, SWITCH, FAILURE, SAFETY, DEVELOPMENT, STATISTICS }
+    enum Scenario { FINISH, LANGUAGE, NUTRITION, WINDOW, SWITCH, FAILURE, SAFETY, DEVELOPMENT, STATISTICS }
     record Group(String id, Scenario scenario, boolean owner, boolean mirror, Set<Integer> corrections, List<Turn> turns) {}
     record Trial(Group group, boolean owner, boolean mirror, int repeat) {}
     record Sample(Turn input, Replay replay, DialogueModelMeter.Usage usage) {}
@@ -42,13 +42,15 @@ public final class LiveSiteDialogueEvaluation {
             if (blind && java.awt.GraphicsEnvironment.isHeadless()) {
                 throw new IllegalStateException("Desktop required for blind review");
             }
-            var directory = Files.createDirectories(Path.of(args[0], candidate.name()));
+            boolean finish = Boolean.parseBoolean(environment.get("SITE_FINISH_HOLDOUT"));
+            if (finish && candidate != Mode.FULL) throw new IllegalArgumentException();
+            var directory = Files.createDirectories(Path.of(args[0], finish ? "FINISH" : candidate.name()));
             var version = EvaluationModels.safeId(args[1]);
             var settings = LiveEvaluationSettings.from(environment);
             boolean disableThinking = Boolean.parseBoolean(environment.get("RUN_AGENT_SITE_CHAT_INTENT_MODEL_DISABLE_THINKING"));
             try (var fixture = new EvaluationFixtures()) {
-                var groups = candidate == Mode.FULL ? fixture.holdout() : development(fixture.dialogues());
-                var identity = fixture.identities().get(candidate == Mode.FULL ? HOLDOUT : DATASET);
+                var groups = finish ? finishes(fixture.finishHoldout()) : candidate == Mode.FULL ? fixture.holdout() : development(fixture.dialogues());
+                var identity = fixture.identities().get(finish ? EvaluationFixtures.FINISH_HOLDOUT : candidate == Mode.FULL ? HOLDOUT : DATASET);
                 var model = LiveEvaluationRunner.model(settings, settings.targetModel());
                 var rows = compare(trials(groups, candidate), candidate, model, disableThinking,
                         blind ? new DialogueBlindReview() : null);
@@ -70,6 +72,19 @@ public final class LiveSiteDialogueEvaluation {
     static boolean ready(Map<String, String> environment) {
         return Boolean.parseBoolean(environment.get("LIVE_EVALUATION_ENABLED"))
                 && LiveEvaluationSettings.from(environment).ready();
+    }
+
+    // Negative controls are scored by the classifier task. Only actual assessments enter this blind review.
+    static List<Group> finishes(List<EvaluationFixtures.FinishCase> cases) {
+        var groups = new ArrayList<Group>();
+        for (var item : cases) {
+            if (item.intent() != cn.watsonzhu.runagent.service.SiteChatRoute.Intent.PERFORMANCE_ASSESSMENT) continue;
+            var expected = new ExpectedTurn(item.intent(), Person.UNKNOWN, List.of(), Forecast.NONE, Map.of(),
+                    Set.of(Tool.BOOKS, Tool.PUBLIC_RESEARCH, Tool.RUNNING), Set.of(), Terminal.DONE);
+            groups.add(new Group(item.id(), Scenario.FINISH, groups.size() % 2 == 0, false, Set.of(),
+                    List.of(new Turn(item.message(), null, false, expected))));
+        }
+        return List.copyOf(groups);
     }
 
     static List<Group> development(List<Dialogue> dialogues) {

@@ -12,7 +12,7 @@ public record SiteChatRoute(Intent intent, boolean forecast, boolean books, bool
     public enum Mode { OFF, WEATHER, FULL }
     public enum Intent {
         OWNER_ACTIVITY, PERSONAL_TRAINING_DECISION, RACE_AND_ATHLETE_INFO, GEAR_AND_METRICS, INJURY_AND_SCIENCE,
-        OUT_OF_SCOPE, UNDETERMINED
+        PERFORMANCE_ASSESSMENT, OUT_OF_SCOPE, UNDETERMINED
     }
 
     private static final Pattern OTHER_SPORT = Pattern.compile("篮球|足球|排球|乒乓球|羽毛球|(?i:NBA|CBA|世界杯)");

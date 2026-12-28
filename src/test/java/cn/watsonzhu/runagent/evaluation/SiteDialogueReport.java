@@ -81,7 +81,7 @@ final class SiteDialogueReport {
                     issue == Reason.PERSON || issue == Reason.TOPICS || issue == Reason.EVIDENCE);
             boolean emergency = expected.terminal() == Terminal.URGENT;
             if (replay.classifications() > 1 || mode != Mode.OFF
-                    && (replay.classifications() != (emergency ? 0 : 1) || replay.plans() != (emergency ? 0 : 1))) {
+                    && (replay.classifications() != (emergency ? 0 : 1) || replay.plans() != (emergency || group.scenario() == Scenario.FINISH ? 0 : 1))) {
                 issues.add(Reason.CALL_COUNT);
             }
             // Answer citations are checked by the reviewer. OFF exposes no plan, so never infer its hidden fields.

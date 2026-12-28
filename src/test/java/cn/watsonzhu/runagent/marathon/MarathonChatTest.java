@@ -190,6 +190,16 @@ class MarathonChatTest {
     }
 
     @Test
+    void raceDayAtNoonHasNotPassed() {
+        var clock = Clock.fixed(Instant.parse("2026-12-27T04:49:00Z"), ZoneOffset.UTC);
+        var site = new MarathonChat(new MarathonService(new MarathonCalendar(json, null, clock),
+                new MarathonPodiumStore(json, null), null, clock), clock);
+        assertThat(site.query("2026重庆半马成绩？", AdviceContext.NONE, false).orElseThrow().content())
+                .contains("今天", "12 月 27 日").doesNotContain("已过");
+        assertThat(site.query("2026重庆半马净成绩01:54:00，咋样？", AdviceContext.NONE, false)).isEmpty();
+    }
+
+    @Test
     void aVisitorResultQuestionWithoutALookupStillNamesThePassedRaceDay() {
         var clock = Clock.fixed(Instant.parse("2026-12-07T02:00:00Z"), ZoneOffset.UTC);
         var json = JsonMapper.builder().findAndAddModules().build();

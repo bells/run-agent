@@ -255,7 +255,7 @@ class SiteDialogueEvaluationTest {
             assertThat(cases).hasSizeGreaterThanOrEqualTo(12);
             assertThat(cases).allSatisfy(dialogue -> assertThat(dialogue.turns()).hasSizeBetween(2, 3));
             var identity = fixture.identities().get(DATASET);
-            assertThat(identity.datasetVersion()).isEqualTo("site-dialogue-v1");
+            assertThat(identity.datasetVersion()).isEqualTo("site-dialogue-v2");
             assertThat(identity.sha256()).matches("[a-f0-9]{64}");
             var results = off(cases);
             assertThat(results).hasSize(cases.stream().mapToInt(item -> item.turns().size()).sum());

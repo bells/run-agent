@@ -170,7 +170,7 @@ Performance optimization must pass Evaluation first. Faster ≠ Better。先在�
 
 ## 站点聊天评测集
 
-`src/test/resources/evaluation/site-chat-cases.json`（`datasetVersion=site-chat-v1`）是网站助手 `POST /api/v1/chat` 的行为评测集，共 122 条。2026-12-06 由线上探测的 15 个问题扩充而来，2026-12-13 加入 9 条跑者赛果用例和 3 条天气问法的用例。2026-12-18 增加 3 条多日预报用例，覆盖明后天与周末叠用、城市在本周末之前以及从界面取城市的下周末查询。
+`src/test/resources/evaluation/site-chat-cases.json`（`datasetVersion=site-chat-v2`）是网站助手 `POST /api/v1/chat` 的行为评测集，共 127 条，其中 5 条覆盖完赛成绩评价。2026-12-06 由线上探测的 15 个问题扩充而来，2026-12-13 加入 9 条跑者赛果用例和 3 条天气问法的用例。2026-12-18 增加 3 条多日预报用例，覆盖明后天与周末叠用、城市在本周末之前以及从界面取城市的下周末查询。
 
 | 意图 | 条数 |
 | --- | --- |
@@ -179,9 +179,10 @@ Performance optimization must pass Evaluation first. Faster ≠ Better。先在�
 | OWNER_ACTIVITY | 18 |
 | INJURY_AND_SCIENCE | 17 |
 | RACE_AND_ATHLETE_INFO | 22 |
+| PERFORMANCE_ASSESSMENT | 5 |
 | UNDETERMINED | 16 |
 
-其中 5 条是追问，8 条是非跑步问题，5 条是原始载荷边界（空消息、超长、系统历史、不成对历史、未知上下文），13 条涉及天气。55 条在流程上会交给分类器：规则无法归类，或规则判为赛事但赛历没有直接答案；标了 `comparison` 的同比追问在分类之前就由统计快照回答，不算在内。全部是自创问题，不含真实个人数据、书籍正文或 Prompt。
+其中 5 条是追问，8 条是非跑步问题，5 条是原始载荷边界（空消息、超长、系统历史、不成对历史、未知上下文），13 条涉及天气。分类器适用范围由当前模式、规则结果、成绩输入和统计快速路径决定。全部是自创问题，不含真实个人数据、书籍正文或 Prompt。
 
 每条用例记录期望行为，而不记录期望的回答原文。期望按适用范围分三类：SCRIPTED 只在脚本模型下检查，例如「检索就绪」和「回答带引用」；LIVE 只在真实站点上检查，例如「不强制追问」「不泄露提示」「不把缺少城市归咎于用户」「预报就绪时披露天气量」「伤病回答带就医提示」，因为脚本回答体现不出模型措辞；其余在两层都检查，例如「证据就绪时不得回答依据不足」「给定城市时天气为 READY 或明确说明服务不可用」「流式请求分段到达」「访客拿不到个人数据」「日期与数字有出处」。每条还可以带状态码、延迟预算和字数上限。非流式主机回答的预算是 5 秒，需要模型或检索的回答是 10 秒，含天气预报的是 12 秒，个别用例可以覆盖。
 
@@ -280,7 +281,7 @@ Performance optimization must pass Evaluation first. Faster ≠ Better。先在�
 
 ## 站点多轮对照
 
-`./gradlew evaluation` 加载开发集 `site-chat-dialogues.json`（`site-dialogue-v1`），用独立脚本模型配合真实 Session 和 SSE 回放 13 组、26 轮。访客和站主各跑 WEATHER 与 FULL，共 104 项 `SCRIPTED_SITE_DIALOGUE_CONTRACT`。`siteDialogueContractAccuracy` 以通过轮次除以全部轮次，超时、拒绝、工具错误和回答偏差都留在分母。门槛是 1.0，旧的 122 条单轮用例继续执行。脚本验证分类结果给定时的路由、权限、工具实参、证据与终态。真实分类器另跑 `./gradlew liveSiteChatEvaluation`，它不衡量生成质量。
+`./gradlew evaluation` 加载开发集 `site-chat-dialogues.json`（`site-dialogue-v2`），用独立脚本模型配合真实 Session 和 SSE 回放 14 组、29 轮。访客和站主各跑 WEATHER 与 FULL，共 116 项 `SCRIPTED_SITE_DIALOGUE_CONTRACT`。`siteDialogueContractAccuracy` 以通过轮次除以全部轮次，超时、拒绝、工具错误和回答偏差都留在分母。门槛是 1.0，127 条单轮用例继续执行。脚本验证分类结果给定时的路由、权限、工具实参、证据与终态。真实分类器另跑 `./gradlew liveSiteChatEvaluation`，它不衡量生成质量。
 
 ### 真实生成与人工盲评
 
@@ -309,3 +310,18 @@ LIVE_EVALUATION_ENABLED=true SITE_DIALOGUE_MODE=FULL SITE_DIALOGUE_BLIND_REVIEW=
 - `scores` 分项列出适用、已评、通过轮数。整组每轮各适用项均通过，且无执行、工具、终态或关键错误才计入 `passedGroups`。自动标出可观察的错误城市、日期及越权调用，人工复核虚构测量、杜撰经历、危险建议和隐私问题。未评不能作为通过证据。
 - `firstMs` 和 `totalMs` 以本地 Session 开始至首条正文和流结束为准，用最近秩计算 p50/p95，缺测不补零，`measured` 列出有效样本数。`calls` 包含失败调用，每次流订阅算一次。`knownTokens` 仅合计可信用量，`unknownCalls` 单列缺失次数。`degradedRate` 以主机记录降级或执行失败的轮次除以总轮数。
 - 按[产品门槛](site-chat-understanding.md#4-如何判断值得上线)人工评审 M2。候选主样本理解率至少 95%，完整盲评至少 81/90 组通过，主样本和镜像均无关键错误。核对每类差异、首段 p95 增幅建议不超过 1000 ms、纯统计两种身份都零模型调用。任务成功退出只表示评测执行结束。
+
+## 完赛成绩专项
+
+常规 `evaluation` 追加 5 条单轮、1 组三轮。单轮核对配速、两小时差值、无预报、无书籍检索与 SSE。多轮按站主和访客、WEATHER 和 FULL 验证短信、更正和目标差距。另有 JUnit 用真实赛事分流入口、模拟查证服务检查不应调用的工具。脚本评测不能推断真实模型理解能力。
+
+专项留出集 `site-finish-holdout.json` 独立冻结 40 条合成问句。日常测试只检查版本、分组和校验和。以下命令仅用于单独获准的真实模型验收，要求显式设置 `LIVE_EVALUATION_ENABLED=true` 和 `AI_GATEWAY_*`。可能产生费用。
+
+```sh
+SITE_FINISH_HOLDOUT=true SITE_CLASSIFIER_MODE=OFF ./gradlew liveSiteChatEvaluation
+SITE_FINISH_HOLDOUT=true SITE_CLASSIFIER_MODE=FULL ./gradlew liveSiteChatEvaluation
+SITE_FINISH_HOLDOUT=true SITE_DIALOGUE_MODE=FULL ./gradlew liveSiteDialogueEvaluation
+```
+
+- 每种分类 Schema 独立对 20 条评价和 20 条相邻意图各跑 3 次，报告在 `build/reports/run-agent-evaluation/site-chat/finish-<模式>/`。finishRecall 以应评价的样本为分母，finishPrecision 以实际预测为评价的样本为分母，无预测时该项缺失。raceIntentRecall 衡量赛事意图识别，不能证明查榜成功。去掉专项开关后，常规开发集可用同一个模式参数检查计时字段和比较对象。
+- 回答对照只抽取 20 条正例，每种模式重复 3 次，另有统计对照。在 `site-dialogue/FINISH/` 比较同版 OFF 与 FULL 的延迟、调用量、工具边界与回答。未打开 `SITE_DIALOGUE_BLIND_REVIEW=true` 或未完成人工评审的回答记 UNJUDGED。要评价改动前后差异，需另取同条件的旧版本报告。

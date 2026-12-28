@@ -1,5 +1,5 @@
 {
-  "datasetVersion": "site-dialogue-v1",
+  "datasetVersion": "site-dialogue-v2",
   "cases": [
     {"id": "dev-01", "turns": [
       {"message": "队友明早参加海湾半马，赛前和途中怎么吃补剂？", "uiCity": null, "forecastFailure": false,
@@ -130,6 +130,11 @@
         "expected": {"intent": "PERSONAL_TRAINING_DECISION", "person": "UNKNOWN", "topics": ["WEATHER"],
           "weather": {"status": "READY", "city": "深圳", "date": "2026-12-20", "hours": [14, 15, 16, 17]},
           "calls": {"SEARCH": 1, "FORECAST": 1}, "forbidden": ["RUNNING", "PUBLIC_RESEARCH"], "evidence": ["WEATHER"], "terminal": "DONE"}}
+    ]},
+    {"id": "dev-14", "turns": [
+      {"message": "【示例】祝贺你完成海湾半程马拉松，参赛号：A88888，枪声成绩：01:54:23，净成绩：01:54:00。", "uiCity": null, "forecastFailure": false, "expected": {"intent": "PERFORMANCE_ASSESSMENT", "person": "UNKNOWN", "topics": [], "weather": {"status": "NOT_REQUESTED", "city": null, "date": null, "hours": []}, "calls": {}, "forbidden": ["RUNNING", "BOOKS", "PUBLIC_RESEARCH"], "evidence": [], "terminal": "DONE"}},
+      {"message": "更正一下，净计时是1小时53分", "uiCity": null, "forecastFailure": false, "expected": {"intent": "PERFORMANCE_ASSESSMENT", "person": "UNKNOWN", "topics": [], "weather": {"status": "NOT_REQUESTED", "city": null, "date": null, "hours": []}, "calls": {}, "forbidden": ["RUNNING", "BOOKS", "PUBLIC_RESEARCH"], "evidence": [], "terminal": "DONE"}},
+      {"message": "离1小时50分还差多少？", "uiCity": null, "forecastFailure": false, "expected": {"intent": "PERFORMANCE_ASSESSMENT", "person": "UNKNOWN", "topics": [], "weather": {"status": "NOT_REQUESTED", "city": null, "date": null, "hours": []}, "calls": {}, "forbidden": ["RUNNING", "BOOKS", "PUBLIC_RESEARCH"], "evidence": [], "terminal": "DONE"}}
     ]}
   ]
 }

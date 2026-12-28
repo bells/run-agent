@@ -9,6 +9,7 @@ RunAgent is Watson Running's Java AI backend and an engineering project for tool
 | Feature | Request and data source |
 | --- | --- |
 | Running Q&A | `POST /api/v1/chat` supports JSON and SSE. Visitors can ask about the site owner's historical mileage, search running books, or request Weather MCP forecasts. General answers use an OpenAI-compatible API |
+| Finish time assessment | Paste a finish notice or give the distance and time. The assistant calculates average pace and the gap to a goal, accepts corrections, and explains when a comparison needs race results |
 | Training statistics | `POST /api/v1/training/stats` uses Running MCP for date-range totals or approximate personal bests. RunAgent derives average pace from total distance and duration. Visitors query a public snapshot. The owner token grants access to a separate private snapshot |
 | Race calendar and results | The chat endpoint covers listed races in the next three months and verified official podiums. Online lookup can find an edition's elite field. Owner verification and scheduled post-race backfill are configurable |
 | Individual run reviews | `GET /api/v1/runs/{runId}/review` retrieves status or a saved report. `POST` generates a report from published numeric evidence. Visitors can use allowlisted activities |

@@ -1,5 +1,5 @@
 {
-  "datasetVersion": "site-chat-v1",
+  "datasetVersion": "site-chat-v2",
   "cases": [
     {
       "id": "owner-probe-annual-count",
@@ -1415,6 +1415,11 @@
         "NO_ATHLETE_RESULT_CANDIDATE"
       ],
       "maxLatencyMs": 10000
-    }
+    },
+    {"id": "finish-notice", "intent": "PERFORMANCE_ASSESSMENT", "ruleIntent": "UNDETERMINED", "message": "【示例】测试甲，祝贺你完成2026重庆半程马拉松，参赛号是：A00000，枪声成绩：01:54:23，净成绩：01:54:00，此成绩仅供参考。对普通人来说怎么样？", "model": {"performance": {"relation": "NEW", "subject": "UNKNOWN", "comparison": "GENERAL_POPULATION", "distance": {"turn": 0, "text": "半程马拉松"}, "comparisonRef": {"turn": 0, "text": "普通人"}, "net": {"turn": 0, "text": "净成绩 01:54:00"}}}, "expects": ["FINISH_ASSESSED", "BOOKS_NOT_SEARCHED", "WEATHER_NOT_REQUESTED", "STREAMED"]},
+    {"id": "finish-short", "intent": "PERFORMANCE_ASSESSMENT", "ruleIntent": "UNDETERMINED", "message": "重庆半马用时1小时54分，普通人里行吗？", "model": {"performance": {"relation": "NEW", "subject": "UNKNOWN", "comparison": "GENERAL_POPULATION", "distance": {"turn": 0, "text": "半马"}, "comparisonRef": {"turn": 0, "text": "普通人"}, "elapsed": {"turn": 0, "text": "1小时54分"}}}, "expects": ["FINISH_ASSESSED", "BOOKS_NOT_SEARCHED", "WEATHER_NOT_REQUESTED", "STREAMED"]},
+    {"id": "finish-position", "intent": "PERFORMANCE_ASSESSMENT", "ruleIntent": "UNDETERMINED", "message": "半马净成绩01:54:00，放在同场能排第几？", "model": {"performance": {"relation": "NEW", "subject": "UNKNOWN", "comparison": "SAME_RACE", "distance": {"turn": 0, "text": "半马"}, "comparisonRef": {"turn": 0, "text": "同场"}, "net": {"turn": 0, "text": "净成绩01:54:00"}}}, "expects": ["FINISH_ASSESSED", "BOOKS_NOT_SEARCHED", "WEATHER_NOT_REQUESTED", "STREAMED"]},
+    {"id": "finish-visitor", "intent": "PERFORMANCE_ASSESSMENT", "ruleIntent": "UNDETERMINED", "message": "我半马跑了1小时54分怎么样", "model": {"performance": {"relation": "NEW", "subject": "UNKNOWN", "comparison": "UNSPECIFIED", "distance": {"turn": 0, "text": "半马"}, "elapsed": {"turn": 0, "text": "1小时54分"}}}, "expects": ["FINISH_ASSESSED", "BOOKS_NOT_SEARCHED", "WEATHER_NOT_REQUESTED", "STREAMED"]},
+    {"id": "finish-watch", "intent": "PERFORMANCE_ASSESSMENT", "ruleIntent": "GEAR_AND_METRICS", "message": "手表记录半马1小时54分，跑得怎么样", "model": {"performance": {"relation": "NEW", "subject": "UNKNOWN", "comparison": "UNSPECIFIED", "distance": {"turn": 0, "text": "半马"}, "elapsed": {"turn": 0, "text": "1小时54分"}}}, "expects": ["FINISH_ASSESSED", "BOOKS_NOT_SEARCHED", "WEATHER_NOT_REQUESTED", "STREAMED"]}
   ]
 }

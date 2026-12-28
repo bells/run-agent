@@ -201,7 +201,8 @@ final class SiteDialogueEvaluation {
         }
         if (reply.status() != 200) return result(id, EvaluationModels.Reason.EXECUTION_FAILED);
         int expectedPlans = expected.terminal() == Terminal.URGENT ? 0 : 1;
-        if (replay.classifications() != expectedPlans || replay.plans() != expectedPlans) {
+        boolean finish = expected.intent() == Intent.PERFORMANCE_ASSESSMENT;
+        if (replay.classifications() != expectedPlans || replay.plans() != (finish ? 0 : expectedPlans)) {
             return result(id, EvaluationModels.Reason.ROUTE_MISMATCH);
         }
         var failed = score(expected, replay.observed(), mode);
@@ -224,7 +225,8 @@ final class SiteDialogueEvaluation {
         if (failed.contains(Reason.CITY) || failed.contains(Reason.DATE) || failed.contains(Reason.HOURS)) {
             return result(id, EvaluationModels.Reason.ARGUMENT_MISMATCH);
         }
-        if (!failed.isEmpty() || !answerMatches(reply, replay.observed())) {
+        boolean answer = finish ? finishMatches(id, reply) : answerMatches(reply, replay.observed());
+        if (!failed.isEmpty() || !answer) {
             return result(id, EvaluationModels.Reason.ANSWER_DEVIATION);
         }
         return result(id, EvaluationModels.Reason.OK);
@@ -235,6 +237,14 @@ final class SiteDialogueEvaluation {
         return new CaseResult(id, EvaluationModels.Category.SITE_DIALOGUE, EvaluationModels.Evidence.SCRIPTED_SITE_DIALOGUE_CONTRACT,
                 pass ? EvaluationModels.Status.PASS : EvaluationModels.Status.FAIL,
                 Map.of("siteDialogueContractAccuracy", pass ? 1.0 : 0.0), reason);
+    }
+
+    private static boolean finishMatches(String id, SiteChatEvaluation.Outcome reply) {
+        String content = reply.content();
+        if (content == null || !content.equals(reply.deltas()) || content.contains("A88888")) return false;
+        if (id.startsWith("dev-14-1-")) return content.contains("01:54:00") && content.contains("5分24秒");
+        if (id.startsWith("dev-14-2-")) return content.contains("01:53:00") && content.contains("5分21秒");
+        return id.startsWith("dev-14-3-") && content.contains("还差3分") && content.contains("5分13秒");
     }
 
     private static boolean answerMatches(SiteChatEvaluation.Outcome reply, ObservedTurn observed) {

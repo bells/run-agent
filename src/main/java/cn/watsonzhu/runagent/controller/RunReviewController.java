@@ -14,6 +14,7 @@ import cn.watsonzhu.runagent.review.PublicRunReviewAccess;
 import cn.watsonzhu.runagent.review.RunReviewCoordinator;
 import cn.watsonzhu.runagent.review.RunReviewException;
 import cn.watsonzhu.runagent.review.RunReviewReport;
+import cn.watsonzhu.runagent.review.RunReviewPacing;
 import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import org.springframework.beans.factory.ObjectProvider;
@@ -63,6 +64,7 @@ public class RunReviewController {
             @RequestHeader(name = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
         return authorized(runId, authorization, request -> Mono.fromCallable(() -> request.coordinator().read(request.runId()))
                 .subscribeOn(Schedulers.boundedElastic())
+                .map(request.coordinator()::enrichSaved)
                 .map(reply -> response(request, reply, null)));
     }
 
@@ -81,6 +83,8 @@ public class RunReviewController {
         return Mono.fromCallable(() -> request.coordinator().generate(request.runId()))
                 .subscribeOn(Schedulers.boundedElastic())
                 .flatMap(pending -> Mono.fromFuture(pending, true))
+                .publishOn(Schedulers.boundedElastic())
+                .map(request.coordinator()::enrichSaved)
                 .flatMap(reply -> {
                     ResponseEntity<?> baseResponse = response(request, reply, null);
                     if (!"READY".equals(reply.state()) || advice.city() == null) {
@@ -174,10 +178,11 @@ public class RunReviewController {
                             @JsonInclude(JsonInclude.Include.NON_NULL) Weather weather) {}
     private record PublicReport(int schemaVersion, long runId, @JsonFormat(shape = JsonFormat.Shape.STRING) Instant generatedAt,
                                 RunReviewReport.Mode mode, RunReviewReport.Facts facts, List<String> observations,
-                                String improvement, String nextRun, @JsonInclude(JsonInclude.Include.NON_NULL) Knowledge knowledge) {
+                                String improvement, String nextRun, @JsonInclude(JsonInclude.Include.NON_NULL) Knowledge knowledge,
+                                @JsonInclude(JsonInclude.Include.NON_NULL) RunReviewPacing pacing) {
         static PublicReport from(RunReviewReport report) {
             return new PublicReport(report.schemaVersion(), report.runId(), report.generatedAt(), report.mode(), report.facts(),
-                    report.observations(), report.improvement(), report.nextRun(), report.knowledge());
+                    report.observations(), report.improvement(), report.nextRun(), report.knowledge(), report.pacing());
         }
     }
     private record Generating(String status, String requestId) {}

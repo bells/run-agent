@@ -144,6 +144,49 @@ class RunReviewGeneratorTest {
         assertThat(userMessages.getFirst()).doesNotContain(Long.toString(RUN_ID));
     }
 
+    @Test
+    void isolatedFastKilometreIsNeverPresentedAsAccelerationOrUsedForHalfPaces() {
+        var evidence = timed(311, 314, 309, 135, 313, 310, 308, 314, 340, 345, 344, 358);
+        var generator = generator(evidence, summary());
+        var report = generator.generate(RUN_ID);
+        assertThat(report.mode()).isEqualTo(RunReviewReport.Mode.SUMMARY);
+        assertThat(report.facts().firstHalfPaceSecondsPerKm()).isNull();
+        assertThat(report.pacing().suspectKm()).isEqualTo(4);
+        assertThat(report.pacing().caution()).contains("2:15", "GPS", "疑似", "5:09", "5:13");
+        assertThat(report.pacing().sections()).extracting(RunReviewPacing.Section::fromKm).containsExactly(1,5,9);
+        assertThat(report.observations().toString()).contains("第 9 公里","第 5–8 公里").doesNotContain("冲刺");
+        String input = sent.get().getInstructions().getLast().getText();
+        assertThat(input).doesNotContain("135", "firstHalf", "cadence", "heartRate", "runId");
+
+        var old = new RunReviewReport(1,RUN_ID,CLOCK.instant(),RunReviewReport.Mode.SUMMARY,report.facts(),
+                List.of("旧速评"), "旧重点", "旧建议", 1,"a".repeat(64),"model","v2");
+        sent.set(null);
+        var updated = generator.enrichSaved(old);
+        assertThat(updated.pacing()).isEqualTo(report.pacing().asReanalysis());
+        assertThat(json.readValue(json.writeValueAsBytes(report), RunReviewReport.class)).isEqualTo(report);
+        assertThat(updated.nextRun()).isNotEqualTo(old.nextRun());
+        assertThat(updated.generatedAt()).isEqualTo(old.generatedAt());
+        assertThat(sent.get()).isNull();
+        assertThat(generator(timed(311, 300),summary()).enrichSaved(old)).isSameAs(old);
+        assertThat(generator(null,summary()).enrichSaved(old)).isSameAs(old);
+    }
+
+    @Test
+    void regularIntervalsAndASingleModerateSurgeAreNotGpsErrors() {
+        for (var run : List.of(timed(310, 175, 310, 175, 310, 175, 310, 313),
+                timed(312, 317, 313, 254, 310, 315, 312, 310))) {
+            var report = generator(run, comparison()).generate(RUN_ID);
+            assertThat(report.pacing().suspectKm()).isNull();
+            assertThat(report.mode()).isEqualTo(RunReviewReport.Mode.SPLIT_COMPARISON);
+            assertThat(report.observations().toString()).doesNotContain("GPS");
+        }
+    }
+
+    private static RunReviewEvidence timed(int... seconds) {
+        return evidence(1000L * seconds.length, java.util.Arrays.stream(seconds).sum(),
+                java.util.Arrays.stream(seconds).mapToObj(s -> split(1000, s, false)).toList());
+    }
+
     private RunReviewGenerator generator(RunReviewEvidence evidence, String modelOutput) {
         return generator(evidence, modelOutput, topic -> RunningEvidenceService.Bundle.empty());
     }

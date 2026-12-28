@@ -38,8 +38,8 @@ import tools.jackson.databind.ObjectReader;
 @ConditionalOnProperty(prefix = "run-agent.run-review", name = {"enabled", "generation-enabled"}, havingValue = "true")
 public class RunReviewGenerator {
     private static final int REPORT_SCHEMA_VERSION = 1;
-    private static final int EVIDENCE_ALGORITHM_VERSION = 1;
-    private static final String PROMPT_VERSION = "run-review-v2";
+    static final int EVIDENCE_ALGORITHM_VERSION = 2;
+    private static final String PROMPT_VERSION = "run-review-v3";
     private static final int MAX_OUTPUT_CHARS = 4096;
     private static final int MAX_RECOMMENDATION_CHARS = 240;
 
@@ -82,15 +82,39 @@ public class RunReviewGenerator {
             throw new RunReviewException(RunReviewException.Code.EVIDENCE_UNAVAILABLE);
         }
         var analysis = RunReviewPaceAnalysis.calculate(evidence);
-        var trainingEvidence = knowledgeLookup.apply(trainingTopic(analysis.trend()));
+        var pacing = analysis.pacing();
+        boolean unreliable = pacing != null && pacing.suspectKm() != null;
+        var trainingEvidence = knowledgeLookup.apply(unreliable ? "跑后恢复、按体感轻松跑与手动计圈" : trainingTopic(analysis.trend()));
         var knowledge = trainingEvidence.evidence().knowledge();
         String context = knowledge.status() == EvidenceStatus.READY ? trainingEvidence.promptContext() : "";
         var selection = select(analysis, context);
         if (!trainingEvidence.allowsAnswer(selection.nextRun())) throw generationFailed();
         return new RunReviewReport(REPORT_SCHEMA_VERSION, runId, clock.instant(), analysis.mode(), analysis.facts(),
-                selection.observationEvidenceIds().stream().map(id -> observation(id, analysis)).toList(),
-                improvement(selection.improvementEvidenceId(), analysis.trend()), selection.nextRun().strip(),
-                EVIDENCE_ALGORITHM_VERSION, fingerprint(evidence), modelName, PROMPT_VERSION, knowledge);
+                pacing != null ? pacing.observations()
+                        : selection.observationEvidenceIds().stream().map(id -> observation(id, analysis)).toList(),
+                pacing != null ? pacing.focus() : improvement(selection.improvementEvidenceId(), analysis.trend()),
+                selection.nextRun().strip(),
+                EVIDENCE_ALGORITHM_VERSION, fingerprint(evidence), modelName, PROMPT_VERSION, knowledge, pacing);
+    }
+
+    // Old files remain untouched. Recompute only from the matching public snapshot,
+    // without model calls, and keep the saved report if the evidence is unavailable.
+    RunReviewReport enrichSaved(RunReviewReport saved) {
+        if (saved.evidenceVersion() >= EVIDENCE_ALGORITHM_VERSION) return saved;
+        try {
+            var evidence = source.load(saved.runId());
+            if (evidence == null || !evidence.matches(saved.runId())
+                    || evidence.movingSeconds() != saved.facts().movingSeconds()
+                    || Math.abs(evidence.distanceMeters() - saved.facts().distanceMeters()) > 0.01) return saved;
+            var analysis = RunReviewPaceAnalysis.calculate(evidence);
+            var pacing = analysis.pacing();
+            if (pacing == null) return saved;
+            return new RunReviewReport(saved.schemaVersion(), saved.runId(), saved.generatedAt(), analysis.mode(),
+                    analysis.facts(), pacing.observations(), pacing.focus(), pacing.practice(), saved.evidenceVersion(),
+                    saved.evidenceFingerprint(), saved.model(), saved.promptVersion(), null, pacing.asReanalysis());
+        } catch (RunReviewException unavailable) {
+            return saved;
+        }
     }
 
     private static String trainingTopic(RunReviewPaceAnalysis.PaceTrend trend) {
@@ -106,8 +130,10 @@ public class RunReviewGenerator {
         try {
             ModelFacts facts = ModelFacts.from(analysis.facts());
             Object input = context.isBlank() ? facts : new TrainingContext(facts, context);
+            var instruction = analysis.pacing() == null ? systemMessage
+                    : new SystemMessage(systemMessage.getText() + "\n" + analysis.pacing().coachingFocus());
             var response = chatClient.prompt()
-                    .messages(systemMessage, new UserMessage(json.writeValueAsString(input)))
+                    .messages(instruction, new UserMessage(json.writeValueAsString(input)))
                     .advisors(advisors -> advisors.param(ChatClientAttributes.TOOL_CALLING_ADVISOR_AUTO_REGISTER.getKey(), false))
                     .options(OpenAiChatOptions.builder().maxTokens(600))
                     .call().chatResponse();
@@ -154,9 +180,12 @@ public class RunReviewGenerator {
 
     private static String observation(EvidenceId id, RunReviewPaceAnalysis analysis) {
         var facts = analysis.facts();
+        if (id == EvidenceId.OVERALL && analysis.mode() == RunReviewReport.Mode.SUMMARY) {
+            return String.format(Locale.ROOT, "全程 %.2f 公里，移动用时 %s，平均配速 %s。缺少连续的完整分段，无法判断后程是否放慢。",
+                    facts.distanceMeters() / 1000, duration(facts.movingSeconds()), paceLabel(facts.averagePaceSecondsPerKm()));
+        }
         if (id == EvidenceId.OVERALL) {
-            return String.format(Locale.ROOT, "全程 %.2f 公里，移动用时 %d 秒，平均配速 %s。",
-                    facts.distanceMeters() / 1000, facts.movingSeconds(), paceLabel(facts.averagePaceSecondsPerKm()));
+            return "全程移动用时 %s，平均配速 %s。".formatted(duration(facts.movingSeconds()), paceLabel(facts.averagePaceSecondsPerKm()));
         }
         String halfPaces = "前半 %s，后半 %s%s。".formatted(paceLabel(facts.firstHalfPaceSecondsPerKm()),
                 paceLabel(facts.secondHalfPaceSecondsPerKm()), Boolean.TRUE.equals(facts.estimated()) ? "（估算）" : "");
@@ -170,7 +199,7 @@ public class RunReviewGenerator {
 
     private static String improvement(EvidenceId id, RunReviewPaceAnalysis.PaceTrend trend) {
         if (id == EvidenceId.OVERALL) {
-            return "下次可以把全程平均配速作为节奏观察的参考。";
+            return "下次用同一段路做前后对照，记录两次通过时的用时和呼吸感受，避免只凭全程平均值判断。";
         }
         return switch (trend) {
             case CLOSE -> "可以观察下次能否继续维持前后程节奏。";
@@ -178,6 +207,10 @@ public class RunReviewGenerator {
             case SLOWER -> "可以观察放稳起跑节奏后，后半配速差是否缩小。";
             case UNAVAILABLE -> throw generationFailed();
         };
+    }
+
+    private static String duration(long seconds) {
+        return String.format(Locale.ROOT, "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60);
     }
 
     private static String paceLabel(long secondsPerKm) {

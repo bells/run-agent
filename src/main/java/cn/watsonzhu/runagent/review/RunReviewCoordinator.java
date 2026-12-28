@@ -113,6 +113,15 @@ public final class RunReviewCoordinator {
         return job.result();
     }
 
+    /** Invoke on a blocking scheduler after leaving the coordinator lock. */
+    public Reply enrichSaved(Reply reply) {
+        if (reply.status() != 200 || reply.report() == null || reply.report().evidenceVersion() >= RunReviewGenerator.EVIDENCE_ALGORITHM_VERSION) return reply;
+        var service = generator.getIfAvailable();
+        if (service == null) return reply;
+        var updated = service.enrichSaved(reply.report());
+        return updated == null || updated == reply.report() ? reply : ready(200, updated);
+    }
+
     private void execute(Job job) {
         try {
             var report = generator.getObject().generate(job.runId());

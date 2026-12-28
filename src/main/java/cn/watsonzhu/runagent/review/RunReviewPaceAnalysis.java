@@ -2,7 +2,7 @@ package cn.watsonzhu.runagent.review;
 
 import java.util.List;
 
-record RunReviewPaceAnalysis(RunReviewReport.Facts facts, PaceTrend trend) {
+record RunReviewPaceAnalysis(RunReviewReport.Facts facts, PaceTrend trend, RunReviewPacing pacing) {
     private static final double DISTANCE_TOLERANCE_METERS = 10;
     private static final long TIME_TOLERANCE_SECONDS = 2;
     private static final double BOUNDARY_EPSILON = 1e-9;
@@ -14,9 +14,10 @@ record RunReviewPaceAnalysis(RunReviewReport.Facts facts, PaceTrend trend) {
     static RunReviewPaceAnalysis calculate(RunReviewEvidence evidence) {
         long averagePace = Math.round(pace(evidence.distanceMeters(), evidence.movingSeconds()));
         SplitTotals totals = validatedTotals(evidence);
-        if (totals == null) {
+        var pacing = totals == null ? null : RunReviewPacing.analyze(evidence.splits());
+        if (totals == null || (pacing != null && pacing.suspectKm() != null)) {
             return new RunReviewPaceAnalysis(new RunReviewReport.Facts(evidence.distanceMeters(), evidence.movingSeconds(),
-                    averagePace, null, null, null, null), PaceTrend.UNAVAILABLE);
+                    averagePace, null, null, null, null), PaceTrend.UNAVAILABLE, pacing);
         }
         double halfwayMeters = totals.distanceMeters() / 2;
         FirstHalf firstHalf = firstHalf(evidence.splits(), halfwayMeters);
@@ -26,7 +27,7 @@ record RunReviewPaceAnalysis(RunReviewReport.Facts facts, PaceTrend trend) {
         PaceTrend trend = Math.abs(delta) <= 5 ? PaceTrend.CLOSE : delta < 0 ? PaceTrend.FASTER : PaceTrend.SLOWER;
         return new RunReviewPaceAnalysis(new RunReviewReport.Facts(evidence.distanceMeters(), evidence.movingSeconds(),
                 averagePace, Math.round(firstPace), Math.round(secondPace), Math.round(delta), firstHalf.estimated()),
-                trend);
+                trend, pacing);
     }
 
     RunReviewReport.Mode mode() {

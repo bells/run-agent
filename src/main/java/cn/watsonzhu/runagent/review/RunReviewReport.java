@@ -11,7 +11,8 @@ public record RunReviewReport(int schemaVersion, long runId,
                               @JsonFormat(shape = JsonFormat.Shape.STRING) Instant generatedAt, Mode mode, Facts facts,
                               List<String> observations, String improvement, String nextRun, int evidenceVersion,
                               String evidenceFingerprint, String model, String promptVersion,
-                              @JsonInclude(JsonInclude.Include.NON_NULL) Knowledge knowledge) {
+                              @JsonInclude(JsonInclude.Include.NON_NULL) Knowledge knowledge,
+                              @JsonInclude(JsonInclude.Include.NON_NULL) RunReviewPacing pacing) {
     public RunReviewReport {
         observations = List.copyOf(observations);
     }
@@ -20,7 +21,7 @@ public record RunReviewReport(int schemaVersion, long runId,
                            List<String> observations, String improvement, String nextRun, int evidenceVersion,
                            String evidenceFingerprint, String model, String promptVersion) {
         this(schemaVersion, runId, generatedAt, mode, facts, observations, improvement, nextRun, evidenceVersion,
-                evidenceFingerprint, model, promptVersion, null);
+                evidenceFingerprint, model, promptVersion, null, null);
     }
 
     public enum Mode {

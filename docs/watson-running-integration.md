@@ -34,6 +34,14 @@
 
 `RUN_AGENT_PUBLIC_REVIEW_ALL_PUBLISHED=true` 时，访客 GET 和 POST 均先校验网站发布的 `run-review-evidence/index.json`，例如 `{"schemaVersion":1,"runIds":[42,43]}`。清单只含与单次复盘证据对应的唯一正安全整数 ID。RunAgent 从固定的 `RUN_AGENT_RUN_REVIEW_EVIDENCE_BASE_URL` 读取，限 256 KiB、3 秒且不跟随重定向。成功缓存 15 秒，刷新失败缓存错误 2 秒并返回 503，过期名单和静态名单都不兜底。未列出的活动返回 404。站主读取独立报告，生成仍需校验单条证据。站点数据发布不会自动消耗模型额度。
 
+### 分段复盘
+
+报告兼容原有 v1 字段。`pacing` 可选，至少五个有效整公里时提供。每段 `sections[]` 包含起止公里序号 `fromKm/toKm`（从 1 开始，含两端）、移动时间区间 `[startSecond, endSecond)`、每公里均配 `paceSecondsPerKm` 和区间内最快、最慢单公里配速 `fastest/slowest`，配速均为秒。尾段只计入设备总量。连续变化要求相对前 3–5 公里的中位数变化至少 6% 且至少 15 秒，连续三公里并覆盖剩余距离的至少四分之三。没有明显变化时按整公里分组。
+
+仅在单一内部分段不超过 180 秒、比中位数快至少 90 秒、用时不超过中位数和左右邻段的 65%，且邻段差不超过中位数的 15% 时标记 `suspectKm` 和 `caution`。这是保守的异常提示，不能确认 GPS 原因。此时 `mode=SUMMARY` 保留设备总量，分段另见 `pacing`，不提供受异常影响的前后半程均配。原始采样留在站点，模型只接收原有白名单指标、训练提示与可用书籍依据。
+
+新生成报告使用证据算法版本 2。读取或重复提交已有旧报告时，在生成服务可用、活动 ID 和总量匹配的条件下，依据当前发布分段只读重算，标记 `pacing.reanalyzed=true`。保留原生成时间，不消耗模型额度、不覆盖原文件，不把旧书籍来源标作新分析依据。读取失败或没有足够分段时仍可回看原报告。
+
 ## v1 聊天流式契约
 
 两个聊天 POST 路径沿用 JSON 请求、身份校验和限额。客户端发送 `Accept: text/event-stream, application/json`，按响应 Content-Type 选择解析方式。JSON 客户端可发送 `Accept: application/json`。

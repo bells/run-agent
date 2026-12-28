@@ -111,6 +111,7 @@ class RunReviewHttpIntegrationTest {
         var access = mock(PublicRunReviewAccess.class);
         when(access.allows(41)).thenReturn(Mono.error(new RunReviewException(RunReviewException.Code.EVIDENCE_UNAVAILABLE)));
         var owner = mock(RunReviewCoordinator.class);
+        when(owner.enrichSaved(org.mockito.ArgumentMatchers.any())).thenCallRealMethod();
         when(owner.read(41)).thenReturn(new RunReviewCoordinator.Reply(404, null, null, "REVIEW_NOT_FOUND", false));
         var visitors = mock(RunReviewCoordinator.class);
         var beans = new StaticListableBeanFactory();

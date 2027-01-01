@@ -281,7 +281,8 @@ class RaceReportTest {
                     .doesNotContain("event:error", "周丙", "old.example", "已过");
             assertThat(requests).hasSize(4);
             String id = response.getResponseHeaders().getFirst("X-Request-Id");
-            assertThat(logs.getAll()).contains("chat_tools requestId=" + id, "tavilyCalls=4")
+            assertThat(logs.getAll()).contains("chat_tools requestId=" + id, "tavilyCalls=4", "race_report_audit requestId=" + id,
+                            "candidates=4 duplicates=1 unique=3 accepted=2", "YEAR_CONFLICT=1", "host=old.example")
                     .doesNotContain("林甲", "今天上午", "Authorization");
             for (String operation : List.of("official", "race_report_news", "race_report_web", "race_report_details")) {
                 String status = operation.equals("official") || operation.equals("race_report_news") ? "empty" : "success";

@@ -19,7 +19,8 @@ final class PrivateApiAccess {
     }
 
     boolean allows(String authorization) {
-        return authorization != null && MessageDigest.isEqual(credential, authorization.getBytes(StandardCharsets.UTF_8));
+        return authorization != null
+                && MessageDigest.isEqual(credential, authorization.getBytes(StandardCharsets.UTF_8));
     }
 
     static ResponseEntity<?> unauthorized(String requestId) {
@@ -27,7 +28,8 @@ final class PrivateApiAccess {
     }
 
     static ResponseEntity<?> error(int status, String requestId, String code, String message) {
-        var response = ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON).cacheControl(CacheControl.noStore());
+        var response = ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON)
+                .cacheControl(CacheControl.noStore());
         if (status == 401) {
             response.header(HttpHeaders.WWW_AUTHENTICATE, "Bearer");
         }

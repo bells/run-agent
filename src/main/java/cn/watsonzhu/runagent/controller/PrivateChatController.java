@@ -57,12 +57,19 @@ public class PrivateChatController {
     private final Admission visitor;
 
     @Autowired
-    public PrivateChatController(RunAgentService agent, @Value("${run-agent.private-chat.token:}") String token,
-            RunningEvidenceService evidence, @Value("${run-agent.public-api.enabled:false}") boolean publicEnabled,
-            @Value("${run-agent.public-api.chat-daily-limit:40}") int publicDailyLimit, Optional<MarathonChat> marathons,
-            SiteTrainingChat training, SiteChatMetrics metrics, SiteChatIntentRouter intentRouter, Optional<SiteResearch> research) {
-        this(agent, token, evidence, publicEnabled, publicDailyLimit, marathons.orElse(null), training, metrics, intentRouter,
-                research.orElse(null));
+    public PrivateChatController(
+            RunAgentService agent,
+            @Value("${run-agent.private-chat.token:}") String token,
+            RunningEvidenceService evidence,
+            @Value("${run-agent.public-api.enabled:false}") boolean publicEnabled,
+            @Value("${run-agent.public-api.chat-daily-limit:40}") int publicDailyLimit,
+            Optional<MarathonChat> marathons,
+            SiteTrainingChat training,
+            SiteChatMetrics metrics,
+            SiteChatIntentRouter intentRouter,
+            Optional<SiteResearch> research) {
+        this(agent, token, evidence, publicEnabled, publicDailyLimit, marathons.orElse(null), training, metrics,
+                intentRouter, research.orElse(null));
     }
 
     public PrivateChatController(RunAgentService agent, String token, RunningEvidenceService evidence,

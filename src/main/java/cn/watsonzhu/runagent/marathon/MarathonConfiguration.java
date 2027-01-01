@@ -76,7 +76,7 @@ class MarathonConfiguration {
             LoggerFactory.getLogger(MarathonConfiguration.class).warn("marathon_updates status=MISSING_SEARCH_KEY");
         }
         var client = new MarathonUpdatesClient(apiKey, model, observations, disableThinking, metrics);
-        return new MarathonUpdates(Clock.systemUTC(), visitorLimit, ownerLimit, client::lookup, store);
+        return new MarathonUpdates(Clock.systemUTC(), visitorLimit, ownerLimit, client::lookup, store, client);
     }
 
     @Bean

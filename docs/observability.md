@@ -264,3 +264,25 @@ sum by (tavily, outcome) (increase(runagent_chat_turn_seconds_count{intent="race
 ```
 
 Trace 按 `requestId` 搜索 `runagent.chat.turn`，查看 `tavily.calls` 和 `tool.calls` 及下级 `runagent.tool.call`。站点轮次在执行聊天时开始，已保存的会话重放和入口鉴权拒绝不会重新执行。采样和导出关闭时使用日志与 Prometheus，不能从旧版本日志还原缺失的 Span。生产启用导出前需核实私有 OTLP 接收端、采样比例、保存期限和访问权限，不能把本地全采样配置直接套用到生产。
+
+
+## 按请求排查赛报筛选
+
+在香港宿主机上用同一个 `requestId` 查询应用日志。只查询这次请求，不需要打开 HTTP payload 日志。
+
+```bash
+sudo grep -hF -- '<requestId>' /var/log/run-agent/run-agent.log* | grep -E 'chat_tools |tool_call |marathon_updates |race_report_(source|audit) '
+```
+
+先看 `race_report_news/web/details` 对应的三条工具状态。成功意味着供应商返回非空数组。命中缓存、额度不足、并发拦截或检索整体失败时，查看 `marathon_updates`，这些分支不会重复筛选。进入筛选后，每个候选产生一条 `race_report_source`，每轮产生一条 `race_report_audit`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `channel`、`host`、`sourceId`、`decision` | 搜索分支、域名、规范化链接 SHA-256 的前 16 个十六进制字符及最终处理结果。去掉片段、utm_*、scm、src、spm 和 from，保留文章 ID。无效链接不记录域名和指纹 |
+| `channels`、`candidates` | 按分支统计的原始候选和总数，每路最多 8 条，未返回候选的分支结合工具状态查看 |
+| `duplicates`、`unique` | 被合并的重复项数、有效链接去重后数量。同一链接保留较长摘要 |
+| `accepted`、`rejected`、`reasons` | 贡献了成绩行、引用原句或破三证据的来源数，未采信数，各原因数量。仅列为相关报道不计采信。重复项单列，无效链接计拒绝。满足 `candidates = duplicates + accepted + rejected` |
+| `model`、`modelRows`、`rejectedRows`、`modelElapsedMs`、`modelTokens` | 模型状态、校验通过与拒绝的提取行数、等待耗时与用量。缺少可信用量为 UNKNOWN，SKIPPED 表示没有请求提取 |
+| `photoStatus`、`photos` | 服务端匹配状态和照片数。文章请求单独记为 `publisher/race_report_photos`，浏览器能否加载图片另行验证 |
+
+例如 `candidates=4 duplicates=1 unique=3 accepted=2 rejected=1 reasons={YEAR_CONFLICT=1}` 表示有一条重复和一篇年份冲突的报道。用逐条日志的 `decision=YEAR_CONFLICT` 查域名和来源指纹。常见原因还包括场次不符 `EVENT_MISMATCH`、项目混淆 `AMBIGUOUS_DISTANCE`、日期冲突 `DAY_CONFLICT`、缺少组别 `GROUP_MISSING`、缺少名次证据 `NO_PLACING` 和没有新增证据 `NO_NEW_EVIDENCE`。日志不保存查询词、原文、选手姓名、完整链接或模型输出。域名和指纹不作指标标签。

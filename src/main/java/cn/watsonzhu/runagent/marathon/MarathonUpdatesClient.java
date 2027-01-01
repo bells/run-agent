@@ -1,15 +1,18 @@
 package cn.watsonzhu.runagent.marathon;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -26,6 +29,7 @@ import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.openai.OpenAiChatOptions;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -112,7 +116,7 @@ final class MarathonUpdatesClient {
     Lookup lookup(Query query) {
         if (apiKey.isEmpty()) throw new IllegalStateException("Marathon updates search is not configured");
         List<Source> sources = metrics.stage(Stage.RACE_SEARCH, () -> search(query));
-        // Calendar and podium reports are checked directly against the excerpts.
+        // RaceReport first validates the event and attempts the rule-based parser before any model call.
         if (sources.isEmpty() || query.kind() == Kind.CALENDAR || query.kind() == Kind.RACE_REPORT) return new Lookup(sources, List.of());
         var roster = sources.stream().flatMap(source -> MarathonEntryList.read(query, source).stream())
                 .map(MarathonEntryList.Entry::name).distinct().limit(24).toList();
@@ -196,33 +200,31 @@ final class MarathonUpdatesClient {
     }
 
     private List<Source> reportSources(Query query) {
-        var news = reportSearch(query, query.searchText(), ToolObservation.REPORT_NEWS);
+        var news = reportSearch(query, query.report().newsSearch(query), ToolObservation.REPORT_NEWS);
         var web = reportSearch(query, query.report().webSearch(query), ToolObservation.REPORT_WEB);
         var details = reportSearch(query, query.report().detailSearch(query), ToolObservation.REPORT_DETAILS);
         // Materialize each failure independently. Merge in plan order even when a later search finishes first.
         var results = Mono.zip(news.materialize(), web.materialize(), details.materialize()).block();
-        var unique = new LinkedHashMap<String, Source>();
+        var candidates = new ArrayList<Source>();
         boolean degraded = false;
         for (var result : List.of(results.getT1(), results.getT2(), results.getT3())) {
             if (!result.hasValue()) {
                 degraded = true;
                 continue;
             }
-            for (var item : result.get()) {
-                unique.merge(RaceReport.sourceKey(item), item, (a, b) -> a.text().length() >= b.text().length() ? a : b);
-            }
+            candidates.addAll(result.get());
         }
         if (degraded) {
-            if (unique.isEmpty()) throw new IllegalStateException("Race report search unavailable");
+            if (candidates.isEmpty()) throw new IllegalStateException("Race report search unavailable");
             metrics.degraded(Stage.RACE_SEARCH);
         }
-        return List.copyOf(unique.values());
+        return List.copyOf(candidates);
     }
 
     private Mono<List<Source>> reportSearch(Query query, String terms, ToolObservation operation) {
         String topic = operation == ToolObservation.REPORT_NEWS ? "news" : "general";
         return TavilySearch.request(http, apiKey, terms, topic, MAX_RESULTS, 2, List.of(), SEARCH_TIMEOUT,
-                operation, observations).map(response -> readSources(query, response));
+                operation, observations).map(response -> readSources(query, response, operation.name()));
     }
 
     private List<Source> calendarSources(Query query) {
@@ -261,40 +263,90 @@ final class MarathonUpdatesClient {
     }
 
     private static List<Source> readSources(Query query, JsonNode response) {
+        return readSources(query, response, "OTHER");
+    }
+
+    private static List<Source> readSources(Query query, JsonNode response, String channel) {
         if (!response.path("results").isArray()) {
             throw new IllegalStateException("Invalid marathon updates search response");
         }
         var sources = new LinkedHashMap<URI, Source>();
+        var candidates = new ArrayList<Source>();
         response.path("results").valueStream().limit(query.kind() == Kind.CALENDAR ? 6 : MAX_RESULTS).forEach(node -> {
             URI url = sourceUrl(node.path("url").asString(""));
             String body = node.path("content").asString("");
             // Preserve row boundaries before whitespace normalization joins unrelated races and dates.
             String text = normalize(query.kind() == Kind.CALENDAR ? body.replaceAll("\\R+", "。") : body);
-            if (url == null || text.isBlank()) return;
+            if (query.kind() != Kind.RACE_REPORT && (url == null || text.isBlank())) return;
             String excerpt = clip(text, 1500);
             var source = new Source(clip(node.path("title").asString(""), 180), url,
-                    publicationDate(node.path("published_date").asString(""), excerpt), excerpt);
+                    publicationDate(node.path("published_date").asString(""), excerpt), excerpt, channel);
+            // Preserve raw report candidates until the request-scoped audit accounts for every link.
+            if (query.kind() == Kind.RACE_REPORT) {
+                candidates.add(source);
+                return;
+            }
             if (query.kind() == Kind.LINEUP && source.official(query.officialHosts()) && lineupTitleMatches(query, source)) {
                 String entries = MarathonEntryList.section(text);
                 if (!entries.isEmpty()) source = new Source(source.title(), url, source.publishedAt(), clip(entries, 1500));
             }
             sources.putIfAbsent(url, source);
         });
-        return List.copyOf(sources.values());
+        return query.kind() == Kind.RACE_REPORT ? List.copyOf(candidates) : List.copyOf(sources.values());
     }
 
+    Map<String, String> photos(URI article, Set<String> names, Duration timeout, RaceReportAudit audit) {
+        return RaceReportPhotos.load(http, observations, article, names, timeout, audit);
+    }
+
+    RaceReportExtraction.Extraction extractPlacings(String input, Duration timeout, RaceReportAudit audit) {
+        long started = System.nanoTime();
+        try {
+            var output = metrics.stage(Stage.RACE_EXTRACT, () -> Mono.fromCallable(() -> {
+                var prompt = new ClassPathResource("prompts/race-report-placings.txt").getContentAsString(StandardCharsets.UTF_8);
+                return extract(prompt, input, 650, RaceReportExtraction.Extraction.class);
+            }).subscribeOn(Schedulers.boundedElastic()).block(timeout));
+            audit.model = output == null || output.entity() == null ? "INVALID" : "SUCCESS";
+            if (output == null) return null;
+            audit.modelTokens = output.tokens();
+            return output.entity();
+        } catch (RuntimeException failure) {
+            metrics.degraded(Stage.RACE_EXTRACT);
+            audit.model = failure.getCause() instanceof java.util.concurrent.TimeoutException ? "TIMEOUT"
+                    : failure instanceof ExtractorBusy ? "BUSY" : "FAILED";
+            return null;
+        } finally {
+            audit.modelElapsedMs = Duration.ofNanos(System.nanoTime() - started).toMillis();
+        }
+    }
+
+    private record Extracted<T>(T entity, String tokens) {}
+
+    private static final class ExtractorBusy extends IllegalStateException {}
+
     private Extraction extract(String input, int outputLimit) {
-        if (!modelPermit.tryAcquire()) throw new IllegalStateException("Marathon updates extractor is busy");
+        var result = extract(PROMPT, input, outputLimit, Extraction.class);
+        return result == null ? null : result.entity();
+    }
+
+    private <T> Extracted<T> extract(String prompt, String input, int outputLimit, Class<T> schema) {
+        if (!modelPermit.tryAcquire()) throw new ExtractorBusy();
         try {
             var options = OpenAiChatOptions.builder().maxTokens(outputLimit);
             if (disableThinking) options.extraBody(Map.of("thinking", Map.of("type", "disabled")));
-            var result = extractor.prompt().messages(new SystemMessage(PROMPT), new UserMessage(input))
+            var result = extractor.prompt().messages(new SystemMessage(prompt), new UserMessage(input))
                     .advisors(advisors -> advisors.param(ChatClientAttributes.TOOL_CALLING_ADVISOR_AUTO_REGISTER.getKey(), false))
                     .options(options)
-                    .call().responseEntity(Extraction.class);
+                    .call().responseEntity(schema);
             if (result.response() == null || result.response().getResult() == null
                     || !result.response().getResult().getOutput().getToolCalls().isEmpty()) return null;
-            return result.entity();
+            var usage = result.response().getMetadata().getUsage();
+            Integer inputTokens = usage == null ? null : usage.getPromptTokens();
+            Integer outputTokens = usage == null ? null : usage.getCompletionTokens();
+            Integer total = usage == null ? null : usage.getTotalTokens();
+            boolean known = inputTokens != null && outputTokens != null && total != null
+                    && inputTokens > 0 && outputTokens > 0 && (long) inputTokens + outputTokens == total;
+            return new Extracted<>(result.entity(), known ? total.toString() : "UNKNOWN");
         } finally {
             modelPermit.release();
         }

@@ -255,6 +255,13 @@ public final class MarathonChat {
     public Optional<Reply> raceResults(String message, List<ChatHistory.Entry> history,
                                        SiteChatIntentRouter.RaceResultCandidate candidate, boolean owner,
                                        String requestId, boolean webAllowed, BooleanSupplier active) {
+        return raceResults(message, history, candidate, owner, requestId, webAllowed, active,
+                System.nanoTime() + java.time.Duration.ofSeconds(20).toNanos());
+    }
+
+    public Optional<Reply> raceResults(String message, List<ChatHistory.Entry> history,
+                                       SiteChatIntentRouter.RaceResultCandidate candidate, boolean owner,
+                                       String requestId, boolean webAllowed, BooleanSupplier active, long deadline) {
         boolean count = matches(SUB_THREE, message.toLowerCase(Locale.ROOT));
         if (count && (!matches(SUB_THREE_STATS, message) || matches(SUB_THREE_LIST, message)
                 || matches(SUB_THREE_AREA, message) || matches(SUB_THREE_UNSUPPORTED, message))) return Optional.empty();
@@ -315,7 +322,7 @@ public final class MarathonChat {
         var query = MarathonUpdates.Query.report(race, edition == null ? today.getYear() : edition,
                 day, project, series.orElse(null), request.focus(), request.category());
         boolean retryMiss = message.contains("搜") || message.contains("刷新");
-        var report = updates.answerWithEvidence(query, owner, requestId, retryMiss);
+        var report = updates.answerWithEvidence(query, owner, requestId, retryMiss, active, deadline);
         return Optional.of(verified.isEmpty() ? Reply.facts(report)
                 : Reply.facts(verified + "\n\n" + report.content(), PARTIAL));
     }

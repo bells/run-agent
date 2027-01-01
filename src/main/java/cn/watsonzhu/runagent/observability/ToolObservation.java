@@ -18,6 +18,7 @@ import tools.jackson.databind.JsonNode;
 /** Fixed operation names only. Never pass provider errors, arguments, URLs or content to an observation. */
 public enum ToolObservation {
     OFFICIAL("tavily", "official"),
+    REPORT_PHOTOS("publisher", "race_report_photos"),
     REPORT_NEWS("tavily", "race_report_news"),
     REPORT_WEB("tavily", "race_report_web"),
     REPORT_DETAILS("tavily", "race_report_details"),

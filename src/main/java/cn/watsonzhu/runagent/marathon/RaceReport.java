@@ -1,5 +1,6 @@
 package cn.watsonzhu.runagent.marathon;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -8,7 +9,9 @@ import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -19,11 +22,13 @@ import cn.watsonzhu.runagent.conversation.ChatHistory;
 import cn.watsonzhu.runagent.marathon.RacePlacings.Division;
 import cn.watsonzhu.runagent.marathon.RacePlacings.Row;
 import cn.watsonzhu.runagent.marathon.RacePlacings.Slot;
+import cn.watsonzhu.runagent.marathon.RaceReportAudit.Decision;
 import cn.watsonzhu.runagent.service.AdvicePlanner;
 import cn.watsonzhu.runagent.service.SiteChatIntentRouter.RaceResultCandidate;
 
 import static cn.watsonzhu.runagent.marathon.MarathonChat.EvidenceOutcome.*;
 import static cn.watsonzhu.runagent.marathon.MarathonUpdates.*;
+import static cn.watsonzhu.runagent.marathon.RaceReportAudit.Decision.*;
 
 /** Only grounded race names and calendar dates cross the search boundary. */
 final class RaceReport {
@@ -45,6 +50,12 @@ final class RaceReport {
             "^(?:那|去|再|帮我)?(?:搜索|搜一下)?(?:查下|查一下)?(?:男女|男子|女子)?(?:分别|各)?"
                     + "(?:前几名|前[三3]名?|冠军|" + COUNT_QUESTION + ")(?:是谁|呢)?$");
 
+    // Outside the calendar, only documented aliases may change the event's geographic name.
+    static final String BAY_WOMEN = "粤港澳大湾区女子半程马拉松";
+    static final String BAY_SHORT = "粤港澳女子马拉松";
+    static final Set<String> BAY_ALIASES = Set.of(BAY_SHORT, "粤港澳女子半马", "粤港澳女子半程马拉松",
+            "粤港澳大湾区女子马拉松", "粤港澳大湾区女子半马", BAY_WOMEN, "大湾区女子半马", "大湾区女子半程马拉松");
+
     enum Focus { RESULTS, TOP_THREE, SUB_THREE }
 
     record Request(Focus focus, String category) {
@@ -53,6 +64,13 @@ final class RaceReport {
 
         boolean includes(String group) {
             return category == null || ("Women".equals(category) ? "女子" : "男子").equals(group);
+        }
+
+        String newsSearch(Query query) {
+            if (!BAY_WOMEN.equals(query.subject()) || subThree()) return query.searchText();
+            String date = query.from() == null ? String.valueOf(query.year())
+                    : query.from().format(java.time.format.DateTimeFormatter.ofPattern("uuuu年M月d日"));
+            return BAY_SHORT + " " + date + " " + terms(false);
         }
 
         String webSearch(Query query) {
@@ -178,10 +196,10 @@ final class RaceReport {
         }
     }
 
-    private record Passage(Source source, String body) {}
+    private record Passage(Source source, String body, boolean half, boolean womenOnly) {}
     private record Quote(String group, String text, Set<Place> places) {}
     private record CitedRow(Row row, int source) {}
-    private record Report(Source source, List<Quote> quotes, List<Row> rows) {
+    record Report(Source source, List<Quote> quotes, List<Row> rows) {
         boolean usable() { return !quotes.isEmpty() || !rows.isEmpty(); }
 
         int score() {
@@ -202,29 +220,81 @@ final class RaceReport {
         return link.substring(0, start) + (params.isEmpty() ? "" : "?" + params);
     }
 
+    record Budget(MarathonUpdatesClient client, BooleanSupplier active, long deadline) {
+        Duration remaining(long maxMillis) {
+            if (client == null || !active.getAsBoolean() || Thread.currentThread().isInterrupted()) return Duration.ZERO;
+            long left = (deadline - System.nanoTime()) / 1_000_000 - 450;
+            return left < 250 ? Duration.ZERO : Duration.ofMillis(Math.min(left, maxMillis));
+        }
+    }
+
     static Answer answer(Query query, List<Source> sources, LocalDate today) {
+        return answer(query, sources, today, new RaceReportAudit(null), new Budget(null, () -> false, 0));
+    }
+
+    static Answer answer(Query query, List<Source> raw, LocalDate today, RaceReportAudit audit, Budget budget) {
+        var sources = audit.distinct(raw);
         String scope = (query.from() == null ? query.year() + " 年" : query.from()) + " " + query.subject();
         var passages = new ArrayList<Passage>();
         for (var source : sources) {
-            if (source.url() == null || MarathonUpdatesClient.sourceUrl(source.url().toASCIIString()) == null) continue;
+            if (source.text().isBlank()) {
+                audit.decide(source, EMPTY_EXCERPT);
+                continue;
+            }
             if (source.publishedAt() != null && (source.publishedAt().isAfter(today)
-                    || query.from() != null && source.publishedAt().isBefore(query.from()))) continue;
+                    || query.from() != null && source.publishedAt().isBefore(query.from()))) {
+                audit.decide(source, PUBLICATION_DATE);
+                continue;
+            }
             String title = source.title().split("[|｜]", 2)[0];
             String body = normalize(source.text()).replaceFirst("^\\s*#+[^\\r\\n]{0,80}?(?=\\s+[0-9]{1,2}月)", "");
             if (!query.report().subThree()) body = cleanHeadings(body);
-            if (matches(query, normalize(title + " " + body))) passages.add(new Passage(source, body));
+            String context = normalize(title + " " + body);
+            var reason = mismatch(query, context);
+            if (reason != null) {
+                audit.decide(source, reason);
+                continue;
+            }
+            boolean womenOnly = canonical(query.subject()).matches(".*女子(?:半马|全马|马拉松)")
+                    && !context.matches(".*(?:男子|男女|混合组).*");
+            passages.add(new Passage(source, body, canonical(context).contains("半马"), womenOnly));
         }
-        if (query.report().subThree()) return counts(scope, passages);
-        var reports = passages.stream().map(item -> results(item, query.report()))
-                .filter(Report::usable).sorted(Comparator.comparingInt(Report::score).reversed()).toList();
+        Answer answer;
+        if (query.report().subThree()) {
+            answer = counts(scope, passages, audit);
+        } else {
+            answer = standings(scope, query.report(), passages, sources.size(), audit, budget);
+        }
+        audit.finish(query.report().focus());
+        return answer;
+    }
+
+    private static Answer standings(String scope, Request request, List<Passage> passages, int candidates,
+                                    RaceReportAudit audit, Budget budget) {
+        var reports = new ArrayList<Report>();
+        var distances = new LinkedHashSet<Boolean>();
+        var extraction = new RaceReportExtraction();
+        for (var item : passages) {
+            reports.add(results(item, request, audit, extraction, reports.size()));
+        }
+        extraction.supplement(reports, budget, audit);
+        for (int i = 0; i < reports.size(); i++) {
+            if (reports.get(i).usable()) distances.add(passages.get(i).half());
+        }
+        reports.removeIf(report -> !report.usable());
+        if (distances.size() > 1) {
+            reports.forEach(report -> audit.decide(report.source(), AMBIGUOUS_DISTANCE));
+            return new Answer(scope + " 的报道涉及不同距离，请确认要查半马还是全马。", NEEDS_DETAILS);
+        }
         if (reports.isEmpty()) return new Answer(scope + " 暂无可核验的完整官方榜单。已补查公开赛报，未找到能核对场次和名次的报道。", NO_EVIDENCE);
-        String distance = "半马".equals(query.project()) || query.subject().contains("半马") ? "半程" : "全程";
-        return podium(scope, distance, query.report(), reports, sources.size());
+        reports.sort(Comparator.comparingInt(Report::score).reversed());
+        return podium(scope, distances.contains(true) ? "半程" : "全程", request, reports, candidates, audit, budget);
     }
 
     private static final int MAX_SOURCES = 5;
 
-    private static Answer podium(String scope, String distance, Request request, List<Report> reports, int candidates) {
+    private static Answer podium(String scope, String distance, Request request, List<Report> reports, int candidates,
+                                 RaceReportAudit audit, Budget budget) {
         // A row never borrows a name, time or nationality from a different source.
         var selected = new LinkedHashMap<Slot, CitedRow>();
         var sources = new LinkedHashMap<String, Source>();
@@ -233,7 +303,10 @@ final class RaceReport {
         var other = new LinkedHashMap<String, String>();
         for (var report : reports) {
             String link = sourceKey(report.source());
-            if (sources.containsKey(link)) continue;
+            if (sources.size() == MAX_SOURCES) {
+                audit.decide(report.source(), SOURCE_LIMIT);
+                continue;
+            }
             int index = sources.size() + 1;
             int before = selected.size() + excerpts.size();
             for (var row : report.rows()) {
@@ -246,12 +319,14 @@ final class RaceReport {
                 excerpts.add("- “" + quote.text() + "” 〔" + index + "〕");
             }
             if (before == selected.size() + excerpts.size()) {
+                audit.decide(report.source(), NO_NEW_EVIDENCE);
                 other.putIfAbsent(report.source().url().getHost(), report.source().citation());
                 continue;
             }
             sources.put(link, report.source());
-            if (sources.size() == MAX_SOURCES) break;
+            audit.decide(report.source(), ACCEPTED);
         }
+        Map<Slot, String> photos = photos(List.copyOf(sources.values()), selected, budget, audit);
         var lines = new ArrayList<String>();
         var missing = new ArrayList<String>();
         for (String group : GROUPS) {
@@ -262,8 +337,10 @@ final class RaceReport {
                 for (Place place : Place.values()) {
                     var slot = new Slot(group, division, place);
                     var cited = selected.get(slot);
-                    if (cited != null) entries.add("- " + cited.row().line() + " 〔" + cited.source() + "〕");
-                    else if (division == Division.OVERALL && !covered(shown, group).contains(place)) gaps.add(place.label);
+                    if (cited != null) {
+                        String image = photos.containsKey(slot) ? " ![赛报照片·" + cited.row().name() + "](" + photos.get(slot) + ")" : "";
+                        entries.add("- " + cited.row().line() + " 〔" + cited.source() + "〕" + image);
+                    } else if (division == Division.OVERALL && !covered(shown, group).contains(place)) gaps.add(place.label);
                 }
             }
             if (!entries.isEmpty()) {
@@ -283,6 +360,32 @@ final class RaceReport {
         return new Answer(heading + "\n\n" + String.join("\n\n", lines) + "\n\n" + summary, PARTIAL);
     }
 
+    private static Map<Slot, String> photos(List<Source> sources, Map<Slot, CitedRow> selected,
+                                           Budget budget, RaceReportAudit audit) {
+        if (budget.client() == null) return Map.of();
+        for (int i = 0; i < sources.size(); i++) {
+            var article = sources.get(i).url();
+            if (!RaceReportPhotos.supported(article)) continue;
+            var runners = new LinkedHashMap<Slot, String>();
+            for (var cited : selected.values()) {
+                if (cited.source() == i + 1 && cited.row().slot().division() == Division.OVERALL) {
+                    runners.put(cited.row().slot(), cited.row().name());
+                }
+            }
+            if (runners.isEmpty()) continue;
+            var images = budget.client().photos(article, Set.copyOf(runners.values()), budget.remaining(1500), audit);
+            var photos = new LinkedHashMap<Slot, String>();
+            runners.forEach((slot, name) -> {
+                if (images.containsKey(name) && java.util.Collections.frequency(runners.values(), name) == 1) {
+                    photos.put(slot, images.get(name));
+                }
+            });
+            audit.photos = photos.size();
+            return photos;
+        }
+        return Map.of();
+    }
+
     private static Set<Place> covered(List<Quote> quotes, String group) {
         return quotes.stream().filter(q -> group.equals(q.group())).flatMap(q -> q.places().stream()).collect(Collectors.toSet());
     }
@@ -293,7 +396,9 @@ final class RaceReport {
                 .replaceAll("\\[\\.\\.\\.](?=\\s*(?:男子|女子))", "。");
     }
 
-    private static Report results(Passage passage, Request request) {
+    private static Report results(Passage passage, Request request, RaceReportAudit audit,
+                                  RaceReportExtraction extraction, int index) {
+        Decision reason = NO_PLACING;
         var quotes = new ArrayList<Quote>();
         var rows = new ArrayList<Row>();
         Division section = Division.OVERALL;
@@ -308,7 +413,10 @@ final class RaceReport {
             var division = DIVISION.matcher(sentence);
             if (division.find()) {
                 var marker = SECTION.matcher(sentence);
-                if (!marker.find() || marker.start() != division.start()) break;
+                if (!marker.find() || marker.start() != division.start()) {
+                    reason = UNSUPPORTED_DIVISION;
+                    break;
+                }
                 section = marker.group().equals("国际组") ? Division.INTERNATIONAL : Division.DOMESTIC;
                 last = null;
                 if (EXCLUDE.matcher(sentence).find()) continue;
@@ -323,19 +431,35 @@ final class RaceReport {
                 }
                 if (DIVISION.matcher(sentence).find()) continue;
             }
-            if (sentence.isBlank() || sentence.length() > 320 || EXCLUDE.matcher(sentence).find()
-                    || !GROUP.matcher(sentence).find()) continue;
+            if (sentence.isBlank() || sentence.length() > 320) continue;
+            if (EXCLUDE.matcher(sentence).find() || sentence.matches(".*(?:并非|未获|未夺|不曾|无缘|否认|没能|曾夺|往年|能否|疑似).*")) {
+                reason = UNSAFE_CONTEXT;
+                continue;
+            }
+            if (sentence.matches(".*(?:闺蜜组|亲子组|混合组|团队组|接力组|双人组|情侣组|欢乐跑|[0-9]+公里组).*")) {
+                reason = UNSUPPORTED_DIVISION;
+                break;
+            }
+            boolean inherited = !GROUP.matcher(sentence).find();
+            if (inherited && !passage.womenOnly()) {
+                if (TIME.matcher(sentence).find()) reason = GROUP_MISSING;
+                continue;
+            }
             if (!TIME.matcher(sentence.replace(" ", "")).find()) {
                 if (sentence.matches("(?:男子|女子)组?的?前三名.{0,18}")) heading = sentence + "。";
                 continue;
             }
-            var parsed = RacePlacings.parse(sentence, section, last);
+            var parsed = RacePlacings.parse(inherited ? "女子组" + sentence : sentence, section, last);
             if (!parsed.isEmpty()) previous = parsed.getLast();
             parsed.stream().filter(row -> request.includes(row.slot().group())).forEach(rows::add);
             if (section != Division.OVERALL || sentence.length() > 200) continue;
-            String group = sentence.contains("男子") == sentence.contains("女子") ? "男女"
+            String group = inherited ? "女子" : sentence.contains("男子") == sentence.contains("女子") ? "男女"
                     : sentence.contains("男子") ? "男子" : "女子";
-            if (!request.includes(group)) continue;
+            if (!request.includes(group)) {
+                reason = GROUP_MISMATCH;
+                continue;
+            }
+            if (parsed.isEmpty() && !group.equals("男女")) extraction.offer(index, group, sentence);
             // Keep the original wording only for ranks we could not bind to a runner and time.
             var remaining = EnumSet.noneOf(Place.class);
             for (var place : Place.values()) {
@@ -344,6 +468,7 @@ final class RaceReport {
             parsed.forEach(row -> remaining.remove(row.slot().place()));
             if (!remaining.isEmpty() && quotes.size() < 6) quotes.add(new Quote(group, sentence, remaining));
         }
+        audit.decide(passage.source(), reason);
         return new Report(passage.source(), quotes, rows);
     }
 
@@ -364,9 +489,10 @@ final class RaceReport {
         return scope + "暂时没有可核实的破三人数。";
     }
 
-    private static Answer counts(String scope, List<Passage> passages) {
+    private static Answer counts(String scope, List<Passage> passages, RaceReportAudit audit) {
         var counts = new LinkedHashMap<Integer, Set<String>>();
         for (var item : passages) {
+            audit.decide(item.source(), NO_COUNT);
             String title = normalize(item.source().title().split("[|｜]", 2)[0]);
             if (ESTIMATE.matcher(title + " " + item.body()).find()) continue;
             if (DIVISION.matcher(title).find() || EXCLUDE_COUNT.matcher(title).find() || EXCLUDE.matcher(title).find()) continue;
@@ -382,6 +508,11 @@ final class RaceReport {
                 }
             }
         }
+        var citations = counts.values().stream().flatMap(Set::stream).toList();
+        for (var item : passages) {
+            int index = citations.indexOf(item.source().citation());
+            if (index >= 0) audit.decide(item.source(), counts.size() > 1 ? COUNT_CONFLICT : index < 3 ? ACCEPTED : SOURCE_LIMIT);
+        }
         if (counts.size() != 1) return new Answer(noCount(scope), NO_EVIDENCE);
         var count = counts.entrySet().iterator().next();
         return new Answer(scope + " 公开报道的破三人数为 **" + count.getKey() + " 人**。"
@@ -389,27 +520,42 @@ final class RaceReport {
                 + "\n\n来源 " + count.getValue().stream().limit(3).collect(Collectors.joining("、")), PARTIAL);
     }
 
-    private static boolean matches(Query query, String context) {
+    private static Decision mismatch(Query query, String context) {
+        // Only remove dated biographical attributes, never an earlier performance or edition.
         context = PUBLICATION.matcher(context).replaceAll(" ")
-                .replaceAll("(?:19|20)[0-9]{2}年(?:创办|创立)", " ");
+                .replaceAll("(?:19|20)[0-9]{2}年(?:创办|创立|出生|转型(?:为)?职业(?:马拉松)?(?:选手|运动员))", " ");
         String text = canonical(context);
-        var aliases = Stream.concat(Stream.of(query.subject()), query.aliases().stream()).map(RaceReport::canonical)
-                .filter(name -> !name.isBlank()).toList();
-        if (aliases.stream().noneMatch(text::contains)) return false;
-        String rest = text;
-        for (String name : aliases) rest = rest.replace(name, "");
-        // A district abbreviation is allowed only after the full event name matched independently.
         String event = canonical(query.subject());
+        var aliases = new LinkedHashSet<String>();
+        aliases.add(event);
+        query.aliases().stream().map(RaceReport::canonical).filter(name -> !name.isBlank()).forEach(aliases::add);
+        // Unknown distance may be resolved only by the named event, never a stray half-marathon mention.
+        if (query.project() == null && event.endsWith("马拉松") && !query.report().subThree()) {
+            aliases.add(event.substring(0, event.length() - 3) + "半马");
+        }
+        if (text.contains("半马") && (text.contains("全马") || "全马".equals(query.project())
+                || query.project() == null && aliases.stream().noneMatch(name -> name.endsWith("半马") && text.contains(name)))) {
+            return DISTANCE_MISMATCH;
+        }
+        if ("半马".equals(query.project()) && !text.contains("半马")) return DISTANCE_MISMATCH;
+        if (aliases.stream().noneMatch(text::contains)) return EVENT_MISMATCH;
+        if (query.project() == null && text.contains("半马") && event.endsWith("马拉松") && text.contains(event)) {
+            return AMBIGUOUS_DISTANCE;
+        }
+        String rest = text;
+        for (String name : aliases.stream().sorted(Comparator.comparingInt(String::length).reversed()).toList()) {
+            rest = rest.replace(name, "");
+        }
         if (event.matches("[\\p{IsHan}]{4,8}(?:半马|全马)")) rest = rest.replace(event.substring(2), "");
         rest = rest.replace("公里全马", "").replace("公里半马", "").replace("这场马拉松", "");
-        if (rest.matches(".*[\\p{IsHan}]{2,8}(?:半马|全马|马拉松).*")) return false;
-        String year = String.valueOf(query.year());
-        if (!YEAR.matcher(context).find() || YEAR.matcher(context).results().anyMatch(m -> !m.group().equals(year))) return false;
-        if ("半马".equals(query.project()) ? !text.contains("半马") || text.contains("全马") : text.contains("半马")) return false;
-        if (query.from() == null) return true;
+        if (rest.matches(".*[\\p{IsHan}]{2,8}(?:半马|全马|马拉松).*")) return MULTIPLE_EVENTS;
+        if (!YEAR.matcher(context).find()) return YEAR_MISSING;
+        if (YEAR.matcher(context).results().anyMatch(m -> !m.group().equals(String.valueOf(query.year())))) return YEAR_CONFLICT;
+        if (query.from() == null) return null;
         var dates = CALENDAR_DAY.matcher(text).results().map(m -> m.group()).toList();
-        return !dates.isEmpty() && dates.stream().allMatch(value ->
-                AthleteResultRouter.raceDay(value, query.from()).filter(query.from()::equals).isPresent());
+        if (dates.isEmpty()) return DAY_MISSING;
+        return dates.stream().allMatch(value ->
+                AthleteResultRouter.raceDay(value, query.from()).filter(query.from()::equals).isPresent()) ? null : DAY_CONFLICT;
     }
 
     private static String canonical(String text) {

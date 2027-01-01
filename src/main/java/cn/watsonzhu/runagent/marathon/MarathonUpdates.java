@@ -18,6 +18,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -99,6 +100,7 @@ final class MarathonUpdates {
     private final int ownerLimit;
     private final Function<Query, Lookup> lookup;
     private final MarathonFactStore store;
+    private final MarathonUpdatesClient reportClient;
     private final Map<Query, Cached> cache = new LinkedHashMap<>();
     private LocalDate budgetDay;
     private int visitorRequests;
@@ -111,6 +113,12 @@ final class MarathonUpdates {
 
     MarathonUpdates(Clock clock, int visitorLimit, int ownerLimit, Function<Query, Lookup> lookup,
                     MarathonFactStore store) {
+        this(clock, visitorLimit, ownerLimit, lookup, store, null);
+    }
+
+    MarathonUpdates(Clock clock, int visitorLimit, int ownerLimit, Function<Query, Lookup> lookup,
+                    MarathonFactStore store, MarathonUpdatesClient reportClient) {
+        this.reportClient = reportClient;
         if (visitorLimit < 1 || ownerLimit < 1) throw new IllegalArgumentException("Invalid marathon updates quota");
         this.clock = clock;
         this.visitorLimit = visitorLimit;
@@ -135,6 +143,11 @@ final class MarathonUpdates {
     }
 
     Answer answerWithEvidence(Query query, boolean owner, String requestId, boolean retryMiss) {
+        return answerWithEvidence(query, owner, requestId, retryMiss, () -> true, System.nanoTime() + Duration.ofSeconds(20).toNanos());
+    }
+
+    Answer answerWithEvidence(Query query, boolean owner, String requestId, boolean retryMiss,
+                              BooleanSupplier active, long deadline) {
         LocalDate today = LocalDate.now(clock.withZone(CHINA));
         // 持久化的是候选事实。读取后仍按当前查询重新核验来源和届次，只有缺少的事实才需要补查。
         List<Supported> local = store == null || !query.persistFacts() ? List.of() : select(query, store.read(query), today);
@@ -156,7 +169,8 @@ final class MarathonUpdates {
             var result = lookup.apply(search);
             if (query.kind() == Kind.CALENDAR || query.kind() == Kind.RACE_REPORT) {
                 Answer answer = query.kind() == Kind.CALENDAR ? CalendarDiscovery.answer(query, result.sources(), today)
-                        : RaceReport.answer(query, result.sources(), today);
+                        : RaceReport.answer(query, result.sources(), today, new RaceReportAudit(requestId),
+                                new RaceReport.Budget(reportClient, active, deadline));
                 boolean found = answer.outcome() == SOURCED;
                 remember(query, answer, found ? POSITIVE_TTL : NEGATIVE_TTL);
                 logOutcome(query, answer.outcome().name(), requestId, started);
@@ -830,6 +844,14 @@ final class MarathonUpdates {
 
         static Query report(String race, int edition, LocalDate day, String project, MarathonData.Series series,
                             RaceReport.Focus focus, String category) {
+            if (series == null && focus != RaceReport.Focus.SUB_THREE && !"全马".equals(project)
+                    && !"Men".equals(category) && RaceReport.BAY_ALIASES.contains(race)) {
+                race = RaceReport.BAY_WOMEN;
+                project = "半马";
+                return new Query(Kind.RACE_REPORT, race, edition, day, day, project,
+                        List.of("粤港澳女子半马", "大湾区女子半马"), List.of(), Set.of(), null, null,
+                        new RaceReport.Request(focus, "Women"));
+            }
             return new Query(Kind.RACE_REPORT, race, edition, day, day, project,
                     series == null ? List.of() : series.aliases(), series == null ? List.of() : series.officialHosts(),
                     Set.of(), null, null, new RaceReport.Request(focus, category));
@@ -903,7 +925,10 @@ final class MarathonUpdates {
         }
     }
 
-    record Source(String title, URI url, LocalDate publishedAt, String text) {
+    record Source(String title, URI url, LocalDate publishedAt, String text, String channel) {
+        Source(String title, URI url, LocalDate publishedAt, String text) {
+            this(title, url, publishedAt, text, "OTHER");
+        }
         boolean official(List<String> officialHosts) {
             String host = url.getHost().toLowerCase(Locale.ROOT);
             return host.endsWith(".gov.cn") || worldAthletics()

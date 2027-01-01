@@ -372,7 +372,7 @@ final class SiteChatEngine {
                     && early.intent() != Intent.OWNER_ACTIVITY && early.intent() != Intent.OUT_OF_SCOPE)) {
                 var result = metrics.stage(Stage.RACE, () -> marathons.raceResults(request.message(), request.history(),
                         early == null ? null : early.raceResult(), ownerAuthorized, requestId, webAllowed(request),
-                        control::canStart));
+                        control::canStart, control.deadline()));
                 if (result.isPresent()) {
                     var race = result.orElseThrow();
                     turn.race(race.evidenceOutcome());
